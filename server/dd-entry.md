@@ -1,0 +1,79 @@
+# Show 20 Diamond Dynasty entry
+
+This profile is for the base Show 20 service. The last recorded run reached `arena_team.check_arena_state` after applying the live roster. [Run log](../../logs/show20/server-161116.log)
+
+## Next run
+
+From this directory, start the listener with the existing local keys and roster source. The game can use the current runtime build and the same local-mode and content-directory settings.
+
+```powershell
+$env:PYTHONPATH = (Resolve-Path .deps-3.23).Path
+python -B server.py --port 10200 --profile player --collection all --roster-source '<game folder>/FRONTEND/STATS'
+```
+
+- A fresh profile returns `has_team=0` and `needs_draft=0` in `TEAMSTATE.container.hash`. Enter team creation and submit the name, abbreviation and location. The server should log a reply to `arena_team.create`, which returns team ID `10001`.
+- After creation, `arena_team.check_arena_state` returns `has_team=1` and `onramp_done=1`. `arena_team.view` returns the saved choices. The local tutorial replies report completion so onboarding can proceed with an empty inventory. Test that the client opens the hub, then open Manage Squad, Collections, and Programs.
+- Restart with the same `--profile` to return to the saved team. State lives in `profiles/<name>.json`. The first profile write records the configured starting wallet. Later starts read the saved wallet. Profile names select independent state files.
+- `UNANSWERED <name>` identifies a route outside the dispatch table. `DECLINED <name>` accompanies an explicit service status for an action that requires content or gameplay state.
+
+## Response evidence
+
+| Path | Reader and reply |
+|---|---|
+| Entry and team | Both `dd_NavDiamondDynasty` scripts read the `TEAMSTATE.container.hash` flags. `arena_team.create` at `0x9a19b0` reads `arena_team@id`. `arena_team.view` at `0xa526c0` reads `arena_team` and `onramp_step`. Team writes save names, colors, audio choices and received uniform and stadium selections. The logo upload caller at `0xa33550` sends `data` and `image` attachments. The profile saves those bytes and the logo version. |
+| Onboarding | `arena_tutorial.check_y2y` at `0xa53b00` reads `y2y_tutorial@complete`. Progress at `0xa53590` reads `dd_tutorial_tasks` and its task rows. The local entry state keeps the creation draft closed while player items are unavailable. |
+| Hub and squad | `arena_squad.view_lineup` at `0xa71500` checks `arena_lineups` and each of `lineup`, `bench`, `starters` and `relief` before iterating positions. The reply provides these containers, squad identity and name. The rarity response includes all 12 position groups and five rarity buckets used by `dd_MySquad`. `arena_home.panels` at `0x9cc750` receives an empty roster and the missions refresh field. |
+| Collection and missions | `inventory.view_collection` at `0x97e590` reads `items` and the filter children. Collection scripts receive group, collection and reward containers. Mission filters get `mission_groups` or `missions`, and native Moments readers receive the case-sensitive `SinglesMissionSet` or `SinglesMissionProgress` container. |
+| Programs | `ol_ProgramGroups` reads `DATA_PG.programs.display_mode` and counts programs. The reply provides an empty list. A program detail read at `0xb56c10` branches on the optional `program` child, which is absent until definitions exist. |
+
+The request list covers both hub script variants. Its 71 distinct names include the 17 action routes that return status 1 without a local mutation. Slots, list sizes and state transitions still need a guest run. [Screen calls](../../reports/show20/20-base-screens.tsv) · [Handler addresses](../../reports/show20/20-base-handlers.tsv) · [Reader fields](../../reports/show20/20-base-fields.tsv) · [Show 23 comparison](../../reports/show20/23-base-vs-20-base.tsv) · [Title sizing](../../reports/show20/title-sizing.md)
+
+### Base executable reply audit
+
+The 71 routes include 59 with named native callbacks and 12 whose wire paths are documented by the front-end census. Some native callbacks stash the whole XML response or only write request parameters. Those callbacks establish where the data goes. Field names for their later consumers come from the screen paths. [Separate Show 20 project](../show20-ghidra/project/show20.gpr)
+
+| Changed reply | Base executable evidence |
+|---|---|
+| `playnow_settings.view` | `0x836200` writes twelve 32-bit float coefficients `coeff_f1a` through `coeff_f6b` whenever `playnow_settings` exists. The array of outputs is local to the callback and each lookup writes only on a match. The empty reply leaves the configured game defaults in place. |
+| `mission.view_slots` and `mission.view_group` | `0xb546b0` and `0xb528a0` look up `timed_tab` as a 32-bit numeric attribute and `timed_remaining` as a 64-bit attribute on each `mission` row. `missions@refresh_time` is a 64-bit optional field that registers a refresh timer in `view_slots`. The empty lists carry no timing fields. |
+| `arena_squad.generate_lineup`, `arena_squad.view_lineup` and the shared `arena_squad.change` reply | The readers at `0x9ac9d0` and `0x9acb30` fetch 32-bit numeric `draft_state`, `wins` and `losses` from `arena_lineups`. All three now accompany the empty position groups. |
+| `arena_team.view` and shared team replies | The team reader at `0x13927e0` reads 32-bit color fields and passes the per-part `uniform_*` strings to `0x13897c0`. The team XML uses these fields. Selector aliases accepted by the local editor are saved in the profile. |
+
+Confirmed contracts include the unsigned 32-bit `arena_team@id` on create, numeric `onramp_step` under `arena_team` on view, and the case-sensitive `y2y_tutorial` and `dd_tutorial_tasks` children. The hub reader at `0x9cc500` walks `roster/position` and optionally `best/player`. The squad reader at `0xa71500` and filter readers at `0xa70b40` and `0xa711b0` use the emitted position, card, and search-filter containers.
+
+Collection readers at `0xb23300`, `0xb23390`, and `0xb23440` look for `collection_groups`, `collections`, and `collection`, respectively. Detail uses `items/item` and `rewards@progress_max`. The program reader at `0xb56c10` checks `program` before reading numeric stage and timer fields, then visits `stages/stage` and `rewards/reward`. The list reply supplies the script's `active_program` and `programs` paths. The Moments readers check case-sensitive `SinglesMissionSet`, `Situation`, and `SinglesMissionProgress/Mission` children. Full rows require the catalogue and mission data.
+
+Startup inventory replies match the templates update check for `info` at `0x8387c0`, the quantities reader's `items` at `0xb8b170`, and the rewards reader's `items` at `0xa29120`. The wallet reader at `0x8a2490` uses five float-converted balances and numeric `stub_cap_reached` under `wallet`. The stock roster path retains the eight metadata attributes at `0x14894c0`.
+
+The script-only set is `arena_season.view`, `arena_squad.change`, `arena_squad.creation_card_picks`, `arena_squad.creation_pick_a_card`, `arena_squad.delete`, `arena_squad.dupe`, `arena_squad.rarity_counts`, `arena_squad.rename`, `arena_team.check_arena_state`, `arena_team.get_season_rewards`, `compendium.view` and `mlb_quest.trigger`. The current fixtures follow the screen paths available for those routes. Guest acceptance and the response shapes for populated content remain open.
+
+## Request coverage
+
+| Screen | Requests |
+|---|---|
+| `dd_CreateDraft` | `arena_squad.creation_card_picks`, `arena_squad.creation_pick_a_card`, `playnow_settings.view` |
+| `dd_EditTeam` | `arena_audio.view`, `arena_team.create`, `arena_team.edit_team`, `arena_team.update_uniform`, `arena_team.view` |
+| `dd_MySquad` | `arena_squad.assign_player`, `arena_squad.change`, `arena_squad.delete`, `arena_squad.dupe`, `arena_squad.filter_inventory`, `arena_squad.generate_lineup`, `arena_squad.get_filter`, `arena_squad.rarity_counts`, `arena_squad.rename`, `arena_squad.swap_player`, `arena_squad.swap_position`, `arena_squad.view_lineup`, `arena_tutorial.ping`, `mission.trigger` |
+| `dd_NavDiamondDynasty` | `arena_created_player.view`, `arena_home.panels`, `arena_season.view`, `arena_squad.generate_lineup`, `arena_team.check_arena_state`, `arena_team.get_season_rewards`, `arena_team.view`, `arena_tutorial.check_y2y`, `arena_tutorial.debug.advance`, `arena_tutorial.debug.complete`, `arena_tutorial.debug.reset`, `arena_tutorial.get_user_progress`, `arena_tutorial.ping`, `arena_tutorial.singles_mission.view_groups`, `arena_tutorial.singles_mission.view_missions`, `arena_tutorial.singles_mission.view_sets`, `arena_tutorial.singles_mission.view_situations`, `mlb_players.original_teams`, `mlb_quest.trigger`, `playnow_settings.view`, `textures.screen` |
+| `dd_createdplayer` | `arena_created_player.view` |
+| `ol_CardCollection` | `arena_tutorial.ping`, `dynamic_tiles.view`, `inventory.client`, `inventory.quick_sell`, `inventory.view_collection`, `mlb_master.debug_operation`, `mlb_quest.trigger`, `show_shop_product.redeem_all`, `universal_profile.update_currency` |
+| `ol_Collections` | `arena_tutorial.ping`, `collection.advance`, `collection.view`, `collection.view_collections`, `collection.view_groups`, `mission.trigger`, `mlb_master.debug_operation`, `universal_profile.update_currency` |
+| `ol_DailyLogin` | `mlb_login.check_daily`, `player_profile.survey_says` |
+| `ol_LoginMisc` | `content_update.latest`, `content_update.latest_retirement` |
+| `ol_MissionExchange` | `mission.advance`, `mission.view_exchange`, `universal_profile.update_currency` |
+| `ol_MissionGroup` | `mission.view_group`, `mission.view_groups`, `mlb_master.debug_operation` |
+| `ol_Missions` | `mission.discard`, `mission.view_slots`, `mlb_master.debug_operation` |
+| `ol_OnlineEntry` | `inventory.client`, `inventory.view`, `mlb_login.post_update`, `universal_profile.update`, `universal_profile.update_currency` |
+| `ol_Program` | `arena_tutorial.ping`, `arena_tutorial.singles_mission.view_situations`, `mlb_master.debug_operation`, `program.view`, `singles_mission.reset_mission`, `singles_mission.view_missions_by_ids`, `singles_mission.view_progress` |
+| `ol_ProgramGroups` | `arena_tutorial.ping`, `compendium.view`, `mlb_master.debug_operation`, `program.list` |
+| `ol_RewardPopup` | `arena_squad.assign_player`, `arena_squad.view_lineup`, `inventory.check_for_rewards`, `inventory.quick_sell`, `marketplace.submit_order`, `universal_profile.update_currency` |
+
+The adjacent editor routes `arena_team.upload_creation`, `arena_team.view_uniform`, `arena_team.update_uniform_id`, `arena_team.update_stadium`, `arena_team.update_home_stadium`, `arena_buy_stadiums.unlocked_stadiums`, `arena_buy_stadiums.unlocked_stadiums2` and `player.view_unlocks` also receive replies.
+
+## Cards and Phase 2
+
+`--collection all` grants one of every card in a supplied local `--card-catalog` file. `--collection fresh` grants only records marked `starter: true` after team creation. Both operate by item ID, so retries and restarts preserve quantities. An existing profile keeps its saved collection when the setting changes.
+
+The catalogue is a JSON array. Each row supplies numeric `id`, `roster_player_id`, `team_id`, `position` and `rarity_id`, with optional verified item attributes and a Boolean `starter` field. The disc roster gives player records. The existing item research still needs its item-UUID-to-native-ID crosswalk. Without the catalogue, the hub fixtures contain an empty inventory, one empty squad, and no available collections, missions, or programs. [Item research](../../reports/show20/dd-research/sources.md)
+
+Phase 2 needs that crosswalk, full per-card ratings and appearance fields, starter batting and pitching slots, and definitions for rewards, program stages, missions and collection membership. Catalogue ownership currently feeds the inventory and rarity readers. Lineup placement, on-field attributes and logo retrieval need separate verification.

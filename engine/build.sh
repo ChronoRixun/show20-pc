@@ -21,7 +21,7 @@ git submodule update --init --recursive
 
 # Patches go on a fresh branch from the pinned commit, so a rebuild after an update starts clean.
 git checkout -q -B show20 "$commit"
-git -c user.name=build -c user.email=build@localhost am -q "$here"/patches/*.patch
+git -c user.name=build -c user.email=build@localhost am -q --keep-cr "$here"/patches/*.patch
 echo "Applied $(ls "$here"/patches/*.patch | wc -l) patches on $tag"
 
 bash build.sh

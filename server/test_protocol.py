@@ -1,0 +1,310 @@
+import asyncio
+import hashlib
+import io
+import json
+import struct
+import unittest
+import xml.etree.ElementTree as ET
+import zipfile
+
+from Crypto.Cipher import PKCS1_v1_5
+from Crypto.PublicKey import RSA
+
+from protocol import (
+    ACCOUNT_ID, AUTH_CODE, CHUNK_HEADER, FRAME_HEADER, IDS, NAMES, NODE, PROFILE, ChunkCodec,
+    FrameBuffer, Reader, WireError, frame, lz4_decode, parse_request, parse_session_key,
+    public_offer, service_answer, string, ticket,
+)
+from rosters import SOURCES, roster_bundle
+import tempfile
+from pathlib import Path
+
+from server import DEFAULT_KEYS, KeyExchange, LocalSession, content_type, generate_keys, reply_xml
+
+
+def test_keys():
+    # A checkout has no keys (they are generated per install): use temporary ones then.
+    if (DEFAULT_KEYS / "trust-public.pem").exists():
+        return DEFAULT_KEYS
+    directory = Path(tempfile.mkdtemp(prefix="show20-keys-"))
+    generate_keys(directory)
+    return directory
+
+
+class CodecTests(unittest.TestCase):
+    def test_string_prefix_and_empty(self):
+        self.assertEqual(string(""), bytes(4))
+        self.assertEqual(string("a" * 128)[:6], bytes.fromhex("800000008001"))
+        self.assertEqual(Reader(string("Player")).string(), "Player")
+        with self.assertRaises(WireError):
+            Reader(bytes.fromhex("0200000001") + b"ab").string()
+
+    def test_raw_offer_and_session_key_layouts(self):
+        signature, offered_key = b"sig", b"key data"
+        packet = public_offer(signature, offered_key)
+        expected = struct.pack("<IIIII", 3, 8, 1, 1, 128) + b"\x03sig\x08key data"
+        self.assertEqual(packet, frame("olServerPublicKey", expected))
+        key = bytes(range(16))
+        self.assertEqual(parse_session_key(b"\x10\x00\x00\x00\x10" + key + bytes(4)), key)
+        with self.assertRaises(WireError):
+            parse_session_key(b"\x10\x00\x00\x00\x0f" + key + bytes(4))
+
+    def test_inclusive_frame_lengths_and_reassembly(self):
+        first = frame("olAuthLoginPS4", string("test"))
+        self.assertEqual(first[:8], struct.pack("<II", 17, 0x139827CE))
+        buffer = FrameBuffer()
+        self.assertEqual(buffer.feed(first[:7]), [])
+        second = frame("olClientPong", b"\0")
+        self.assertEqual(buffer.feed(first[7:] + second),
+                         [(IDS["olAuthLoginPS4"], string("test")), (IDS["olClientPong"], b"\0")])
+        with self.assertRaises(WireError):
+            buffer.feed(struct.pack("<II", 7, 0))
+
+    def test_aes_chunks_keep_directional_state(self):
+        tx, rx = ChunkCodec(bytes(range(16))), ChunkCodec(bytes(range(16)))
+        original = b"hello world"
+        first = tx.encode(original)
+        self.assertEqual(first[:6], bytes.fromhex("a52810000000"))
+        self.assertEqual(first[6:].hex(), "159d6b23fe82bbbfa34648e94272fc70")
+        second = tx.encode(original)
+        self.assertNotEqual(second, first)
+        self.assertEqual(rx.decode(first[1], first[6:]), original)
+        self.assertEqual(rx.decode(second[1], second[6:]), original)
+        self.assertEqual(rx.encode(original), first)
+
+    def test_bad_chunk_and_compression(self):
+        data = b"\x50hello"
+        tx, rx = ChunkCodec(bytes(16)), ChunkCodec(bytes(16))
+        wire = tx.encode(data, compressed=True)
+        self.assertEqual(wire[1], 0x38)
+        self.assertEqual(rx.decode(wire[1], wire[6:]), b"hello")
+        with self.assertRaises(WireError):
+            ChunkCodec(bytes(16)).decode(0x28, b"\x01" * 16)
+        with self.assertRaises(WireError):
+            rx.decode(0x08, wire[6:])
+        with self.assertRaises(WireError):
+            lz4_decode(bytes.fromhex("000000"))
+
+    def test_chunk_bound_and_fragmentation(self):
+        data = frame("olServiceResponse", b"a" * 65536)
+        tx, rx = ChunkCodec(bytes(range(16))), ChunkCodec(bytes(range(16)))
+        buffer = FrameBuffer()
+        decoded = []
+        chunks = list(tx.encode_frames(data))
+        self.assertEqual(len(chunks), 3)
+        for chunk in chunks:
+            self.assertLessEqual(len(chunk) - 6, 0x8000)
+            self.assertEqual(len(chunk) - 6, struct.unpack_from("<I", chunk, 2)[0])
+            decoded.extend(buffer.feed(rx.decode(chunk[1], chunk[6:])))
+        self.assertEqual(decoded, [(IDS["olServiceResponse"], b"a" * 65536)])
+
+    def test_legacy_ticket_and_service_answer(self):
+        r = Reader(ticket("2026-11-26T14:00:00.00Z"))
+        self.assertNotEqual(r.u64(), 0)
+        strings = [r.string() for _ in range(6)]
+        self.assertEqual(strings[2], "2026-11-26T14:00:00.00Z")
+        self.assertEqual(len(r.take(1 + 16)), 17)
+        self.assertEqual([r.string() for _ in range(2)], ["Player", "Player"])
+        self.assertEqual(len(r.take(3 * 4 + 64)), 76)
+        r.finish()
+        answer = service_answer(10000)
+        self.assertEqual(answer, struct.pack("<IIBHI", 35, 0x58BF8579, 1, 10000, 0x7f000001)
+                         + NODE + struct.pack("<I", 1))
+
+    def test_parse_request_attachments(self):
+        body = (struct.pack("<I", 42) + string("mlb_login.post_update") + string("{}")
+                + struct.pack("<I", 1) + string("sample") + struct.pack("<II", 1, 3) + b"abc")
+        self.assertEqual(parse_request(body), (42, "mlb_login.post_update", "{}", {"sample": b"abc"}))
+        with self.assertRaises(WireError):
+            parse_request(body[:-1])
+
+    def test_read_only_policy_reply(self):
+        self.assertIn('<policy id="1" is_accepted="true"/>', reply_xml("policy.view"))
+        self.assertIsNone(reply_xml("policy.accept"))
+
+
+class StartupReplyTests(unittest.TestCase):
+    def response(self, name):
+        xml = reply_xml(name)
+        self.assertIsNotNone(xml, name)
+        root = ET.fromstring(xml)
+        self.assertEqual(root.findtext("status/id"), "0")
+        self.assertEqual(root.findtext("status/message"), "OK")
+        response = root.find("response")
+        self.assertIsNotNone(response, name)
+        return response
+
+    def test_player_settings_supplies_empty_json_attribute(self):
+        player = self.response("player.get_player_settings").find("player")
+        self.assertIsNotNone(player)
+        self.assertEqual(json.loads(player.attrib["settingsJson"]), {})
+
+    def test_friend_list_uses_case_sensitive_empty_container(self):
+        friends = self.response("player.get_friend_list").find("Friends")
+        self.assertIsNotNone(friends)
+        self.assertEqual(list(friends), [])
+
+    def test_tiles_and_content_use_empty_responses(self):
+        for name in ("dynamic_tiles.view", "content_update.latest"):
+            with self.subTest(name=name):
+                self.assertEqual(list(self.response(name)), [])
+
+    def test_universal_profile_has_local_identity_and_version(self):
+        profile = self.response("universal_profile.update").find("universal_profile")
+        self.assertIsNotNone(profile)
+        self.assertEqual(profile.attrib, {
+            "profile_version": "12", "player_id": str(ACCOUNT_ID), "username": PROFILE,
+        })
+
+    def test_post_update_sends_show20_profile_and_login_time(self):
+        response = self.response("mlb_login.post_update")
+        self.assertEqual(response.attrib["is_eula_accepted"], "true")
+        self.assertGreater(int(response.attrib["login_time_epoch"]), 0)
+        self.assertEqual(response.attrib.keys(), {"is_eula_accepted", "login_time_epoch"})
+        profile = response.find("player_profile")
+        self.assertIsNotNone(profile)
+        self.assertEqual(profile.attrib["player_id"], str(ACCOUNT_ID))
+        self.assertEqual(profile.attrib["player_name"], PROFILE)
+
+    def test_subscription_and_presence_names(self):
+        self.assertEqual(NAMES.get(0xA63977A4), "olChatRegisterClient")
+        self.assertEqual(NAMES.get(0xCB941D67), "olPushNotificationRegisterClient")
+        self.assertEqual(NAMES.get(0x01F608D9), "olServiceUpdatePresence")
+
+    def test_default_wallet_contains_show20_attributes(self):
+        wallet = self.response("universal_profile.update_currency").find("wallet")
+        self.assertIsNotNone(wallet)
+        self.assertEqual(wallet.attrib, {
+            "currency": "1000", "faction_tickets": "0",
+            "client_currency_wallet_purchased": "0", "client_currency_wallet_earned": "1000",
+            "client_faction_tickets": "0", "stub_cap_reached": "0",
+        })
+
+    def test_wallet_setting_changes_stubs_and_tickets(self):
+        xml = reply_xml("universal_profile.update_currency", starting_stubs=2500, starting_tickets=50)
+        wallet = ET.fromstring(xml).find("response/wallet")
+        self.assertEqual(wallet.attrib["currency"], "2500")
+        self.assertEqual(wallet.attrib["client_currency_wallet_earned"], "2500")
+        self.assertEqual(wallet.attrib["faction_tickets"], "50")
+        self.assertEqual(wallet.attrib["client_faction_tickets"], "50")
+
+    def test_empty_inventory_and_retirements(self):
+        self.assertEqual(list(self.response("inventory.client")), [])
+        items = self.response("inventory.view").find("items")
+        self.assertIsNotNone(items)
+        self.assertEqual(list(items), [])
+        self.assertEqual(list(self.response("content_update.latest_retirement")), [])
+
+    def test_roster_metadata_matches_deterministic_zip(self):
+        sample = struct.pack("<III", 4, 4, 4) + b"LE26" * 3
+        filename, payload, metadata = roster_bundle("LIVE_ROSTERS", sample)
+        self.assertEqual(roster_bundle("LIVE_ROSTERS", sample), (filename, payload, metadata))
+        self.assertEqual(content_type('{"content_update_type":"LIVE_ROSTERS"}'), "LIVE_ROSTERS")
+        with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+            self.assertEqual(archive.namelist(), ["roster.dat"])
+            self.assertEqual(archive.read("roster.dat"), sample)
+        xml = reply_xml("content_update.latest", roster=metadata)
+        row = ET.fromstring(xml).find("response/content_update")
+        self.assertEqual(set(row.attrib), {
+            "uuid", "created_at", "content_url", "md5", "description", "id", "name", "size",
+        })
+        digest = hashlib.md5(payload, usedforsecurity=False).hexdigest()
+        self.assertEqual(row.attrib["md5"], digest)
+        self.assertEqual(row.attrib["size"], str(len(payload)))
+        self.assertEqual(row.attrib["name"], "LIVE_ROSTERS")
+        self.assertEqual(row.attrib["content_url"], f"http://127.0.0.1/show20-content/LIVE_ROSTERS-{digest}.zip")
+
+    def test_live_roster_source_matches_online_loader(self):
+        self.assertEqual(SOURCES["LIVE_ROSTERS"][:2], ("ROSTER.DAT", b"LE26"))
+
+    def test_no_pending_inventory_rewards(self):
+        items = self.response("inventory.check_for_rewards").find("items")
+        self.assertIsNotNone(items)
+        self.assertEqual(list(items), [])
+
+    def test_roster_rejects_incompatible_sections(self):
+        with self.assertRaisesRegex(ValueError, "section lengths"):
+            roster_bundle("LIVE_ROSTERS", struct.pack("<III", 4, 4, 6) + b"LE26" * 3)
+        with self.assertRaisesRegex(ValueError, "section versions"):
+            roster_bundle("LIVE_ROSTERS", struct.pack("<III", 4, 4, 4) + b"LE25" * 3)
+
+
+class LocalSessionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_login_query_reconnect_and_service_reply(self):
+        transcript = []
+        exchange = await asyncio.to_thread(KeyExchange, test_keys())
+        session = LocalSession(exchange, 0, ping=0.1, log=transcript.append)
+        listener = await asyncio.start_server(session.handle, "127.0.0.1", 0)
+        session.port = listener.sockets[0].getsockname()[1]
+        self.addAsyncCleanup(listener.wait_closed)
+        self.addCleanup(listener.close)
+
+        async def connect(key_byte):
+            reader, writer = await asyncio.open_connection("127.0.0.1", session.port)
+            self.addAsyncCleanup(writer.wait_closed)
+            self.addCleanup(writer.close)
+            size, kind = FRAME_HEADER.unpack(await reader.readexactly(8))
+            self.assertEqual(kind, IDS["olServerPublicKey"])
+            offer = Reader(await reader.readexactly(size - 8))
+            sig_len, pem_len, hash_id, cipher_id, key_bits = [offer.u32() for _ in range(5)]
+            self.assertEqual((sig_len, pem_len, hash_id, cipher_id, key_bits), (256, 451, 1, 1, 128))
+            self.assertEqual(offer.varint(), sig_len)
+            offer.take(sig_len)
+            self.assertEqual(offer.varint(), pem_len)
+            exchange_key = RSA.import_key(offer.take(pem_len))
+            offer.finish()
+            key = bytes([key_byte]) * 16
+            inner = struct.pack("<IB", 16, 16) + key + bytes(4)
+            encrypted = PKCS1_v1_5.new(exchange_key).encrypt(inner)
+            raw = frame("olClientSessionKey", encrypted)
+            writer.write(raw[:7])
+            await writer.drain()
+            writer.write(raw[7:])
+            await writer.drain()
+            return reader, writer, ChunkCodec(key)
+
+        async def send(conn, name, body):
+            _, w, codec = conn
+            w.write(codec.encode(frame(name, body)))
+            await w.drain()
+
+        async def recv(conn, name):
+            reader, _, codec = conn
+            header = await asyncio.wait_for(reader.readexactly(6), 2)
+            magic, flags, size = CHUNK_HEADER.unpack(header)
+            self.assertEqual(magic, 0xA5)
+            data = codec.decode(flags, await asyncio.wait_for(reader.readexactly(size), 2))
+            self.assertEqual(FRAME_HEADER.unpack_from(data), (len(data), IDS[name]))
+            return data[8:]
+
+        auth = await connect(1)
+        await send(auth, "olAuthLoginPS4", string(AUTH_CODE))
+        raw = await recv(auth, "olAuthLoginResult")
+        self.assertEqual(raw[0], 1)
+        auth_ticket = raw[1:]
+        auth[1].close()
+
+        lookup = await connect(2)
+        await send(lookup, "olQueryService", auth_ticket)
+        self.assertEqual(await recv(lookup, "olServiceAnswer"), service_answer(session.port)[8:])
+        lookup[1].close()
+
+        client = await connect(3)
+        await send(client, "olServiceRegisterClient", auth_ticket + NODE)
+        await recv(client, "olServerPing")
+        await send(client, "olClientPong", b"\0")
+        no_args = string("{}") + bytes(8)
+        await send(client, "olServiceRequest", struct.pack("<I", 40) + string("unknown.route") + no_args)
+        await send(client, "olServiceRequest", struct.pack("<I", 41) + string("mlb_login.post_update") + no_args)
+        r = Reader(await recv(client, "olServiceResponse"))
+        self.assertEqual(r.u32(), 41)
+        self.assertEqual(r.string(), "mlb_login.post_update")
+        self.assertIn("<status><id>0</id>", r.string())
+        r.finish()
+        self.assertTrue(any("name=unknown.route registered=1" in line for line in transcript))
+        self.assertTrue(any("UNANSWERED unknown.route id=40" in line for line in transcript))
+        self.assertTrue(any("rx olClientPong" in line for line in transcript))
+
+
+if __name__ == "__main__":
+    unittest.main()

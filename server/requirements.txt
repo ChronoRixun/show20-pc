@@ -1,0 +1,6 @@
+# Windows x64 CPython wheel from the PyCryptodome release on PyPI.
+# Pin and verify SHA-256 for any server dependency from its official release.
+--index-url https://pypi.org/simple
+--only-binary=:all:
+--require-hashes
+pycryptodome==3.23.0 --hash=sha256:c75b52aacc6c0c260f204cbdd834f76edc9fb0d8e0da9fbf8352ef58202564e2

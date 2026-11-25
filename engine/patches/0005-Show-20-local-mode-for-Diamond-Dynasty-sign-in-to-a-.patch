@@ -1,0 +1,1459 @@
+From 4387f5c327cf731b297459a100e35ae8468251ff Mon Sep 17 00:00:00 2001
+From: ChronoRixun <174843372+ChronoRixun@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 16:44:53 -0600
+Subject: [PATCH] Show 20: local mode for Diamond Dynasty (sign-in to a local
+ server)
+
+With BB_SHOW20_LOCAL=1 (CUSA17357 01.00 only) the game's session host
+resolves to the loopback address and port given by BB_SHOW20_PORT, the
+pinned session public key is replaced in memory by the key in
+BB_SHOW20_PUBLIC_KEY (the game's own signature checks stay on), the PSN
+sign-in, availability and authorization code requests are answered as a
+signed-in local user, maintenance and roster downloads are served from
+BB_SHOW20_CONTENT_DIR, and BB_SHOW20_TRACE=1 logs the sign-in milestones.
+In local mode sce::Json getInteger/getUInteger/getBoolean return references,
+as the game reads them. Show 23 and 24 are unchanged.
+---
+ gpu/CMakeLists.txt                            |   3 +-
+ gpu/bbgpu.h                                   |   7 +
+ gpu/bbnet/show20_local.cpp                    | 296 ++++++++++++++++++
+ gpu/shadps4/core/libraries/network/net.cpp    |  51 ++-
+ gpu/shadps4/core/libraries/network/net.h      |   2 +-
+ .../core/libraries/network/net_util.cpp       |  20 +-
+ .../core/libraries/network/p2p_sockets.cpp    |   6 +-
+ .../core/libraries/network/posix_sockets.cpp  |  16 +-
+ gpu/shadps4/core/libraries/np/np_auth.cpp     |  25 +-
+ gpu/shadps4/core/libraries/np/np_handler.cpp  |  28 +-
+ gpu/shadps4/core/libraries/np/np_manager.cpp  |  47 ++-
+ gpu/shim/core/emulator_settings.h             |   7 +-
+ gpu/shim/core/show20.h                        |  24 ++
+ src/probe.c                                   |  19 +-
+ src/runtime_mlb.c                             |  44 ++-
+ src/runtime_services.c                        |   5 +-
+ src/runtime_show20.c                          | 185 ++++++++++-
+ 17 files changed, 696 insertions(+), 89 deletions(-)
+ create mode 100644 gpu/bbnet/show20_local.cpp
+ create mode 100644 gpu/shim/core/show20.h
+
+diff --git a/gpu/CMakeLists.txt b/gpu/CMakeLists.txt
+index 647e245..6501ff7 100644
+--- a/gpu/CMakeLists.txt
++++ b/gpu/CMakeLists.txt
+@@ -190,7 +190,8 @@ list(FILTER BBNET_SOURCES EXCLUDE REGEX
+ find_package(nlohmann_json CONFIG REQUIRED)
+ # show23-online-spike: MLB The Show 23 local service (inert without --show23-local-ca).
+ add_library(bbnet STATIC ${BBNET_SOURCES} "${SHADNET_PROTO_OUT}/shadnet.pb.cc" bbnet/bbnet_glue.cpp
+-    bbnet/show23_local.cpp)
++    bbnet/show23_local.cpp
++    bbnet/show20_local.cpp)
+ target_include_directories(bbnet PRIVATE shim shadps4 shadps4/shadnet "${SHADNET_PROTO_OUT}"
+     third_party/imgui third_party/httplib)
+ target_link_libraries(bbnet PRIVATE nlohmann_json::nlohmann_json)
+diff --git a/gpu/bbgpu.h b/gpu/bbgpu.h
+index 26c24cb..d313aa3 100644
+--- a/gpu/bbgpu.h
++++ b/gpu/bbgpu.h
+@@ -55,6 +55,13 @@ int show23_local_requested(void);
+ void show23_local_login_seen(void);
+ void show23_local_verify(const char *app0, const char *boot_file, const char *serial, const char *app_ver);
+ void show23_local_install_trust(unsigned char *image, uint64_t bytes_from_record);
++int show20_local_requested(void);
++int show20_local_configure(const char *app0, const char *boot_file, const char *serial,
++                           const char *version, int has_patches);
++int show20_local_install(unsigned char *image, uint64_t mapped_size, uint64_t record_available);
++int show20_local_breakpoint(void *context, const void *address);
++void show20_local_flush_trace(void);
++void show20_local_trace(const char *event, int64_t value, int64_t extra);
+ /* Number of symbols registered by the vendored libraries (diagnostics). */
+ unsigned bbgpu_symbol_count(void);
+ #ifdef __cplusplus
+diff --git a/gpu/bbnet/show20_local.cpp b/gpu/bbnet/show20_local.cpp
+new file mode 100644
+index 0000000..20dcd32
+--- /dev/null
++++ b/gpu/bbnet/show20_local.cpp
+@@ -0,0 +1,296 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#include "core/show20.h"
++
++#include <array>
++#include <atomic>
++#include <charconv>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <memory>
++#include <string>
++#include <vector>
++#include <nlohmann/json.hpp>
++#include <openssl/evp.h>
++#include <openssl/pem.h>
++#ifdef _WIN32
++#include <windows.h>
++#endif
++#include "core/emulator_settings.h"
++
++namespace {
++constexpr u64 MainSize = 32345058;
++constexpr std::string_view MainHash =
++    "ee76d99e1840575e262127ece75eba82e09ad375ee67256821c2c71bfaf8d38d";
++constexpr std::string_view RecordHash =
++    "b888929720f05bc15e30917ec5cb16ef73a19546955d8f53d97130ea2bbfa3c0";
++constexpr size_t RecordSize = 452;
++constexpr u16 DefaultPort = 10200;
++std::array<u8, RecordSize> local_record{};
++std::atomic<u16> local_port{0};
++std::atomic<bool> tracing{false};
++std::atomic<unsigned> api_events{0};
++
++bool Enabled(const char* name) {
++    const char* value = std::getenv(name);
++    return value && std::strcmp(value, "1") == 0;
++}
++
++bool DigestMatches(const void* bytes, size_t size, std::string_view hex) {
++    std::array<unsigned char, 32> digest{};
++    unsigned length{};
++    if (EVP_Digest(bytes, size, digest.data(), &length, EVP_sha256(), nullptr) != 1 ||
++        length != digest.size()) {
++        return false;
++    }
++    constexpr char digits[] = "0123456789abcdef";
++    for (size_t i = 0; i < digest.size(); ++i) {
++        if (hex[2 * i] != digits[digest[i] >> 4] || hex[2 * i + 1] != digits[digest[i] & 15]) {
++            return false;
++        }
++    }
++    return true;
++}
++
++int Refuse(const char* reason) {
++    std::fprintf(stderr, "Show 20 local: refused: %s\n", reason);
++    return -1;
++}
++
++#ifdef _WIN32
++struct Site {
++    u32 va;
++    unsigned length;
++    std::array<u8, 8> instruction;
++    const char* label;
++};
++constexpr Site sites[] = {
++    {0x821c61, 4, {0x41, 0x88, 0x45, 0x20}, "maintenance_decoded"},
++    {0x19430e9, 3, {0x48, 0x89, 0xdf}, "key_signature"},
++    {0x1943212, 3, {0x4c, 0x89, 0xf7}, "protected_mode"},
++    {0x13eeadc, 2, {0x84, 0xc0}, "login_queued"},
++    {0x1922a20, 3, {0x48, 0x89, 0xf0}, "login_serialize"},
++    {0x1922df0, 3, {0x8b, 0x4e, 0x0c}, "login_result_read"},
++    {0x13ee886, 4, {0x48, 0x83, 0xf8, 0x1e}, "expiry_delta_seconds"},
++    {0x13ee890, 8, {0x41, 0xc7, 0x46, 0x44, 5, 0, 0, 0}, "auth_state"},
++    {0x13ee9cd, 8, {0x41, 0xc7, 0x46, 0x44, 4, 0, 0, 0}, "auth_state"},
++    {0x13f39fc, 3, {0x4c, 0x89, 0xe7}, "query_send"},
++    {0x13f3758, 7, {0x49, 0x8b, 0xbe, 0xf8, 1, 0, 0}, "answer_dispatch"},
++    {0x1402586, 3, {0x48, 0x89, 0xdf}, "register_send"},
++    {0x1417d74, 3, {0x48, 0x8b, 0x07}, "service_xml_accepted"},
++};
++constexpr size_t ThunkSize = 32;
++struct Event {
++    unsigned site;
++    u64 value;
++    u64 extra;
++    std::atomic<bool> ready{false};
++};
++std::array<Event, 96> events{};
++std::atomic<unsigned> written{0};
++unsigned drained = 0;
++uintptr_t guest_base;
++uintptr_t thunks;
++
++int InstallTrace(u8* image, u64 mapped_size) {
++    for (const auto& site : sites) {
++        if (site.va >= mapped_size || mapped_size - site.va < site.length ||
++            std::memcmp(image + site.va, site.instruction.data(), site.length) != 0) {
++            std::fprintf(stderr, "Show 20 local: trace signature mismatch at +0x%x\n", site.va);
++            return -1;
++        }
++    }
++    const size_t bytes = std::size(sites) * ThunkSize;
++    auto* code = static_cast<u8*>(VirtualAlloc(nullptr, bytes, MEM_COMMIT | MEM_RESERVE,
++                                               PAGE_READWRITE));
++    if (!code) {
++        return Refuse("cannot allocate trace continuations");
++    }
++    // These sites use position-independent instructions. Resume through the displaced
++    // instruction and a register-preserving jump back into the guest.
++    constexpr u8 jump[] = {0xff, 0x25, 0, 0, 0, 0};
++    for (size_t i = 0; i < std::size(sites); ++i) {
++        const auto& site = sites[i];
++        auto* slot = code + i * ThunkSize;
++        std::memcpy(slot, site.instruction.data(), site.length);
++        std::memcpy(slot + site.length, jump, sizeof(jump));
++        const auto next = reinterpret_cast<uintptr_t>(image + site.va + site.length);
++        std::memcpy(slot + site.length + sizeof(jump), &next, sizeof(next));
++    }
++    DWORD old{};
++    if (!VirtualProtect(code, bytes, PAGE_EXECUTE_READ, &old) ||
++        !FlushInstructionCache(GetCurrentProcess(), code, bytes)) {
++        VirtualFree(code, 0, MEM_RELEASE);
++        return Refuse("cannot protect trace continuations");
++    }
++    thunks = reinterpret_cast<uintptr_t>(code);
++    guest_base = reinterpret_cast<uintptr_t>(image);
++    for (const auto& site : sites) {
++        image[site.va] = 0xcc;
++        FlushInstructionCache(GetCurrentProcess(), image + site.va, 1);
++    }
++    return 0;
++}
++#endif
++}
++
++bool Show20::LocalActive() { return LocalPort() != 0; }
++u16 Show20::LocalPort() { return local_port.load(); }
++
++void Show20::Trace(const char* event, s64 first, s64 second) {
++    if (tracing.load() && api_events.fetch_add(1) < 96) {
++        std::printf("Show 20 trace: %s value=%lld extra=%lld\n", event,
++                    static_cast<long long>(first), static_cast<long long>(second));
++    }
++}
++
++extern "C" int show20_local_requested(void) { return Show20::LocalActive(); }
++
++extern "C" void show20_local_trace(const char* event, int64_t value, int64_t extra) {
++    Show20::Trace(event, value, extra);
++}
++
++extern "C" int show20_local_configure(const char* app0, const char* boot_file, const char* serial,
++                                      const char* version, int has_patches) {
++    if (!Enabled("BB_SHOW20_LOCAL")) {
++        return 0;
++    }
++    if (!app0 || !boot_file || !serial || std::strcmp(serial, "CUSA17357") ||
++        !version || std::strcmp(version, "01.00") || Show23::LocalRequested() || has_patches) {
++        return Refuse("requires CUSA17357 01.00, --app0 and a stock boot configuration");
++    }
++    u16 port = DefaultPort;
++    if (const char* value = std::getenv("BB_SHOW20_PORT")) {
++        const char* end = value + std::strlen(value);
++        const auto result = std::from_chars(value, end, port);
++        if (result.ec != std::errc{} || result.ptr != end || !port) {
++            return Refuse("invalid BB_SHOW20_PORT");
++        }
++    }
++    const char* key_path = std::getenv("BB_SHOW20_PUBLIC_KEY");
++    if (!key_path || !*key_path) {
++        return Refuse("BB_SHOW20_PUBLIC_KEY must name the local trust public key");
++    }
++    std::ifstream key(key_path, std::ios::binary);
++    if (!key.read(reinterpret_cast<char*>(local_record.data()), RecordSize - 1) ||
++        key.peek() != std::char_traits<char>::eof() || local_record[RecordSize - 2] != '\n' ||
++        std::memchr(local_record.data(), 0, RecordSize - 1) ||
++        std::memcmp(local_record.data(), "-----BEGIN PUBLIC KEY-----", 26)) {
++        return Refuse("trust key must be a 451-byte LF-encoded public PEM");
++    }
++    std::unique_ptr<BIO, decltype(&BIO_free)> bio{
++        BIO_new_mem_buf(local_record.data(), RecordSize - 1), &BIO_free};
++    std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> pub{
++        bio ? PEM_read_bio_PUBKEY(bio.get(), nullptr, nullptr, nullptr) : nullptr, &EVP_PKEY_free};
++    if (!pub || EVP_PKEY_base_id(pub.get()) != EVP_PKEY_RSA || EVP_PKEY_bits(pub.get()) != 2048) {
++        return Refuse("trust key must be a 2048-bit RSA public key");
++    }
++
++    const auto eboot = std::filesystem::path(app0) / "eboot.bin";
++    std::ifstream source(eboot, std::ios::binary | std::ios::ate);
++    if (!source || source.tellg() != MainSize) {
++        return Refuse("eboot.bin size is outside the verified base build");
++    }
++    std::vector<u8> file(MainSize);
++    source.seekg(0);
++    if (!source.read(reinterpret_cast<char*>(file.data()), file.size()) ||
++        !DigestMatches(file.data(), file.size(), MainHash)) {
++        return Refuse("eboot.bin SHA-256 differs from the verified base build");
++    }
++    std::ifstream record(std::filesystem::path(boot_file).parent_path() / "analysis.json");
++    if (!record) {
++        return Refuse("analysis.json is missing beside the boot image");
++    }
++    const auto analysis = nlohmann::json::parse(record, nullptr, false);
++    if (!analysis.is_object() || analysis.value("source_sha256", std::string{}) != MainHash ||
++        analysis.value("source_bytes", u64{}) != MainSize) {
++        return Refuse("boot image preparation record differs from the verified base build");
++    }
++    EmulatorSettings.SetShadNetSessionDisabled(true);
++    tracing.store(Enabled("BB_SHOW20_TRACE"));
++    local_port.store(port);
++    std::printf("Show 20 local: CUSA17357 01.00 verified, endpoint=127.0.0.1:%u\n", unsigned(port));
++    return 0;
++}
++
++extern "C" int show20_local_install(u8* image, u64 mapped_size, u64 record_available) {
++    if (!Show20::LocalActive()) {
++        return 0;
++    }
++    if (record_available < RecordSize ||
++        !DigestMatches(image + Show20::TrustOffset, RecordSize, RecordHash)) {
++        return Refuse("guest trust record SHA-256 differs from the base image");
++    }
++    std::memcpy(image + Show20::TrustOffset, local_record.data(), local_record.size());
++    std::puts("Show 20 local: RSA trust record installed");
++#ifdef _WIN32
++    if (tracing.load() && InstallTrace(image, mapped_size)) {
++        return -1;
++    }
++#else
++    (void)mapped_size;
++#endif
++    return 0;
++}
++
++extern "C" int show20_local_breakpoint(void* context, const void* address) {
++#ifdef _WIN32
++    if (!thunks) {
++        return 0;
++    }
++    auto& ctx = *static_cast<CONTEXT*>(context);
++    const auto va = reinterpret_cast<uintptr_t>(address) - guest_base;
++    for (unsigned i = 0; i < std::size(sites); ++i) {
++        if (va != sites[i].va) {
++            continue;
++        }
++        const unsigned pos = written.fetch_add(1);
++        if (pos < events.size()) {
++            auto& event = events[pos];
++            event.site = i;
++            if (va == 0x821c61) {
++                u32 epoch{};
++                const auto* state = reinterpret_cast<const u8*>(ctx.R13);
++                std::memcpy(&epoch, state + 0x50, sizeof(epoch));
++                event.value = ctx.Rax & 0xff;
++                event.extra = epoch;
++            } else if (va == 0x19430e9) {
++                event.value = ctx.R14 & 0xff;
++            } else if (va == 0x13eeadc) {
++                event.value = (ctx.Rax & 0xff) != 0;
++            } else if (va == 0x13ee886) {
++                event.value = ctx.Rax;
++            } else if (va == 0x13ee890 || va == 0x13ee9cd) {
++                event.value = sites[i].instruction[4];
++            } else if (va == 0x13f3758) {
++                const auto* message = reinterpret_cast<const u8*>(ctx.R15);
++                u32 addr{};
++                std::memcpy(&addr, message + 0x20, sizeof(addr));
++                event.value = __builtin_bswap32(addr);
++                event.extra = unsigned(message[0x30]) * 256 + message[0x31];
++            }
++            event.ready.store(true, std::memory_order_release);
++        }
++        ctx.Rip = thunks + i * ThunkSize;
++        return 1;
++    }
++#else
++    (void)context;
++    (void)address;
++#endif
++    return 0;
++}
++
++extern "C" void show20_local_flush_trace(void) {
++#ifdef _WIN32
++    while (drained < events.size() && events[drained].ready.load(std::memory_order_acquire)) {
++        const auto& event = events[drained++];
++        const auto& site = sites[event.site];
++        std::printf("Show 20 trace: %s +0x%x value=%llu extra=%llu\n", site.label, site.va,
++                    static_cast<unsigned long long>(event.value),
++                    static_cast<unsigned long long>(event.extra));
++    }
++#endif
++}
+diff --git a/gpu/shadps4/core/libraries/network/net.cpp b/gpu/shadps4/core/libraries/network/net.cpp
+index 971618e..dc7aa95 100644
+--- a/gpu/shadps4/core/libraries/network/net.cpp
++++ b/gpu/shadps4/core/libraries/network/net.cpp
+@@ -12,6 +12,7 @@
+ 
+ #include <core/libraries/kernel/kernel.h>
+ #include <magic_enum/magic_enum.hpp>
++#include <cstring>
+ #include "common/assert.h"
+ #include "common/error.h"
+ #include "common/logging/log.h"
+@@ -20,6 +21,7 @@
+ #include "core/libraries/error_codes.h"
+ #include "core/libraries/libs.h"
+ #include "core/libraries/network/net.h"
++#include "core/show20.h"
+ #include "net_epoll.h"
+ #include "net_error.h"
+ #include "net_resolver.h"
+@@ -542,6 +544,25 @@ int PS4_SYSV_ABI sceNetConnect(OrbisNetId s, const OrbisNetSockaddr* addr, u32 a
+         return ORBIS_NET_ERROR_ENOTINIT;
+     }
+ 
++    if (Show20::LocalActive()) {
++        if (!addr || addrlen != sizeof(OrbisNetSockaddrIn)) {
++            return ORBIS_NET_ERROR_EINVAL;
++        }
++        OrbisNetSockaddrIn local{};
++        std::memcpy(&local, addr, sizeof(local));
++        const u16 port = Show20::LocalPort();
++        if (local.sin_family != ORBIS_NET_AF_INET || local.sin_addr != htonl(INADDR_LOOPBACK) ||
++            (local.sin_port != htons(10000) && local.sin_port != htons(port))) {
++            Show20::Trace("net_connect_offline", s, ntohs(local.sin_port));
++            return ORBIS_NET_ERROR_ENETUNREACH;
++        }
++        local.sin_port = htons(port);
++        const int result = NetErrorHandler([&] {
++            return sys_connect(s, reinterpret_cast<const OrbisNetSockaddr*>(&local), addrlen);
++        });
++        Show20::Trace("net_connect", s, static_cast<u32>(result));
++        return result;
++    }
+     return NetErrorHandler([&] { return sys_connect(s, addr, addrlen); });
+ }
+ 
+@@ -1030,7 +1051,35 @@ int PS4_SYSV_ABI sceNetGetRouteInfo() {
+     return ORBIS_OK;
+ }
+ 
+-int PS4_SYSV_ABI sceNetGetSockInfo() {
++int PS4_SYSV_ABI sceNetGetSockInfo(OrbisNetId s, void* info, int count, int flags) {
++    if (Show20::LocalActive()) {
++        if (!info || count != 1 || flags != 0) {
++            return ORBIS_NET_ERROR_EINVAL;
++        }
++        auto file = FDTable::Instance()->GetSocket(s);
++        if (!file || !file->socket) {
++            return ORBIS_NET_ERROR_EBADF;
++        }
++        auto socket = file->socket;
++        std::scoped_lock lock{socket->m_mutex};
++        const auto host = socket->Native();
++        if (!host) {
++            return ORBIS_NET_ERROR_ENOTSOCK;
++        }
++#ifdef _WIN32
++        u_long available{};
++        if (ioctlsocket(*host, FIONREAD, &available) != 0) {
++#else
++        int available{};
++        if (ioctl(*host, FIONREAD, &available) != 0) {
++#endif
++            return ORBIS_NET_ERROR_EBADF;
++        }
++        // CUSA17357's receive worker reads the pending receive count here.
++        const u32 pending_bytes = static_cast<u32>(available);
++        std::memcpy(static_cast<u8*>(info) + 0x2c, &pending_bytes, sizeof(pending_bytes));
++        return 1;
++    }
+     LOG_ERROR(Lib_Net, "(STUBBED) called");
+     return ORBIS_OK;
+ }
+diff --git a/gpu/shadps4/core/libraries/network/net.h b/gpu/shadps4/core/libraries/network/net.h
+index 1dab1bd..1e1fb29 100644
+--- a/gpu/shadps4/core/libraries/network/net.h
++++ b/gpu/shadps4/core/libraries/network/net.h
+@@ -395,7 +395,7 @@ int PS4_SYSV_ABI sceNetGetNameToIndex();
+ int PS4_SYSV_ABI sceNetGetpeername(OrbisNetId s, OrbisNetSockaddr* addr, u32* paddrlen);
+ int PS4_SYSV_ABI sceNetGetRandom();
+ int PS4_SYSV_ABI sceNetGetRouteInfo();
+-int PS4_SYSV_ABI sceNetGetSockInfo();
++int PS4_SYSV_ABI sceNetGetSockInfo(OrbisNetId s, void* info, int count, int flags);
+ int PS4_SYSV_ABI sceNetGetSockInfo6();
+ int PS4_SYSV_ABI sceNetGetsockname(OrbisNetId s, OrbisNetSockaddr* addr, u32* paddrlen);
+ int PS4_SYSV_ABI sceNetGetsockopt(OrbisNetId s, int level, int optname, void* optval, u32* optlen);
+diff --git a/gpu/shadps4/core/libraries/network/net_util.cpp b/gpu/shadps4/core/libraries/network/net_util.cpp
+index 71a708b..8a7fe7d 100644
+--- a/gpu/shadps4/core/libraries/network/net_util.cpp
++++ b/gpu/shadps4/core/libraries/network/net_util.cpp
+@@ -38,7 +38,7 @@ typedef int net_socket;
+ #include <string.h>
+ #include "common/assert.h"
+ #include "common/logging/log.h"
+-#include "core/show23.h"
++#include "core/show20.h"
+ #include "core/libraries/error_codes.h"
+ #include "net.h"
+ #include "net_error.h"
+@@ -349,7 +349,7 @@ u32 NetUtilInternal::GetNatType() const {
+ 
+ bool NetUtilInternal::RetrieveIp() {
+     std::scoped_lock lock{m_mutex};
+-    if (Show23::LocalRequested()) {
++    if (LocalService::LoopbackOnly()) {
+         ip = "127.0.0.1"; // Show 23 local service: no outside probe
+         return true;
+     }
+@@ -393,6 +393,22 @@ bool NetUtilInternal::RetrieveIp() {
+ }
+ 
+ int NetUtilInternal::ResolveHostname(const char* hostname, Libraries::Net::OrbisNetInAddr* addr) {
++    if (Show20::LocalActive()) {
++        if (!hostname || !addr) {
++            return ORBIS_NET_ERETURN;
++        }
++        std::string_view host{hostname};
++        if (host.ends_with('.')) {
++            host.remove_suffix(1);
++        }
++        if (host != Show20::SessionHost && host != "localhost" && host != "127.0.0.1") {
++            Show20::Trace("dns_offline", 0);
++            return ORBIS_NET_ERETURN;
++        }
++        addr->inaddr_addr = htonl(INADDR_LOOPBACK);
++        Show20::Trace("dns_loopback", 1);
++        return ORBIS_OK;
++    }
+     if (Show23::LocalRequested()) {
+         // Show 23 local service: only the game's service names and loopback resolve.
+         u32 address{};
+diff --git a/gpu/shadps4/core/libraries/network/p2p_sockets.cpp b/gpu/shadps4/core/libraries/network/p2p_sockets.cpp
+index f2f65cc..67355b1 100644
+--- a/gpu/shadps4/core/libraries/network/p2p_sockets.cpp
++++ b/gpu/shadps4/core/libraries/network/p2p_sockets.cpp
+@@ -22,7 +22,7 @@
+ #include "common/assert.h"
+ #include "common/logging/log.h"
+ #include "common/singleton.h"
+-#include "core/show23.h"
++#include "core/show20.h"
+ #include "core/libraries/kernel/kernel.h"
+ #include "core/libraries/network/net_util.h"
+ #include "net.h"
+@@ -194,7 +194,7 @@ public:
+         sockaddr_in bind_addr{};
+         bind_addr.sin_family = AF_INET;
+         // show23-online-spike: the Show 23 local service keeps the P2P transport on loopback.
+-        bind_addr.sin_addr.s_addr = htonl(Show23::LocalRequested() ? INADDR_LOOPBACK : INADDR_ANY);
++        bind_addr.sin_addr.s_addr = htonl(LocalService::LoopbackOnly() ? INADDR_LOOPBACK : INADDR_ANY);
+         bind_addr.sin_port = htons(requested_port);
+ 
+         if (::bind(host_socket, reinterpret_cast<sockaddr*>(&bind_addr), sizeof(bind_addr)) < 0) {
+@@ -310,7 +310,7 @@ public:
+         dest.sin_family = AF_INET;
+         dest.sin_addr.s_addr = dest_addr_nbo;
+         dest.sin_port = dest_port_nbo;
+-        if (Show23::LocalRequested() && (ntohl(dest_addr_nbo) >> 24) != 127) {
++        if (LocalService::LoopbackOnly() && (ntohl(dest_addr_nbo) >> 24) != 127) {
+             return -1; // show23-online-spike: no P2P datagrams leave loopback
+         }
+ 
+diff --git a/gpu/shadps4/core/libraries/network/posix_sockets.cpp b/gpu/shadps4/core/libraries/network/posix_sockets.cpp
+index 6228422..2e578a5 100644
+--- a/gpu/shadps4/core/libraries/network/posix_sockets.cpp
++++ b/gpu/shadps4/core/libraries/network/posix_sockets.cpp
+@@ -10,7 +10,7 @@
+ #ifndef _WIN32
+ #include <sys/stat.h>
+ #endif
+-#include "core/show23.h"
++#include "core/show20.h"
+ #include "net_error.h"
+ #include "sockets.h"
+ 
+@@ -223,7 +223,7 @@ int PosixSocket::Bind(const OrbisNetSockaddr* addr, u32 addrlen) {
+     std::scoped_lock lock{m_mutex};
+     sockaddr addr2;
+     convertOrbisNetSockaddrToPosix(addr, &addr2);
+-    if (Show23::LocalRequested() && !Show23Loopback(&addr2)) {
++    if (LocalService::LoopbackOnly() && !Show23Loopback(&addr2)) {
+         auto* in = reinterpret_cast<sockaddr_in*>(&addr2);
+         if (addr2.sa_family != AF_INET || in->sin_addr.s_addr != htonl(INADDR_ANY)) {
+             return Show23Unreachable();
+@@ -235,7 +235,7 @@ int PosixSocket::Bind(const OrbisNetSockaddr* addr, u32 addrlen) {
+ 
+ int PosixSocket::Listen(int backlog) {
+     std::scoped_lock lock{m_mutex};
+-    if (Show23::LocalRequested()) {
++    if (LocalService::LoopbackOnly()) {
+         sockaddr_storage bound{};
+         socklen_t len = sizeof(bound);
+         if (getsockname(sock, reinterpret_cast<sockaddr*>(&bound), &len) != 0 ||
+@@ -283,7 +283,7 @@ static int socket_is_ready(int sock, bool is_read = true) {
+ 
+ int PosixSocket::SendMessage(const OrbisNetMsghdr* msg, int flags) {
+     std::scoped_lock lock{m_mutex};
+-    if (Show23::LocalRequested()) {
++    if (LocalService::LoopbackOnly()) {
+         sockaddr to{};
+         if (msg != nullptr && msg->msg_name != nullptr) {
+             convertOrbisNetSockaddrToPosix(static_cast<const OrbisNetSockaddr*>(msg->msg_name), &to);
+@@ -371,7 +371,7 @@ int PosixSocket::SendPacket(const void* msg, u32 len, int flags, const OrbisNetS
+     }
+ #endif
+     const auto posix_flags = convertOrbisFlagsToPosix(socket_type, flags);
+-    if (Show23::LocalRequested()) {
++    if (LocalService::LoopbackOnly()) {
+         sockaddr dest{};
+         convertOrbisNetSockaddrToPosix(to, &dest);
+         if (!(to != nullptr ? Show23Loopback(&dest) : Show23LoopbackPeer(sock)) ||
+@@ -472,7 +472,7 @@ int PosixSocket::ReceivePacket(void* buf, u32 len, int flags, OrbisNetSockaddr*
+     }
+ #endif
+     const auto posix_flags = convertOrbisFlagsToPosix(socket_type, flags);
+-    if (Show23::LocalRequested() && !Show23LocalDatagramEndpoint(sock)) {
++    if (LocalService::LoopbackOnly() && !Show23LocalDatagramEndpoint(sock)) {
+         return Show23Unreachable();
+     }
+     if (from == nullptr) {
+@@ -499,7 +499,7 @@ SocketPtr PosixSocket::Accept(OrbisNetSockaddr* addr, u32* addrlen) {
+ #else
+     if (new_socket >= 0) {
+ #endif
+-        if (Show23::LocalRequested() && !Show23LoopbackPeer(new_socket)) {
++        if (LocalService::LoopbackOnly() && !Show23LoopbackPeer(new_socket)) {
+ #ifdef _WIN32
+             closesocket(new_socket);
+ #else
+@@ -522,7 +522,7 @@ int PosixSocket::Connect(const OrbisNetSockaddr* addr, u32 namelen) {
+     std::scoped_lock lock{m_mutex};
+     sockaddr addr2;
+     convertOrbisNetSockaddrToPosix(addr, &addr2);
+-    if (Show23::LocalRequested() && !Show23Loopback(&addr2)) {
++    if (LocalService::LoopbackOnly() && !Show23Loopback(&addr2)) {
+         LOG_INFO(Lib_Net, "Show 23 local: connect outside loopback refused");
+         return Show23Unreachable();
+     }
+diff --git a/gpu/shadps4/core/libraries/np/np_auth.cpp b/gpu/shadps4/core/libraries/np/np_auth.cpp
+index d963708..f18df48 100644
+--- a/gpu/shadps4/core/libraries/np/np_auth.cpp
++++ b/gpu/shadps4/core/libraries/np/np_auth.cpp
+@@ -4,7 +4,7 @@
+ #include <mutex>
+ #include "common/logging/log.h"
+ #include "core/emulator_settings.h"
+-#include "core/show23.h"
++#include "core/show20.h"
+ #include "core/libraries/error_codes.h"
+ #include "core/libraries/libs.h"
+ #include "core/libraries/np/np_auth.h"
+@@ -16,7 +16,7 @@ namespace Libraries::Np::NpAuth {
+ static bool g_shadnet_enabled = false;
+ // Show 23 local service: the verified local session counts as a signed-in account.
+ static bool HasAccountService() {
+-    return g_shadnet_enabled || Show23::LocalActive();
++    return g_shadnet_enabled || LocalService::Active();
+ }
+ static s32 g_active_auth_requests = 0;
+ static std::mutex g_auth_request_mutex;
+@@ -114,15 +114,21 @@ s32 GetAuthorizationCode(s32 req_id, const OrbisNpAuthGetAuthorizationCodeParame
+     }
+ 
+     request.state = NpAuthRequestState::Complete;
+-    if (Show23::LocalActive()) {
++    if (LocalService::Active()) {
+         // Show 23 local service: a fixed code for the local server; nothing outside is asked.
+         std::memset(auth_code, 0, sizeof(OrbisNpAuthorizationCode));
+-        std::strncpy(auth_code->code, Show23::LocalAuthCode, sizeof(auth_code->code) - 1);
++        const char* code = Show20::LocalActive() ? Show20::AuthCode : Show23::LocalAuthCode;
++        const s32 issuer = Show20::LocalActive() ? Show20::IssuerId : Show23::LocalIssuerId;
++        std::strncpy(auth_code->code, code, sizeof(auth_code->code) - 1);
+         if (issuer_id != nullptr) {
+-            *issuer_id = Show23::LocalIssuerId;
++            *issuer_id = issuer;
+         }
+         request.result = ORBIS_OK;
+-        LOG_INFO(Lib_NpAuth, "Show 23 local sign-in code issued, req_id = {:#x}", req_id);
++        if (Show20::LocalActive()) {
++            Show20::Trace("np_auth_code", std::strlen(code), issuer);
++        } else {
++            LOG_INFO(Lib_NpAuth, "Show 23 local sign-in code issued, req_id = {:#x}", req_id);
++        }
+         return ORBIS_OK;
+     }
+     if (!g_shadnet_enabled) {
+@@ -182,7 +188,9 @@ sceNpAuthGetAuthorizationCode(s32 req_id, const OrbisNpAuthGetAuthorizationCodeP
+ s32 PS4_SYSV_ABI
+ sceNpAuthGetAuthorizationCodeA(s32 req_id, const OrbisNpAuthGetAuthorizationCodeParameterA* param,
+                                OrbisNpAuthorizationCode* auth_code, s32* issuer_id) {
+-    return GetAuthorizationCode(req_id, param, 0, auth_code, issuer_id);
++    const auto result = GetAuthorizationCode(req_id, param, 0, auth_code, issuer_id);
++    Show20::Trace("np_auth_start_return", static_cast<u32>(result));
++    return result;
+ }
+ 
+ s32 PS4_SYSV_ABI
+@@ -332,6 +340,7 @@ s32 PS4_SYSV_ABI sceNpAuthWaitAsync(s32 req_id, s32* result) {
+     // Since we're not actually performing any sort of network request here,
+     // we can just set result based on the request and return.
+     *result = g_auth_requests[req_index].result;
++    Show20::Trace("np_auth_poll", 0, static_cast<u32>(*result));
+     LOG_WARNING(Lib_NpAuth, "called req_id = {:#x}, returning result = {:#x}", req_id,
+                 static_cast<u32>(*result));
+     return ORBIS_OK;
+@@ -401,4 +410,4 @@ void RegisterLib(Core::Loader::SymbolsResolver* sym) {
+     LIB_FUNCTION("uaB-LoJqHis", "libSceNpAuthCompat", 1, "libSceNpAuth", sceNpAuthGetIdToken);
+ };
+ 
+-} // namespace Libraries::Np::NpAuth
+\ No newline at end of file
++} // namespace Libraries::Np::NpAuth
+diff --git a/gpu/shadps4/core/libraries/np/np_handler.cpp b/gpu/shadps4/core/libraries/np/np_handler.cpp
+index 9e725c7..70c5997 100644
+--- a/gpu/shadps4/core/libraries/np/np_handler.cpp
++++ b/gpu/shadps4/core/libraries/np/np_handler.cpp
+@@ -9,7 +9,7 @@
+ #include "common/elf_info.h"
+ #include "common/logging/log.h"
+ #include "core/emulator_settings.h"
+-#include "core/show23.h"
++#include "core/show20.h"
+ #include "core/libraries/invitation_dialog/invitation_dialog.h"
+ #include "core/libraries/network/net_upnp.h"
+ #include "core/libraries/np/np_error.h"
+@@ -58,7 +58,7 @@ std::pair<std::string, u16> NpHandler::ParseServerAddress() const {
+ }
+ 
+ bool NpHandler::ConnectUserById(s32 user_id) {
+-    if (Show23::LocalRequested()) {
++    if (LocalService::LoopbackOnly()) {
+         return false; // Show 23 local service: no shadNet connection
+     }
+     if (!EmulatorSettings.IsShadNetEnabled())
+@@ -200,7 +200,7 @@ void NpHandler::Shutdown() {
+ 
+ bool NpHandler::ConnectUser(s32 user_id, const std::string& host, u16 port, const std::string& npid,
+                             const std::string& password, const std::string& token) {
+-    if (Show23::LocalRequested()) {
++    if (LocalService::LoopbackOnly()) {
+         return false; // Show 23 local service: no shadNet connection
+     }
+     LOG_INFO(NpHandler, "Connecting user_id={} npid='{}' to {}:{} (timeout {}s)", user_id, npid,
+@@ -431,7 +431,7 @@ static s32 Show23LocalUserId() {
+ }
+ 
+ bool NpHandler::IsPsnSignedIn(s32 user_id) const {
+-    if (Show23::LocalActive()) {
++    if (LocalService::Active()) {
+         return UserManagement.GetUserByID(user_id) != nullptr;
+     }
+     std::lock_guard lock(m_mutex_clients);
+@@ -440,7 +440,7 @@ bool NpHandler::IsPsnSignedIn(s32 user_id) const {
+ }
+ 
+ bool NpHandler::IsAnySignedIn() const {
+-    if (Show23::LocalActive()) {
++    if (LocalService::Active()) {
+         return Show23LocalUserId() != -1;
+     }
+     std::lock_guard lock(m_mutex_clients);
+@@ -451,9 +451,9 @@ bool NpHandler::IsAnySignedIn() const {
+ }
+ 
+ OrbisNpId NpHandler::GetNpId(s32 user_id) const {
+-    if (Show23::LocalActive()) {
++    if (LocalService::Active()) {
+         OrbisNpId id{};
+-        std::strncpy(id.handle.data, Show23::LocalOnlineId, sizeof(id.handle.data));
++        std::strncpy(id.handle.data, LocalService::OnlineId(), sizeof(id.handle.data));
+         return id;
+     }
+     std::lock_guard lock(m_mutex_clients);
+@@ -472,8 +472,8 @@ std::string NpHandler::GetAvatarUrl(s32 user_id) const {
+ }
+ 
+ OrbisNpAccountId NpHandler::GetAccountId(s32 user_id) const {
+-    if (Show23::LocalActive()) {
+-        return static_cast<OrbisNpAccountId>(Show23::LocalAccountId);
++    if (LocalService::Active()) {
++        return static_cast<OrbisNpAccountId>(LocalService::AccountId());
+     }
+     std::lock_guard lock(m_mutex_clients);
+     auto it = m_clients.find(user_id);
+@@ -524,7 +524,7 @@ std::string JsonEscape(const std::string& in) {
+ bool NpHandler::SendSessionInvitation(s32 user_id, const std::string& session_id,
+                                       const std::vector<std::string>& to,
+                                       const std::string& message) {
+-    if (Show23::LocalRequested()) {
++    if (LocalService::LoopbackOnly()) {
+         return false; // Show 23 local service: no invitations
+     }
+     if (session_id.empty() || to.empty()) {
+@@ -712,8 +712,8 @@ u32 NpHandler::GetLocalIpAddr(s32 user_id) const {
+ }
+ 
+ s32 NpHandler::GetUserIdByAccountId(u64 account_id) const {
+-    if (Show23::LocalActive()) {
+-        return account_id == Show23::LocalAccountId ? Show23LocalUserId() : -1;
++    if (LocalService::Active()) {
++        return account_id == LocalService::AccountId() ? Show23LocalUserId() : -1;
+     }
+     std::lock_guard lock(m_mutex_clients);
+     for (auto& [uid, client] : m_clients) {
+@@ -724,8 +724,8 @@ s32 NpHandler::GetUserIdByAccountId(u64 account_id) const {
+ }
+ 
+ s32 NpHandler::GetUserIdByOnlineId(const OrbisNpOnlineId& online_id) const {
+-    if (Show23::LocalActive()) {
+-        return strncmp(online_id.data, Show23::LocalOnlineId, ORBIS_NP_ONLINEID_MAX_LENGTH) == 0
++    if (LocalService::Active()) {
++        return strncmp(online_id.data, LocalService::OnlineId(), ORBIS_NP_ONLINEID_MAX_LENGTH) == 0
+                    ? Show23LocalUserId()
+                    : -1;
+     }
+diff --git a/gpu/shadps4/core/libraries/np/np_manager.cpp b/gpu/shadps4/core/libraries/np/np_manager.cpp
+index f788c3e..4df2abe 100644
+--- a/gpu/shadps4/core/libraries/np/np_manager.cpp
++++ b/gpu/shadps4/core/libraries/np/np_manager.cpp
+@@ -13,7 +13,7 @@
+ #include <core/user_settings.h>
+ #include "common/elf_info.h"
+ #include "common/logging/log.h"
+-#include "core/show23.h"
++#include "core/show20.h"
+ #include "core/emulator_settings.h"
+ #include "core/libraries/error_codes.h"
+ #include "core/libraries/kernel/process.h"
+@@ -28,7 +28,7 @@ namespace Libraries::Np::NpManager {
+ 
+ static bool remote_account_service = false;
+ static bool HasAccountService() {
+-    return remote_account_service || Show23::LocalActive();
++    return remote_account_service || LocalService::Active();
+ }
+ static s32 g_firmware_version = -1;
+ static s32 g_active_requests = 0;
+@@ -226,9 +226,11 @@ s32 PS4_SYSV_ABI sceNpCheckNpAvailabilityA(s32 req_id,
+     if (!req)
+         return err;
+     if (!HasAccountService() || !Libraries::Np::NpHandler::GetInstance().IsPsnSignedIn(user_id)) {
++        Show20::Trace("np_availability", static_cast<u32>(ORBIS_NP_ERROR_SIGNED_OUT), user_id);
+         return CompleteRequest(*req, ORBIS_NP_ERROR_SIGNED_OUT);
+     }
+     LOG_DEBUG(Lib_NpManager, "req_id = {:#x}, user_id = {}", req_id, user_id);
++    Show20::Trace("np_availability", ORBIS_OK, user_id);
+     return CompleteRequest(*req, ORBIS_OK);
+ }
+ 
+@@ -872,10 +874,14 @@ static void QueueNpStateEvent(Libraries::UserService::OrbisUserServiceUserId use
+ 
+ // show23-online-spike: the runtime's user service handed the game its LOGIN event.
+ void Show23LocalLoginSeen() {
+-    if (Show23::LocalActive() && !g_show23_login_seen.load()) {
++    if (LocalService::Active() && !g_show23_login_seen.load()) {
+         g_show23_login_time.store(std::chrono::steady_clock::now().time_since_epoch().count());
+         g_show23_login_seen.store(true);
+-        LOG_INFO(Lib_NpManager, "Show 23 local: the game read its LOGIN event; SignedIn may be told");
++        if (Show20::LocalActive()) {
++            Show20::Trace("user_login_event", 1);
++        } else {
++            LOG_INFO(Lib_NpManager, "Show 23 local: the game read its LOGIN event; SignedIn may be told");
++        }
+     }
+ }
+ 
+@@ -883,7 +889,7 @@ void NotifyNpStateFromUserServiceEvent(Libraries::UserService::OrbisUserServiceE
+                                        Libraries::UserService::OrbisUserServiceUserId user_id) {
+     switch (event_type) {
+     case Libraries::UserService::OrbisUserServiceEventType::Login:
+-        if (Show23::LocalActive()) {
++        if (LocalService::Active()) {
+             // the local user counts as signed in at once; no connection is made.
+             QueueNpStateEvent(user_id, OrbisNpState::SignedIn);
+         } else if (HasAccountService()) {
+@@ -894,7 +900,7 @@ void NotifyNpStateFromUserServiceEvent(Libraries::UserService::OrbisUserServiceE
+         }
+         break;
+     case Libraries::UserService::OrbisUserServiceEventType::Logout:
+-        if (Show23::LocalActive()) {
++        if (LocalService::Active()) {
+             QueueNpStateEvent(user_id, OrbisNpState::SignedOut);
+         } else if (HasAccountService()) {
+             // Handler disconnects the user and fires SignedOut via the bridge.
+@@ -932,8 +938,10 @@ static s32 RegisterStateCallbackA(OrbisNpStateCallbackA callback, void* userdata
+         entry.func = callback;
+         entry.userdata = userdata;
+         entry.in_use = true;
+-        entry.initial_pending = Show23::LocalActive();
+-        if (entry.initial_pending) {
++        entry.initial_pending = LocalService::Active();
++        if (Show20::LocalActive()) {
++            Show20::Trace("np_callback_registered", i + 1);
++        } else if (entry.initial_pending) {
+             LOG_INFO(Lib_NpManager, "Show 23 local: state callback {} will be told SignedIn",
+                      i + 1);
+         }
+@@ -975,7 +983,7 @@ static void DispatchPendingNpStateCallbacks() {
+     const auto local_user = Show23LocalUser();
+     {
+         std::scoped_lock lk{g_np_state_events_mutex, g_np_state_callbacks_mutex};
+-        if (Show23::LocalActive() && Show23LoginSettled() &&
++        if (LocalService::Active() && Show23LoginSettled() &&
+             local_user != Libraries::UserService::ORBIS_USER_SERVICE_USER_ID_INVALID) {
+             for (auto& entry : g_np_state_callbacks) {
+                 if (entry.in_use && entry.initial_pending) {
+@@ -999,11 +1007,16 @@ static void DispatchPendingNpStateCallbacks() {
+         }
+     }
+     if (!initial_a.empty() || initial_legacy.func || initial_toolkit.func || initial_reach.func) {
+-        LOG_INFO(Lib_NpManager,
+-                 "Show 23 local: SignedIn delivered to {} state callback(s){}{}{} for user {}",
+-                 initial_a.size(), initial_legacy.func ? " + legacy" : "",
+-                 initial_toolkit.func ? " + toolkit" : "",
+-                 initial_reach.func ? " + reachability" : "", local_user);
++        if (Show20::LocalActive()) {
++            Show20::Trace("np_signed_in_delivered", local_user, initial_a.size() +
++                          bool(initial_legacy.func) + bool(initial_toolkit.func));
++        } else {
++            LOG_INFO(Lib_NpManager,
++                     "Show 23 local: SignedIn delivered to {} state callback(s){}{}{} for user {}",
++                     initial_a.size(), initial_legacy.func ? " + legacy" : "",
++                     initial_toolkit.func ? " + toolkit" : "",
++                     initial_reach.func ? " + reachability" : "", local_user);
++        }
+         OrbisNpId np_id = Libraries::Np::NpHandler::GetInstance().GetNpId(local_user);
+         if (initial_legacy.func != nullptr) {
+             initial_legacy.func(local_user, OrbisNpState::SignedIn, &np_id, initial_legacy.userdata);
+@@ -1104,7 +1117,7 @@ s32 PS4_SYSV_ABI sceNpRegisterStateCallback(OrbisNpStateCallback callback, void*
+     LOG_INFO(Lib_NpManager, "called, userdata = {}", userdata);
+     LegacyNpStateCb.func = callback;
+     LegacyNpStateCb.userdata = userdata;
+-    g_show23_legacy_initial = Show23::LocalActive(); // show23-online-spike
++    g_show23_legacy_initial = LocalService::Active(); // show23-online-spike
+     return ORBIS_OK;
+ }
+ 
+@@ -1145,7 +1158,7 @@ s32 PS4_SYSV_ABI sceNpRegisterNpReachabilityStateCallback(OrbisNpReachabilitySta
+     NpReachabilityCb.userdata = userdata;
+     // Reset the per-user cache so the next state transition reports fresh.
+     g_np_reachability_last.clear();
+-    g_show23_reach_initial = Show23::LocalActive(); // show23-online-spike
++    g_show23_reach_initial = LocalService::Active(); // show23-online-spike
+     return ORBIS_OK;
+ }
+ 
+@@ -1167,7 +1180,7 @@ s32 PS4_SYSV_ABI sceNpRegisterStateCallbackForToolkit(OrbisNpStateCallbackForNpT
+     std::scoped_lock lk{g_np_state_callbacks_mutex};
+     NpStateCbForNp.func = callback;
+     NpStateCbForNp.userdata = userdata;
+-    g_show23_toolkit_initial = Show23::LocalActive() && callback != nullptr; // show23-online-spike
++    g_show23_toolkit_initial = LocalService::Active() && callback != nullptr; // show23-online-spike
+     return ORBIS_OK;
+ }
+ 
+diff --git a/gpu/shim/core/emulator_settings.h b/gpu/shim/core/emulator_settings.h
+index 1c1199d..bf6e1fc 100644
+--- a/gpu/shim/core/emulator_settings.h
++++ b/gpu/shim/core/emulator_settings.h
+@@ -6,7 +6,7 @@
+ #include <cstdlib>
+ #include <string>
+ #include "common/types.h"
+-#include "core/show23.h"
++#include "core/show20.h"
+ 
+ u32 BbDisplayRefreshHz(); // bbgpu.cpp: primary display refresh rate, 60 when unknown
+ 
+@@ -79,7 +79,10 @@ public:
+         return v && v[0] ? v : fallback;
+     }
+     // show23-online-spike: the Show 23 local service needs the network libraries (loopback only).
+-    bool IsConnectedToNetwork() { static const auto value = Flag("BB_ONLINE", false); return value || Show23::LocalRequested(); }
++    bool IsConnectedToNetwork() {
++        static const auto value = Flag("BB_ONLINE", false);
++        return value || LocalService::LoopbackOnly();
++    }
+     bool IsShadNetEnabled() { return IsConnectedToNetwork() && !shadnet_session_disabled.load(); }
+     void SetShadNetSessionDisabled(bool v) { shadnet_session_disabled.store(v); }
+     std::string GetShadNetServer() { return Text("BB_SHADNET_SERVER", "127.0.0.1:31313"); }
+diff --git a/gpu/shim/core/show20.h b/gpu/shim/core/show20.h
+new file mode 100644
+index 0000000..3e7a504
+--- /dev/null
++++ b/gpu/shim/core/show20.h
+@@ -0,0 +1,24 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++
++#include "core/show23.h"
++
++namespace Show20 {
++inline constexpr const char* OnlineId = "Player";
++inline constexpr const char* AuthCode = "Show20LocalAuthorization";
++inline constexpr u64 AccountId = 20000001;
++inline constexpr s32 IssuerId = 256;
++inline constexpr u64 TrustOffset = 0x1b83ff0;
++inline constexpr std::string_view SessionHost = "production.mlb20.mlbtheshow.net";
++
++bool LocalActive();
++u16 LocalPort();
++void Trace(const char* event, s64 first, s64 second = 0);
++}
++
++namespace LocalService {
++inline bool Active() { return Show23::LocalActive() || Show20::LocalActive(); }
++inline bool LoopbackOnly() { return Show23::LocalRequested() || Show20::LocalActive(); }
++inline const char* OnlineId() { return Show20::LocalActive() ? Show20::OnlineId : Show23::LocalOnlineId; }
++inline u64 AccountId() { return Show20::LocalActive() ? Show20::AccountId : Show23::LocalAccountId; }
++}
+diff --git a/src/probe.c b/src/probe.c
+index 9490a32..996d439 100644
+--- a/src/probe.c
++++ b/src/probe.c
+@@ -459,6 +459,8 @@ static LONG CALLBACK vectored_fault(EXCEPTION_POINTERS *info) {
+     const EXCEPTION_RECORD *record=info->ExceptionRecord;
+     DWORD code=record->ExceptionCode;
+     if (code==EXCEPTION_SINGLE_STEP && watch_write_hit(info->ContextRecord)) return EXCEPTION_CONTINUE_EXECUTION;
++    if (code==EXCEPTION_BREAKPOINT && show20_local_breakpoint(info->ContextRecord,record->ExceptionAddress))
++        return EXCEPTION_CONTINUE_EXECUTION;
+     /* Instructions this CPU lacks (cpu_patch.c): a rewritten breakpoint (Rip at the int3) or one
+      * the scan missed continue in a thunk. */
+     if (code==EXCEPTION_BREAKPOINT || code==EXCEPTION_ILLEGAL_INSTRUCTION) {
+@@ -1453,6 +1455,7 @@ static void *log_flusher(void *unused) {
+ #else
+         struct timespec t = {0, 50000000}; nanosleep(&t, NULL);
+ #endif
++        show20_local_flush_trace();
+         fflush(stdout); fflush(stderr);
+     }
+     return NULL;
+@@ -1460,7 +1463,10 @@ static void *log_flusher(void *unused) {
+ 
+ int main(int argc, char **argv) {
+     const char *log_buffer = getenv("BB_LOG_BUFFER");
+-    if (log_buffer && log_buffer[0] == '1') {
++    const char *show20_trace = getenv("BB_SHOW20_TRACE");
++    const char *show20_local = getenv("BB_SHOW20_LOCAL");
++    if ((log_buffer && log_buffer[0] == '1') ||
++        (show20_local && !strcmp(show20_local,"1") && show20_trace && !strcmp(show20_trace,"1"))) {
+         static pthread_t flusher;
+         setvbuf(stdout, NULL, _IOFBF, 1 << 18);
+         setvbuf(stderr, NULL, _IOFBF, 1 << 18);
+@@ -1535,9 +1541,10 @@ int main(int argc, char **argv) {
+         sfo_value(sfo,"TITLE",title,sizeof(title),NULL);
+         sfo_value(sfo,"APP_VER",version,sizeof(version),NULL);
+         runtime_show20_configure(serial);
++        if (show20_local_configure(app0,argv[1],serial,version,patch_file!=NULL)) return 1;
+         bbnet_configure(app0,serial,title,version);
+         show23_local_verify(app0,argv[1],serial,version); /* exits unless CUSA35521 1.00 verified */
+-    }
++    } else if (show20_local_configure(NULL,argv[1],NULL,NULL,patch_file!=NULL)) return 1;
+     if (show23_local_requested() && (!app0 || patch_file)) {
+         fprintf(stderr, "MLB The Show 23: local mode needs --app0 and cannot use --patches\n");
+         return 1;
+@@ -1798,6 +1805,14 @@ int main(int argc, char **argv) {
+                 available=segments[i].address+segments[i].size-record;
+         show23_local_install_trust(image, available);
+     }
++    if (show20_local_requested()) {
++        const uint64_t record=0x1b83ff0;
++        uint64_t available=0;
++        for (uint64_t i=0;i<ns;++i)
++            if (segments[i].address<=record && record-segments[i].address<segments[i].size)
++                available=segments[i].address+segments[i].size-record;
++        if (show20_local_install(image,size,available)) return 1;
++    }
+     protect(traps, round_page((import_count + 1) * 32), 5);
+     protect(image, round_page(size), 0);
+     int executable_entry = 0;
+diff --git a/src/runtime_mlb.c b/src/runtime_mlb.c
+index 439afee..41608a3 100644
+--- a/src/runtime_mlb.c
++++ b/src/runtime_mlb.c
+@@ -174,7 +174,7 @@ typedef struct { char *text; } JString;
+ struct JNode {
+     JValue face;
+     int type;
+-    int boolean;
++    uint8_t boolean;
+     int64_t integer;
+     double real;
+     JString string;
+@@ -369,21 +369,29 @@ static void json_stop(const char *operation) {
+     fprintf(stderr,"STOP: invalid sce::Json::%s arguments or allocation failure\n",operation);
+     exit(21);
+ }
+-static ABI int json_get_boolean(const JValue *v) {
++/* The Show 20 guest loads through these results, including false and zero. */
++static ABI const uint8_t *json_get_boolean(const JValue *v) {
+     SHOW20_ONCE("sce::Json::Value::getBoolean");
+     JNode *n=jnode(v);
+-    return n && n->type==J_BOOL && n->boolean;
++    return n && n->type==J_BOOL ? &n->boolean : &null_node.boolean;
+ }
+-static ABI int64_t json_get_integer(const JValue *v) {
++static ABI const int64_t *json_get_integer(const JValue *v) {
+     SHOW20_ONCE("sce::Json::Value::getInteger");
+     JNode *n=jnode(v);
+-    return n && n->type==J_INT ? n->integer : 0;
++    return n && n->type==J_INT ? &n->integer : &null_node.integer;
+ }
+-static ABI uint64_t json_get_uinteger(const JValue *v) {
++static ABI const uint64_t *json_get_uinteger(const JValue *v) {
+     SHOW20_ONCE("sce::Json::Value::getUInteger");
+     JNode *n=jnode(v);
+-    return n && (n->type==J_UINT || (n->type==J_INT && n->integer>=0)) ? (uint64_t)n->integer : 0;
++    const int64_t *value=n && (n->type==J_UINT || (n->type==J_INT && n->integer>=0))
++        ? &n->integer : &null_node.integer;
++    return (const uint64_t *)value;
+ }
++static ABI int json_get_boolean_scalar(const JValue *v) { return *json_get_boolean(v); }
++static ABI int64_t json_get_integer_scalar(const JValue *v) { return *json_get_integer(v); }
++static ABI uint64_t json_get_uinteger_scalar(const JValue *v) { return *json_get_uinteger(v); }
++
++/* Show 20 tests the pointer from referValue before reading nested metadata. */
+ static ABI JValue *json_refer_value(JValue *v, const JString *key) {
+     SHOW20_ONCE("sce::Json::Value::referValue");
+     if (!key) json_stop("Value::referValue");
+@@ -734,13 +742,14 @@ static ABI int32_t dialog_result_none(void *result) { (void)result; return DIALO
+  * signed in there. Without --show23-local-ca it is refused as before. */
+ static atomic_int signin_dialog_open;
+ static ABI int32_t signin_dialog_open_local(const void *param) {
+-    if (!show23_local_requested()) return dialog_open_refused(param);
+-    puts("Show 23 local: sign-in dialog opened; finished as signed in"); fflush(stdout);
++    if (!show23_local_requested() && !show20_local_requested()) return dialog_open_refused(param);
++    if (show20_local_requested()) show20_local_trace("signin_dialog_finished",3,0);
++    else { puts("Show 23 local: sign-in dialog opened; finished as signed in"); fflush(stdout); }
+     atomic_store(&signin_dialog_open,1);
+     return 0;
+ }
+ static ABI int32_t signin_dialog_status_local(void) {
+-    return show23_local_requested() && atomic_load(&signin_dialog_open) ? 3 : 1;
++    return (show23_local_requested() || show20_local_requested()) && atomic_load(&signin_dialog_open) ? 3 : 1;
+ }
+ static ABI int32_t signin_dialog_terminate_local(void) { atomic_store(&signin_dialog_open,0); return 0; }
+ static ABI int32_t gesture_open(int32_t input, const void *param) { (void)input; (void)param; return 1; }
+@@ -845,9 +854,9 @@ static const RuntimeExport exports[]={
+     /* libSceJson2 */
+     {"_ZN3sce4Json5Value10referValueERKNS0_6StringE",json_refer_value},
+     {"_ZN3sce4Json6StringC1EPKc",json_string_ctor},
+-    {"_ZNK3sce4Json5Value10getBooleanEv",json_get_boolean},
+-    {"_ZNK3sce4Json5Value10getIntegerEv",json_get_integer},
+-    {"_ZNK3sce4Json5Value11getUIntegerEv",json_get_uinteger},
++    {"_ZNK3sce4Json5Value10getBooleanEv",json_get_boolean_scalar},
++    {"_ZNK3sce4Json5Value10getIntegerEv",json_get_integer_scalar},
++    {"_ZNK3sce4Json5Value11getUIntegerEv",json_get_uinteger_scalar},
+     {"_ZNK3sce4Json6String6substrEmm",json_string_substr},
+     {"_ZNK3sce4Json6StringeqEPKc",json_string_eq},
+     {"_ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE",json_initialize},
+@@ -924,7 +933,16 @@ static const RuntimeExport exports[]={
+ static const struct { const char *nid; void *function; } unnamed[]={
+     {"fJgP+wqifno",disc_map_query},  /* libSceDiscMap: is a file range on the disc (no) */
+ };
++static const RuntimeExport show20_json_exports[]={
++    {"_ZNK3sce4Json5Value10getBooleanEv",json_get_boolean},
++    {"_ZNK3sce4Json5Value10getIntegerEv",json_get_integer},
++    {"_ZNK3sce4Json5Value11getUIntegerEv",json_get_uinteger},
++};
+ uintptr_t runtime_mlb_resolve(const char *name) {
++    if (show20_local_requested()) {
++        uintptr_t local=RUNTIME_LOOKUP(show20_json_exports,name);
++        if (local) return local;
++    }
+     uintptr_t found=RUNTIME_LOOKUP(exports,name);
+     if (found) return found;
+     for (size_t i=0;i<sizeof(unnamed)/sizeof(*unnamed);++i)
+diff --git a/src/runtime_services.c b/src/runtime_services.c
+index 6e00a85..27cddec 100644
+--- a/src/runtime_services.c
++++ b/src/runtime_services.c
+@@ -67,7 +67,7 @@ static ABI int32_t user_event(int32_t *event) {
+     pthread_mutex_unlock(&lock);
+     if (!pending) return USER_NO_EVENT;
+     event[0]=0; event[1]=USER_ID; /* LOGIN */
+-    if (show23_local_requested()) show23_local_login_seen(); /* show23-online-spike */
++    if (show23_local_requested() || show20_local_requested()) show23_local_login_seen();
+     return 0;
+ }
+ 
+@@ -338,6 +338,7 @@ static ABI int32_t error_init(void) { return dialog_init(6); }
+ static ABI int32_t error_open(const int32_t *param) {
+     if (!param) return (int32_t)0x80B80006;
+     printf("Runtime: ErrorDialog error code 0x%08x\n",(uint32_t)param[1]);
++    if (show20_local_requested()) show20_local_trace("error_dialog_code",(uint32_t)param[1],param[2]);
+     return dialog_open(6);
+ }
+ static ABI int32_t error_status(void) { return dialog_status(6); }
+@@ -676,7 +677,7 @@ uintptr_t runtime_services_resolve(const char *name) {
+     static int online=-1;
+     if (online<0) { const char *v=getenv("BB_ONLINE"); online=v && v[0]=='1'; }
+     /* show23-online-spike: the Show 23 local service uses the same network and PSN libraries. */
+-    if (online || show23_local_requested()) {
++    if (online || show23_local_requested() || show20_local_requested()) {
+         const char *symbol=runtime_symbol(name);
+         if (symbol && online_symbol(symbol)) {
+             uintptr_t address=bbgpu_resolve(name);
+diff --git a/src/runtime_show20.c b/src/runtime_show20.c
+index c0e34ba..a154c3c 100644
+--- a/src/runtime_show20.c
++++ b/src/runtime_show20.c
+@@ -1,7 +1,7 @@
+-/* System services for MLB The Show 20. Local setup and teardown work; there
+- * are no PSN sessions, network transfers, or console capture and export UI. */
++/* System services for MLB The Show 20, including its local maintenance response. */
+ #define _GNU_SOURCE
+ #include "runtime.h"
++#include "gpu/bbgpu.h"
+ #include <limits.h>
+ #include <pthread.h>
+ #include <stdlib.h>
+@@ -24,6 +24,12 @@ typedef struct Object {
+     struct Object *next;
+     int id, parent, related;
+     enum Kind kind;
++    int maintenance, sent, ready;
++    size_t read_offset;
++    void *epoll_arg;
++    char roster_name[64], roster_headers[96];
++    FILE *roster;
++    size_t roster_size;
+ } Object;
+ /* IDs are never reused, including epoll tokens passed through a guest pointer. */
+ static pthread_mutex_t objects_lock=PTHREAD_MUTEX_INITIALIZER;
+@@ -40,7 +46,7 @@ static Object *get(int64_t id, enum Kind kind) {
+ static int add(enum Kind kind, int parent, int related, int32_t oom) {
+     Object *o=next_id<INT_MAX ? malloc(sizeof(*o)) : NULL;
+     if (!o) return oom;
+-    *o=(Object){objects,next_id++,parent,related,kind};
++    *o=(Object){.next=objects,.id=next_id++,.parent=parent,.related=related,.kind=kind};
+     objects=o;
+     return o->id;
+ }
+@@ -57,6 +63,7 @@ static void remove_object(int id) {
+     while ((*link)->id!=id) link=&(*link)->next;
+     Object *o=*link;
+     *link=o->next;
++    if (o->roster) fclose(o->roster);
+     free(o);
+ }
+ static int32_t make(enum Kind kind, int parent, enum Kind required, int32_t invalid, int32_t oom) {
+@@ -85,6 +92,50 @@ static int32_t check(int64_t id, enum Kind kind, int32_t yes, int32_t no) {
+ #define HTTP_OOM CODE(0x80431022)
+ #define HTTP_NETWORK CODE(0x80431063)
+ 
++static const char maintenance_url[]="https://s3.amazonaws.com/mlb20-production/maint/message.json";
++/* The base reader at 0x821760 expects an epoch number, a Boolean, and a message string. */
++static const char maintenance_json[]="{\"currently_under_maintenance\":false,\"start_time_epoch\":0,\"message\":\"\"}";
++static char maintenance_headers[]="Content-Type: application/json\r\nContent-Length: 71\r\n";
++_Static_assert(sizeof(maintenance_json)-1==71,"maintenance content length");
++
++/* The local listener advertises named cache entries through the guest HTTP API. */
++static void roster_from_url(Object *request, const char *url) {
++    static const char root[]="http://127.0.0.1/show20-content/";
++    static const char *const prefixes[]={"LIVE_ROSTERS-", "MTO_ROSTERS-", "DEFAULT_ROSTERS-"};
++    if (strncmp(url,root,sizeof(root)-1)) return;
++    const char *name=url+sizeof(root)-1;
++    size_t length=strlen(name);
++    if (length>=sizeof(request->roster_name)) return;
++    for (size_t i=0;i<sizeof(prefixes)/sizeof(*prefixes);++i) {
++        size_t prefix=strlen(prefixes[i]);
++        if (length!=prefix+32+4 || strncmp(name,prefixes[i],prefix) ||
++            strcmp(name+prefix+32,".zip")) continue;
++        if (strspn(name+prefix,"0123456789abcdef")!=32) continue;
++        memcpy(request->roster_name,name,length+1);
++        return;
++    }
++}
++
++static int32_t roster_open(Object *o) {
++    const char *dir=getenv("BB_SHOW20_CONTENT_DIR");
++    if (!dir || !*dir) return HTTP_NETWORK;
++    char path[4096];
++    int count=snprintf(path,sizeof(path),"%s/%s",dir,o->roster_name);
++    if (count<0 || (size_t)count>=sizeof(path)) return HTTP_NETWORK;
++    FILE *file=fopen(path,"rb");
++    if (!file) return HTTP_NETWORK;
++    long size=fseek(file,0,SEEK_END)==0 ? ftell(file) : -1;
++    if (size<=0 || size>16*1024*1024 || fseek(file,0,SEEK_SET)!=0) {
++        fclose(file);
++        return HTTP_NETWORK;
++    }
++    o->roster=file;
++    o->roster_size=(size_t)size;
++    snprintf(o->roster_headers,sizeof(o->roster_headers),
++             "Content-Type: application/zip\r\nContent-Length: %zu\r\n",o->roster_size);
++    return 0;
++}
++
+ static int http_url(const char *url) {
+     if (!url) return 0;
+     const char *host=!strncmp(url,"https://",8) ? url+8 :
+@@ -121,7 +172,16 @@ static ABI int32_t sceHttpCreateRequestWithURL(int conn, int method, const char
+     (void)size;
+     if (method<0 || method>7) return CODE(0x8043106B);
+     if (!http_url(url)) return CODE(0x80433060);
+-    return make(REQUEST,conn,CONNECTION,HTTP_ID,HTTP_OOM);
++    pthread_mutex_lock(&objects_lock);
++    int32_t id=get(conn,CONNECTION) ? add(REQUEST,conn,0,HTTP_OOM) : HTTP_ID;
++    Object *request=get(id,REQUEST);
++    if (request && show20_local_requested() && method==0) {
++        const size_t n=sizeof(maintenance_url)-1;
++        request->maintenance=!strncmp(url,maintenance_url,n) && (!url[n] || url[n]=='?');
++        roster_from_url(request,url);
++    }
++    pthread_mutex_unlock(&objects_lock);
++    return id;
+ }
+ static ABI int32_t sceHttpDeleteTemplate(int id) { LOG(); return erase(id,TEMPLATE,0,HTTP_ID); }
+ static ABI int32_t sceHttpDeleteConnection(int id) { LOG(); return erase(id,CONNECTION,0,HTTP_ID); }
+@@ -152,13 +212,16 @@ static int32_t http_configure(int id) {
+ }
+ static ABI int32_t sceHttpSetEpoll(int id, void *epoll, void *arg) {
+     LOG();
+-    (void)arg;
+     pthread_mutex_lock(&objects_lock);
+     Object *o=http_config(id), *e=get((uintptr_t)epoll,EPOLL);
+     Object *root=o;
+     while (root && root->parent) root=find(root->parent);
+     int32_t result=HTTP_ID;
+-    if (root && e && root->id==e->parent) { o->related=e->id; result=0; }
++    if (root && e && root->id==e->parent) {
++        o->related=e->id;
++        o->epoll_arg=arg;
++        result=0;
++    }
+     pthread_mutex_unlock(&objects_lock);
+     return result;
+ }
+@@ -167,15 +230,29 @@ static ABI int32_t sceHttpUnsetEpoll(int id) {
+     pthread_mutex_lock(&objects_lock);
+     Object *o=http_config(id);
+     int32_t result=HTTP_ID;
+-    if (o) { o->related=0; result=0; }
++    if (o) { o->related=0; o->epoll_arg=NULL; result=0; }
+     pthread_mutex_unlock(&objects_lock);
+     return result;
+ }
++typedef struct { uint32_t events, detail; int id; void *arg; } HttpEvent;
++
+ static ABI int32_t sceHttpWaitRequest(void *epoll, void *events, int count, int timeout_ms) {
+     LOG();
+     if (!events || count<=0 || timeout_ms< -1) return HTTP_VALUE;
+-    int32_t result=check((uintptr_t)epoll,EPOLL,0,HTTP_ID);
+-    /* Sends fail synchronously, so there are no pending completion events. */
++    pthread_mutex_lock(&objects_lock);
++    const Object *queue=get((uintptr_t)epoll,EPOLL);
++    int32_t result=queue ? 0 : HTTP_ID;
++    if (queue && show20_local_requested()) {
++        for (Object *o=objects; o && result<count; o=o->next) {
++            if (o->kind!=REQUEST || !o->ready) continue;
++            Object *source=o;
++            while (source && !source->related) source=find(source->parent);
++            if (!source || source->related!=queue->id) continue;
++            ((HttpEvent *)events)[result++]=(HttpEvent){1,0,o->id,source->epoll_arg};
++            o->ready=0;
++        }
++    }
++    pthread_mutex_unlock(&objects_lock);
+     if (!result && timeout_ms>0) {
+         struct timespec delay={timeout_ms/1000,(timeout_ms%1000)*1000000L};
+         nanosleep(&delay,NULL);
+@@ -240,23 +317,93 @@ static ABI int32_t sceHttpGetCookie(int id, const char *url, char *cookie, uint6
+ static ABI int32_t sceHttpSendRequest(int id, const void *data, uint64_t size) {
+     LOG();
+     if (!data && size) return HTTP_VALUE;
+-    return check(id,REQUEST,HTTP_NETWORK,HTTP_ID);
++    pthread_mutex_lock(&objects_lock);
++    Object *o=get(id,REQUEST);
++    int32_t result=o ? HTTP_NETWORK : HTTP_ID;
++    size_t roster_size=0;
++    int maintenance=0, roster_requested=0;
++    if (o && !size) {
++        if (o->roster) {
++            fclose(o->roster);
++            o->roster=NULL;
++        }
++        maintenance=o->maintenance;
++        roster_requested=*o->roster_name!=0;
++        if (maintenance) result=0;
++        else if (roster_requested) result=roster_open(o);
++        o->sent=o->ready=result==0;
++        o->read_offset=0;
++        if (o->roster) roster_size=o->roster_size;
++    }
++    pthread_mutex_unlock(&objects_lock);
++    if (!result && maintenance)
++        show20_local_trace("maintenance_http_status",200,sizeof(maintenance_json)-1);
++    if (roster_requested)
++        show20_local_trace("roster_http_status",result ? (uint32_t)result : 200,roster_size);
++    return result;
+ }
+ static ABI int32_t sceHttpReadData(int id, void *buf, uint64_t size) {
+     LOG();
+-    return !buf && size ? HTTP_VALUE : check(id,REQUEST,HTTP_NETWORK,HTTP_ID);
++    if (!buf && size) return HTTP_VALUE;
++    pthread_mutex_lock(&objects_lock);
++    Object *o=get(id,REQUEST);
++    int32_t result=o ? HTTP_NETWORK : HTTP_ID;
++    if (o && o->sent) {
++        const size_t total=o->roster ? o->roster_size : sizeof(maintenance_json)-1;
++        const size_t remaining=total-o->read_offset;
++        const size_t length=size<remaining ? (size_t)size : remaining;
++        size_t copied=length;
++        if (length) {
++            if (o->roster) copied=fread(buf,1,length,o->roster);
++            else memcpy(buf,maintenance_json+o->read_offset,length);
++        }
++        o->read_offset+=copied;
++        result=copied==length ? (int32_t)copied : HTTP_NETWORK;
++    }
++    pthread_mutex_unlock(&objects_lock);
++    return result;
++}
++typedef struct { char *headers; size_t size; } HttpResponse;
++
++static int32_t http_response(int id, HttpResponse *response) {
++    pthread_mutex_lock(&objects_lock);
++    Object *o=get(id,REQUEST);
++    int32_t result=o ? (o->sent ? 0 : HTTP_NETWORK) : HTTP_ID;
++    if (!result && response) {
++        if (o->roster) *response=(HttpResponse){o->roster_headers,o->roster_size};
++        else *response=(HttpResponse){maintenance_headers,sizeof(maintenance_json)-1};
++    }
++    pthread_mutex_unlock(&objects_lock);
++    return result;
+ }
+ static ABI int32_t sceHttpGetAllResponseHeaders(int id, char **headers, uint64_t *size) {
+     LOG();
+-    return headers && size ? check(id,REQUEST,HTTP_NETWORK,HTTP_ID) : HTTP_VALUE;
++    if (!headers || !size) return HTTP_VALUE;
++    HttpResponse response;
++    int32_t result=http_response(id,&response);
++    if (!result) {
++        *headers=response.headers;
++        *size=strlen(response.headers);
++    }
++    return result;
+ }
+ static ABI int32_t sceHttpGetResponseContentLength(int id, int *kind, uint64_t *size) {
+     LOG();
+-    return kind && size ? check(id,REQUEST,HTTP_NETWORK,HTTP_ID) : HTTP_VALUE;
++    if (!kind || !size) return HTTP_VALUE;
++    HttpResponse response;
++    int32_t result=http_response(id,&response);
++    if (!result) {
++        *kind=0;
++        *size=response.size;
++    }
++    return result;
+ }
+ static ABI int32_t sceHttpGetStatusCode(int id, int *status) {
+     LOG();
+-    return status ? check(id,REQUEST,HTTP_NETWORK,HTTP_ID) : HTTP_VALUE;
++    if (!status) return HTTP_VALUE;
++    int32_t result=http_response(id,NULL);
++    if (!result) *status=200;
++    return result;
+ }
+ static ABI int32_t sceHttpParseResponseHeader(const char *headers, uint64_t count, const char *field,
+                                              const char **value, uint64_t *size) {
+@@ -527,4 +674,12 @@ static const RuntimeExport exports[]={
+     EXPORT(sceGameLiveStreamingLaunchLiveViewerA), EXPORT(sceSystemServiceLaunchEventDetails),
+     EXPORT(sceSystemServiceLaunchTournamentList), EXPORT(sceSaveDataTransferringMount),
+ };
+-uintptr_t runtime_show20_resolve(const char *name) { return enabled ? RUNTIME_LOOKUP(exports,name) : 0; }
++uintptr_t runtime_show20_resolve(const char *name) {
++    if (!enabled) return 0;
++    if (show20_local_requested()) {
++        const char *symbol=runtime_symbol(name);
++        if (symbol && !strcmp(symbol,"sceNpAuthGetAuthorizationCodeA"))
++            return bbgpu_resolve(name);
++    }
++    return RUNTIME_LOOKUP(exports,name);
++}
+-- 
+2.50.1.windows.1
+

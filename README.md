@@ -16,7 +16,8 @@ and the port notes. No game files are included.
 | Exhibition game | Plays; batting about 36 FPS, presentation and most other scenes 40-60 FPS |
 | Player textures | Steady; the finest texture detail is capped at 512 pixels (see docs/NOTES.md) |
 | Franchise, March to October, Road to the Show, Home Run Derby | Not tested yet |
-| Diamond Dynasty and online modes | Not available (a later phase) |
+| Diamond Dynasty | Experimental: signs in to a local server, team creation, hub and My Squad open; no cards yet |
+| Other online modes | Not available |
 
 Tested on one PC (Windows 11, NVIDIA RTX 5070).
 
@@ -56,12 +57,32 @@ The first start prepares the game executable and takes a minute or two; later st
 faster. Saves and shader caches are kept in `play/data/`. Controller: any controller SDL3
 supports (Xbox, DualShock 4, DualSense) or keyboard and mouse.
 
+## Diamond Dynasty (experimental)
+
+The online service for Show 20 is gone. `server/` is a local stand-in: the game signs in to it
+on this PC (the engine swaps in a locally generated server key; the game's own checks stay on).
+It answers sign-in, rosters (from your game folder), the wallet, team creation and the hub.
+Cards, packs, programs and the other DD content are being added.
+
+Requirements: Python 3, the `openssl` command (it comes with Git for Windows), and the one
+server dependency, installed into `server/.deps` from its official release with pinned hashes:
+
+```bash
+cd server && python -m pip install --target .deps -r requirements.txt
+bash play/show20-dd.sh /c/Games/CUSA17357
+```
+
+The first start generates the local server key in `play/data/server/keys`. Your DD team and
+wallet are saved in `server/profiles/`.
+
 ## Repository layout
 
 - `engine/BASE`: the engine commit the patches apply to.
 - `engine/patches/`: the Show 20 changes, one patch per commit (`git am` order).
 - `engine/build.sh`: fetch, patch and build.
 - `play/show20.sh`: start the game with the settings Show 20 needs.
+- `play/show20-dd.sh`: start the local DD server and the game in local mode.
+- `server/`: the local Diamond Dynasty server (`dd-entry.md` lists the requests it answers).
 - `docs/NOTES.md`: what was changed and why, measurements, known problems.
 
 ## Licence

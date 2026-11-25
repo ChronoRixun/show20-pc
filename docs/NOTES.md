@@ -42,6 +42,15 @@ named the problem directly.
    `BB_SHOW20_CLAMP_CACHE=1` (cached buffer range checks), `BB_CLAMP_STATS=1`,
    `BB_SHOW20_DISPATCH_STATS=1`, `BB_TEXTURE_TRACE_TRIGGER`, `BB_TSHARP_TRACE_PS`.
 
+7. **Diamond Dynasty local mode** (`BB_SHOW20_LOCAL=1`). Show 20 talks plain TCP to its
+   service with its own RSA key exchange, one pinned server key and encrypted chunks, then the
+   original PS4 login. In local mode the session host resolves to this PC, the pinned key is
+   replaced in memory by the local server's key, the PSN sign-in and authorization code are
+   answered locally, and maintenance and roster downloads come from the local server. The game
+   checks downloaded rosters for format version 26; the live roster on the disc is version 25,
+   so the server serves the disc's version 26 roster in the live slot for now. In local mode
+   the JSON getters return references, as the game reads them (a by-value zero crashed it).
+
 ## Known problems
 
 - **Texture detail** is capped at 512 pixels per texture; close-ups can look softer than on a

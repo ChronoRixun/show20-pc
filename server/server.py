@@ -1,0 +1,376 @@
+"""Loopback session service for MLB The Show 20 base."""
+
+import argparse
+import asyncio
+import datetime
+import hashlib
+import hmac
+import itertools
+import json
+import re
+import subprocess
+from pathlib import Path
+from xml.sax.saxutils import escape
+
+from Crypto.Cipher import PKCS1_v1_5
+from Crypto.PublicKey import RSA
+
+from protocol import (
+    ACCOUNT_ID, AUTH_CODE, CHUNK_HEADER, CIPHER_ID, FRAME_HEADER, HASH_ID, IDS, KEY_BITS,
+    KEY_SIZE, MAX_CHUNK, NAMES, NODE, PROFILE, ChunkCodec, FrameBuffer, Reader, WireError,
+    frame, parse_request, parse_session_key, public_offer, service_answer, string, ticket,
+)
+from rosters import prepare_rosters
+from dd import DD_ROUTES, PROFILE_NAME, TEAM_WRITES, DDRequestError, LocalProfile, entry_reply, load_catalog
+
+
+DEFAULT_KEYS = Path(__file__).resolve().parent / "keys"
+DEFAULT_PORT = 10200
+DEFAULT_STUBS = 1000
+DEFAULT_TICKETS = 0
+ROSTER_CACHE = DEFAULT_KEYS.parent / "content"
+PROFILE_DIR = DEFAULT_KEYS.parent / "profiles"
+REQUEST_NAME = re.compile(r"[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*){1,3}\Z")
+CONTENT_TYPE = re.compile(r"[A-Z][A-Z0-9_]{0,39}\Z")
+
+
+def pem(key):
+    return key.public_key().export_key() + b"\n"
+
+
+def generate_keys(directory):
+    directory.mkdir(parents=True, exist_ok=True)
+    for name in ("trust", "session"):
+        private_path = directory / f"{name}-private.pem"
+        public_path = directory / f"{name}-public.pem"
+        if not private_path.exists():
+            private = RSA.generate(2048).export_key(pkcs=8) + b"\n"
+            with private_path.open("xb") as out:
+                out.write(private)
+        key = RSA.import_key(private_path.read_bytes())
+        public = pem(key)
+        if not key.has_private() or key.size_in_bits() != 2048 or len(public) != 451:
+            raise ValueError(f"invalid local {name} key")
+        if not public_path.exists():
+            with public_path.open("xb") as out:
+                out.write(public)
+        if public_path.read_bytes() != public:
+            raise ValueError(f"local {name} public key does not match")
+
+
+class KeyExchange:
+    def __init__(self, directory, openssl="openssl"):
+        trust_path = directory / "trust-private.pem"
+        trust_public = RSA.import_key((directory / "trust-public.pem").read_bytes())
+        self.session = RSA.import_key((directory / "session-private.pem").read_bytes())
+        proposed_key = (directory / "session-public.pem").read_bytes()
+        if (not self.session.has_private() or pem(self.session) != proposed_key
+                or self.session.size_in_bits() != 2048):
+            raise ValueError("invalid local session key files")
+        digest = hashlib.sha3_512(b"MLBSECURITY" + proposed_key).digest()
+        result = subprocess.run(
+            [openssl, "pkeyutl", "-sign", "-inkey", str(trust_path),
+             "-pkeyopt", "rsa_padding_mode:pkcs1"],
+            input=digest, capture_output=True, check=True,
+        )
+        signature = result.stdout
+        size = trust_public.size_in_bytes()
+        if len(signature) != size:
+            raise ValueError("invalid local trust signature length")
+        recovered = pow(int.from_bytes(signature, "big"), trust_public.e, trust_public.n)
+        expected = b"\x00\x01" + b"\xff" * (size - len(digest) - 3) + b"\x00" + digest
+        if recovered.to_bytes(size, "big") != expected:
+            raise ValueError("local key signature failed verification")
+        self.offer = public_offer(signature, proposed_key)
+
+    def decode_client(self, ciphertext):
+        if len(ciphertext) != self.session.size_in_bytes():
+            raise WireError("unexpected RSA ciphertext size")
+        inner_size = 4 + 1 + KEY_SIZE + 4
+        sentinel = bytes(inner_size)
+        plain = PKCS1_v1_5.new(self.session).decrypt(
+            ciphertext, sentinel, expected_pt_len=inner_size
+        )
+        if hmac.compare_digest(plain, sentinel):
+            raise WireError("session key unwrap failed")
+        return parse_session_key(plain)
+
+
+def envelope(inner='<response/>', status=0, message="OK"):
+    return ('<?xml version="1.0" encoding="UTF-8"?>\n<result>'
+            f'<status><id>{status}</id><message>{escape(message)}</message></status>'
+            + inner + '</result>\n')
+
+
+STARTUP_RESPONSES = {
+    # 0x13b8420 parses the XML directly, then reads response/player@settingsJson.
+    "player.get_player_settings": '<response><player settingsJson="{}"/></response>',
+    # 0x13dc050 looks for Friends and iterates FriendEntry children.
+    "player.get_friend_list": "<response><Friends/></response>",
+    # 0x838f70 stores the response as DYNAMIC_PANELS. An empty tree gives no panels.
+    "dynamic_tiles.view": "<response/>",
+    # 0x1433bd0 accepts profile_version 12 and reads the local identity.
+    "universal_profile.update": (
+        f'<response><universal_profile profile_version="12" player_id="{ACCOUNT_ID}"'
+        f' username="{PROFILE}"/></response>'
+    ),
+    # 0x8387c0 leaves the existing definitions in place when info is absent.
+    "inventory.client": "<response/>",
+    # 0xb8b170 applies the quantities from the items child.
+    "inventory.view": "<response><items/></response>",
+    # 0xa29120 clears pending rewards and reads the items child.
+    "inventory.check_for_rewards": "<response><items/></response>",
+    # 0x14894c0 skips the download path when the content_update child is absent.
+    "content_update.latest": "<response/>",
+    "content_update.latest_retirement": "<response/>",
+    "policy.view": '<response><policy id="1" is_accepted="true"/></response>',
+}
+
+
+def reply_xml(name, *, starting_stubs=DEFAULT_STUBS, starting_tickets=DEFAULT_TICKETS, roster=None):
+    if name == "mlb_login.post_update":
+        now = int(datetime.datetime.now(datetime.timezone.utc).timestamp())
+        return envelope(
+            f'<response login_time_epoch="{now}" is_eula_accepted="true">'
+            f'<player_profile player_id="{ACCOUNT_ID}" player_name="{PROFILE}"'
+            ' elo="0" bonus_xp_modes=""/></response>'
+        )
+    if name == "universal_profile.update_currency":
+        return envelope(
+            f'<response><wallet currency="{starting_stubs}" faction_tickets="{starting_tickets}"'
+            f' client_currency_wallet_purchased="0" client_currency_wallet_earned="{starting_stubs}"'
+            f' client_faction_tickets="{starting_tickets}" stub_cap_reached="0"/></response>'
+        )
+    inner = roster if name == "content_update.latest" and roster is not None else STARTUP_RESPONSES.get(name)
+    return envelope(inner) if inner is not None else None
+
+
+def content_type(params):
+    try:
+        obj = json.loads(params or "{}")
+    except ValueError:
+        return "<invalid>"
+    kind = obj.get("content_update_type") if isinstance(obj, dict) else None
+    return kind if isinstance(kind, str) and CONTENT_TYPE.fullmatch(kind) else "<unspecified>"
+
+
+class LocalSession:
+    def __init__(self, exchange, port, ping=10, log=print, *,
+                 starting_stubs=DEFAULT_STUBS, starting_tickets=DEFAULT_TICKETS, rosters=None, profile=None):
+        self.exchange = exchange
+        self.port = port
+        self.ping = ping
+        self.log = log
+        self.starting_stubs = starting_stubs
+        self.starting_tickets = starting_tickets
+        self.rosters = {} if rosters is None else rosters
+        self.profile = profile
+        self.counter = itertools.count(1)
+        self.valid_ticket = None
+        self.expiry = None
+
+    def issue_ticket(self):
+        now = datetime.datetime.now(datetime.timezone.utc)
+        if self.expiry is None or now + datetime.timedelta(minutes=1) > self.expiry:
+            self.expiry = now + datetime.timedelta(hours=24)
+            self.valid_ticket = ticket(self.expiry.strftime("%Y-%m-%dT%H:%M:%S.00Z"))
+        return self.valid_ticket
+
+    def matches_ticket(self, body):
+        return (self.valid_ticket is not None
+                and datetime.datetime.now(datetime.timezone.utc) < self.expiry
+                and hmac.compare_digest(body, self.valid_ticket))
+
+    def service_reply(self, name, params, blobs, roster):
+        if self.profile is not None:
+            if name in DD_ROUTES:
+                try:
+                    query = json.loads(params) if params else {}
+                except (ValueError, RecursionError):
+                    query = None
+                if not isinstance(query, dict):
+                    if name in TEAM_WRITES or name == "arena_squad.rename":
+                        raise DDRequestError("Invalid team or squad settings.")
+                    query = {}
+                inner = entry_reply(self.profile, name, query, blobs)
+                return envelope(inner) if inner is not None else None
+            stubs = self.profile.wallet["stubs"]
+            tickets = self.profile.wallet["tickets"]
+        else:
+            stubs, tickets = self.starting_stubs, self.starting_tickets
+        return reply_xml(name, starting_stubs=stubs, starting_tickets=tickets, roster=roster)
+
+    async def handle(self, reader, writer):
+        cid = next(self.counter)
+
+        def log(message):
+            self.log(f"[show20 c{cid}] {message}")
+
+        async def send(data, name):
+            for part in codec.encode_frames(data):
+                writer.write(part)
+            await writer.drain()
+            log(f"tx {name} frame_len={len(data)}")
+
+        async def keepalive():
+            while True:
+                await asyncio.sleep(self.ping)
+                await send(frame("olServerPing", b"\0"), "olServerPing")
+
+        ping_task = None
+        registered = False
+        try:
+            log("connected TCP")
+            writer.write(self.exchange.offer)
+            await writer.drain()
+            log(f"tx raw olServerPublicKey hash={HASH_ID} cipher={CIPHER_ID} key_bits={KEY_BITS}")
+            header = await asyncio.wait_for(reader.readexactly(FRAME_HEADER.size), 10)
+            size, kind = FRAME_HEADER.unpack(header)
+            if kind != IDS["olClientSessionKey"] or size != 8 + self.exchange.session.size_in_bytes():
+                raise WireError(f"unexpected raw reply type={kind:#010x} frame_len={size}")
+            body = await asyncio.wait_for(reader.readexactly(size - FRAME_HEADER.size), 10)
+            codec = ChunkCodec(self.exchange.decode_client(body))
+            log(f"rx raw olClientSessionKey type={kind:#010x} frame_len={size} unwrap=ok")
+            frames = FrameBuffer()
+            chunk_count = 0
+            while True:
+                header = await reader.readexactly(CHUNK_HEADER.size)
+                magic, flags, size = CHUNK_HEADER.unpack(header)
+                if magic != 0xA5 or not 0 < size <= MAX_CHUNK:
+                    raise WireError(f"invalid chunk header magic={magic:#04x} length={size}")
+                payload = codec.decode(flags, await reader.readexactly(size))
+                chunk_count += 1
+                if chunk_count <= 8:
+                    log(f"rx chunk flags={flags:#04x} wire_len={size} integrity=ok")
+                for kind, body in frames.feed(payload):
+                    name = NAMES.get(kind, f"unknown_{kind:08x}")
+                    if name == "olAuthLoginPS4":
+                        r = Reader(body)
+                        code = r.string()
+                        r.finish()
+                        known = hmac.compare_digest(code.encode(), AUTH_CODE.encode())
+                        log(f"rx {name} type={kind:#010x} code_len={len(code.encode())} fixture_match={int(known)}")
+                        if known:
+                            active_ticket = self.issue_ticket()
+                        else:
+                            active_ticket = ticket("1970-01-01T00:00:00.00Z")
+                        await send(frame("olAuthLoginResult", bytes([known]) + active_ticket),
+                                   f"olAuthLoginResult success={int(known)}")
+                    elif name == "olQueryService":
+                        matches = self.matches_ticket(body)
+                        log(f"rx {name} type={kind:#010x} body_len={len(body)} ticket_match={int(matches)}")
+                        if matches:
+                            await send(service_answer(self.port), f"olServiceAnswer endpoint=127.0.0.1:{self.port}")
+                        else:
+                            log("UNANSWERED olQueryService ticket_match=0")
+                    elif name == "olServiceRegisterClient":
+                        node_match = body[-len(NODE):] == NODE
+                        ticket_match = self.matches_ticket(body[:-len(NODE)])
+                        registered = node_match and ticket_match
+                        log(f"rx {name} type={kind:#010x} node_match={int(node_match)} ticket_match={int(ticket_match)}")
+                        if registered and self.ping and ping_task is None:
+                            ping_task = asyncio.create_task(keepalive())
+                    elif name == "olServiceRequest":
+                        try:
+                            request_id, path, params, blobs = parse_request(body)
+                        except WireError as error:
+                            try:
+                                r = Reader(body)
+                                request_id, path = r.u32(), r.string()
+                            except WireError:
+                                log(f"UNANSWERED <invalid> body_error={error}")
+                            else:
+                                shown = path if REQUEST_NAME.fullmatch(path) else "<invalid>"
+                                log(f"UNANSWERED {shown} id={request_id} body_error={error}")
+                            continue
+                        shown = path if REQUEST_NAME.fullmatch(path) else "<invalid>"
+                        log(f"rx {name} id={request_id} name={shown} registered={int(registered)}")
+                        roster = None
+                        if path == "content_update.latest":
+                            kind_name = content_type(params)
+                            roster = self.rosters.get(kind_name)
+                            source = "disc" if roster is not None else "empty"
+                            log(f"content_update id={request_id} kind={kind_name} source={source}")
+                        try:
+                            reply = self.service_reply(path, params, blobs, roster) if registered else None
+                        except DDRequestError as error:
+                            log(f"DECLINED {shown} id={request_id} {error}")
+                            reply = envelope(status=1, message=str(error))
+                        except (ValueError, OSError) as error:
+                            log(f"DECLINED {shown} id={request_id} {type(error).__name__}")
+                            reply = envelope(status=1, message="Local profile update failed.")
+                        if reply is None:
+                            log(f"UNANSWERED {shown} id={request_id}")
+                            continue
+                        response = request_id.to_bytes(4, "little") + string(path) + string(reply)
+                        await send(frame("olServiceResponse", response), f"olServiceResponse id={request_id} name={path}")
+                    else:
+                        log(f"rx {name} type={kind:#010x} body_len={len(body)}")
+        except asyncio.IncompleteReadError:
+            log("closed")
+        except (ValueError, OSError, TimeoutError) as error:
+            log(f"closed error={error}")
+        finally:
+            if ping_task is not None:
+                ping_task.cancel()
+                await asyncio.gather(ping_task, return_exceptions=True)
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except OSError:
+                pass
+
+
+async def serve(exchange, port, ping, *, rosters, profile):
+    session = LocalSession(exchange, port, ping, lambda line: print(line, flush=True),
+                           rosters=rosters, profile=profile)
+    server = await asyncio.start_server(session.handle, "127.0.0.1", port)
+    async with server:
+        print(f"[show20] listening on 127.0.0.1:{port}", flush=True)
+        await server.serve_forever()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--keys", type=Path, default=DEFAULT_KEYS)
+    parser.add_argument("--generate-keys", action="store_true")
+    parser.add_argument("--openssl", default="openssl")
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    parser.add_argument("--ping", type=float, default=10)
+    parser.add_argument("--starting-stubs", type=int, default=DEFAULT_STUBS)
+    parser.add_argument("--starting-tickets", type=int, default=DEFAULT_TICKETS)
+    parser.add_argument("--profile", default="player", help="Local state filename without its extension")
+    parser.add_argument("--collection", choices=("all", "fresh"), default="all")
+    parser.add_argument("--card-catalog", type=Path, help="Local JSON catalogue with verified Show 20 item IDs")
+    parser.add_argument("--roster-source", type=Path, help="FRONTEND/STATS directory of the Show 20 base game")
+    args = parser.parse_args()
+    if not 1 <= args.port <= 65535 or not 0 <= args.ping <= 60:
+        parser.error("port must be 1–65535 and ping must be 0–60 seconds")
+    if not all(0 <= amount <= 2**24 for amount in (args.starting_stubs, args.starting_tickets)):
+        parser.error("starting balances must be from 0 to 16777216")
+    if not PROFILE_NAME.fullmatch(args.profile):
+        parser.error("profile names must be 1–40 letters, digits, underscores, or hyphens")
+    try:
+        if args.generate_keys:
+            generate_keys(args.keys)
+            print(f"[show20] local keys ready at {args.keys.resolve()}")
+        else:
+            profile = LocalProfile(PROFILE_DIR / f"{args.profile.lower()}.json",
+                                   starting_stubs=args.starting_stubs, starting_tickets=args.starting_tickets,
+                                   collection=args.collection, catalog=load_catalog(args.card_catalog))
+            print(f"[show20] profile={args.profile.lower()} collection={args.collection} "
+                  f"catalog={len(profile.catalog)} owned={len(profile.data['inventory'])}", flush=True)
+            rosters = {}
+            if args.roster_source:
+                rosters = prepare_rosters(args.roster_source, ROSTER_CACHE)
+                print(f"[show20] {len(rosters)} roster bundles ready in {ROSTER_CACHE}", flush=True)
+            asyncio.run(serve(KeyExchange(args.keys, args.openssl), args.port, args.ping,
+                              rosters=rosters, profile=profile))
+    except KeyboardInterrupt:
+        pass
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        parser.exit(1, f"[show20] startup failed: {error}\n")
+
+
+if __name__ == "__main__":
+    main()

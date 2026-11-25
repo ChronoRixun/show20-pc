@@ -1,0 +1,7 @@
+.deps*/
+.tmp/
+__pycache__/
+keys/
+content/
+profiles/
+*.log
