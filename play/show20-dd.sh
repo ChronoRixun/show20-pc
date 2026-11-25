@@ -10,6 +10,9 @@ data="$here/data"
 mkdir -p "$data/server"
 [[ -d $server/.deps ]] || { echo "Install the server dependency first (see the comment at the top)." >&2; exit 1; }
 port=${SHOW20_PORT:-10200}
+# The card catalogue is built once from the game folder (add --archive <folder> for saved
+# official card pages, if you have them).
+[[ -f $server/catalogue-local.json ]] || python -B "$server/cards.py" --game "$game"
 [[ -f $data/server/keys/trust-public.pem ]] ||
     PYTHONPATH="$server/.deps" python -B "$server/server.py" --keys "$data/server/keys" --generate-keys
 PYTHONPATH="$server/.deps" python -B "$server/server.py" --port "$port" --keys "$data/server/keys" \

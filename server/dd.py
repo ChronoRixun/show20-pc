@@ -7,9 +7,12 @@ import math
 import re
 import uuid
 import xml.etree.ElementTree as ET
+from collections import defaultdict
 
+from cards import GROUP_SIZES, HANDS, POSITIONS, RATINGS, pick_squad
 
 TEAM_ID = 10001
+NO_DH_GROUP_SIZES = dict(GROUP_SIZES, lineup=8, bench=5)
 PROFILE_NAME = re.compile(r"[a-zA-Z0-9_-]{1,40}\Z")
 ATTRIBUTE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}\Z")
 UNIFORM_ATTRIBUTE = re.compile(r"uniform_[a-z0-9_]{1,55}\Z")
@@ -44,7 +47,7 @@ def xml_text(text, limit=4096):
 
 
 def load_catalog(path):
-    """Read local item records whose numeric IDs have been matched to the game."""
+    """Read local card records with numeric item and roster IDs."""
     if path is None:
         return {}
     records = json.loads(path.read_text(encoding="utf-8"))
@@ -56,6 +59,8 @@ def load_catalog(path):
             raise ValueError("invalid card record")
         attrs = {}
         for key, value in row.items():
+            if key == "_source":
+                continue
             if key == "starter":
                 if type(value) is not bool:
                     raise ValueError("starter must be a Boolean")
@@ -64,7 +69,7 @@ def load_catalog(path):
                 raise ValueError("invalid card attribute")
             if isinstance(value, float) and not math.isfinite(value):
                 raise ValueError("invalid card number")
-            attrs[key] = xml_text(str(value), 256)
+            attrs[key] = xml_text(str(value), 4096 if key in DETAIL_FIELDS else 256)
         for field, bound in (("id", 0x7fffffff), ("roster_player_id", 0x7fffffff),
                              ("team_id", 0x7fffffff), ("position", 9), ("rarity_id", 4)):
             if field not in row:
@@ -86,6 +91,12 @@ class LocalProfile:
             self.data = json.loads(path.read_text(encoding="utf-8"))
             self.validate(self.data)
             state = copy.deepcopy(self.data)
+            squad = state.get("squad")
+            if squad and len(squad["lineup"]) == NO_DH_GROUP_SIZES["lineup"]:
+                bench = squad["bench"]
+                backup_catcher = next((i for i, (_, position) in enumerate(bench) if position == 1), -1)
+                dh_slot = next(i for i in range(len(bench)) if i != backup_catcher)
+                squad["lineup"].append([bench.pop(dh_slot)[0], 9])
         else:
             state = {
                 "schema": 1, "team": None, "wallet": {"stubs": starting_stubs, "tickets": starting_tickets},
@@ -109,6 +120,20 @@ class LocalProfile:
             if item != str(bounded_int(item, minimum=1)) or type(quantity) is not int or not 1 <= quantity <= 999:
                 raise ValueError("invalid inventory quantity or item ID")
         xml_text(state.get("squad_name"), 64)
+        squad = state.get("squad")
+        if squad is not None:
+            if (not isinstance(squad, dict) or squad.keys() != GROUP_SIZES.keys()
+                    or any(not isinstance(slots, list) for slots in squad.values())
+                    or {group: len(slots) for group, slots in squad.items()} not in (GROUP_SIZES, NO_DH_GROUP_SIZES)):
+                raise ValueError("invalid squad groups")
+            for group, slots in squad.items():
+                for slot in slots:
+                    if (not isinstance(slot, list) or len(slot) != 2 or not isinstance(slot[0], str)
+                            or slot[0] not in inventory
+                            or type(slot[1]) is not int or not 0 <= slot[1] <= 9):
+                        raise ValueError("invalid squad slot")
+                if group == "lineup" and {slot[1] for slot in slots} != set(range(1, len(slots) + 1)):
+                    raise ValueError("invalid fielding positions")
         if team is not None:
             if not isinstance(team, dict) or team.get("id") != TEAM_ID:
                 raise ValueError("invalid local team")
@@ -122,6 +147,10 @@ class LocalProfile:
         for item_id, (_, starter) in self.catalog.items():
             if self.collection == "all" or state["team"] is not None and starter:
                 state["inventory"].setdefault(item_id, 1)
+        if state["team"] is not None and "squad" not in state:
+            squad = pick_squad(self.catalog[item][0] for item in state["inventory"] if item in self.catalog)
+            if squad:
+                state["squad"] = squad
 
     def save(self, state):
         if state == self.data:
@@ -145,6 +174,69 @@ class LocalProfile:
         for item, quantity in self.data["inventory"].items():
             if item in self.catalog:
                 yield dict(self.catalog[item][0], quantity=str(quantity))
+
+    def owned_card(self, item):
+        if item in self.data["inventory"] and item in self.catalog:
+            return dict(self.catalog[item][0], quantity=str(self.data["inventory"][item]))
+        return None
+
+    def lineup_cards(self, group):
+        for order, (item, position) in enumerate(self.data.get("squad", {}).get(group, ()), 1):
+            card = self.owned_card(item)
+            if card:
+                yield card, position, order
+
+    def edit_squad(self, name, params):
+        state = copy.deepcopy(self.data)
+        squad = state.get("squad")
+        if not squad:
+            raise DDRequestError("Create a complete squad first.")
+
+        def slot(group, key):
+            if not isinstance(group, str) or group not in squad:
+                raise DDRequestError("Invalid squad group.")
+            return squad[group][bounded_int(params.get(key), len(squad[group]) - 1)]
+
+        if name == "arena_squad.swap_position":
+            lineup = squad["lineup"]
+            first = bounded_int(params.get("slot_from"), len(lineup) - 1)
+            last = bounded_int(params.get("slot_to"), len(lineup) - 1)
+            lineup[first], lineup[last] = lineup[last], lineup[first]
+        elif name == "arena_squad.assign_player":
+            target = slot(params.get("type", "lineup"), "slot")
+            item = str(bounded_int(params.get("item_mlb_player_id"), minimum=1))
+            replacement = self.owned_card(item)
+            if replacement is None:
+                raise DDRequestError("That card is unavailable in the local inventory.")
+            for entries in squad.values():
+                for entry in entries:
+                    card = self.owned_card(entry[0])
+                    if entry is not target and card and card["roster_player_id"] == replacement["roster_player_id"]:
+                        entry[0] = target[0]
+            target[0] = item
+        else:
+            first_group = params.get("type1", "lineup")
+            source = slot(first_group, "slot_from")
+            target = slot(params.get("type2", first_group), "slot_to")
+            source[0], target[0] = target[0], source[0]
+
+        players = set()
+        for group, slots in squad.items():
+            for index, entry in enumerate(slots):
+                card = self.owned_card(entry[0])
+                if card is None:
+                    raise DDRequestError("That card is unavailable in the local inventory.")
+                pid = card["roster_player_id"]
+                position, role = int(card["position"]), int(card.get("role", 0))
+                legal = ((group == "starters" and position == 0 and role == 0)
+                         or (group == "relief" and position == 0 and role in (1, 2))
+                         or (group in ("lineup", "bench") and position != 0))
+                if pid in players or not legal:
+                    raise DDRequestError("That change would make the squad ineligible.")
+                if group != "lineup":
+                    slots[index][1] = position
+                players.add(pid)
+        self.save(state)
 
     def update_team(self, mode, params, blobs):
         state = copy.deepcopy(self.data)
@@ -209,11 +301,11 @@ def arena_state(has_team):
     return ET.tostring(root, encoding="unicode")
 
 
-def team_response(team):
+def team_response(team, has_dh=False):
     if team is None:
         return response()
     attrs = dict(team, onramp_step=0, onramp_done=1, onramp_show_opening=0, draft_state=0,
-                 has_dh=0, wins=0, losses=0, rating=0, is_logo_approved="true")
+                 has_dh=int(has_dh), wins=0, losses=0, rating=0, is_logo_approved="true")
     # The Show 20 team view reads the per-part uniform strings.
     for side in ("home", "away"):
         attrs.pop(f"{side}_uniform_id", None)
@@ -222,14 +314,79 @@ def team_response(team):
     return response(node, ET.Element("arena_players"))
 
 
+DETAIL_FIELDS = {"appearance_names", "player_appearances", "attribute_names", "player_attributes",
+                 "stat_names", "player_stats"}
+FACE_FIELDS = {
+    "id", "uuid", "roster_player_id", "name", "first_name", "last_name", "team_id", "team_name",
+    "position", "display_position", "role", "rarity_id", "series_id", "series", "series_name",
+    "rank", "ovr", "original_rank", "quantity", "type_id", "actionshot_handle", "actionshot_id",
+    "mugshot_handle", "has_actionshot", "border_style", "display_secondary_positions",
+}
+COMPARISON_FIELDS = (*RATINGS, "stamina", "pitching_clutch", "hits_per_bf", "hr_per_bf", "k_per_bf",
+                     "bb_per_bf", "pitch_velocity", "pitch_control", "pitch_movement")
+
+
+def face(card, **extra):
+    attrs = {key: value for key, value in card.items() if key in FACE_FIELDS}
+    attrs["item_id"] = card["id"]
+    attrs["bat_hand"] = HANDS[int(card.get("bat_hand", 0))]
+    attrs["throw_hand"] = HANDS[int(card.get("throw_hand", 0))]
+    attrs.update({key: str(value) for key, value in extra.items()})
+    return attrs
+
+
+def squad_face(card, position, order, group=None):
+    attrs = face(card, new_position=position, order=order, display_order=order, out_of_season=0)
+    secondary = [POSITIONS.index(pos) for pos in card.get("display_secondary_positions", "").split(",")
+                 if pos in POSITIONS[1:9]]
+    primary = int(card["position"])
+    oop = position not in (primary, *secondary) and 1 <= position <= 8
+    attrs.update({key: card.get(key, "0") for key in COMPARISON_FIELDS})
+    for key in ("arm_accuracy", "blocking", "fielding_ability", "reaction_time"):
+        attrs[f"oop_{key}"] = str(int(attrs[key]) * 6 // 10) if oop else attrs[key]
+    attrs["is_oop"] = str(int(oop))
+    if secondary:
+        attrs["sec_positions"] = ",".join(map(str, secondary))
+    attrs["display_new_position"] = POSITIONS[position] if position else card.get("display_position", "P")
+    if group:
+        attrs["group"] = group
+    return attrs
+
+
+def average_rating(cards, *fields):
+    return sum(int(card.get(key, 0)) for card in cards for key in fields) // max(1, len(cards) * len(fields))
+
+
 def lineup_response(profile):
-    attrs = {"id": "0", "name": profile.data["squad_name"], "is_dd": "1", "has_dh": "0",
+    attrs = {"id": "0", "name": profile.data["squad_name"], "is_dd": "1",
+             "has_dh": str(int(bool(profile.data.get("squad")))),
              "draft_state": "0", "wins": "0", "losses": "0"}
     lineup = ET.Element("arena_lineups", attrs)
-    ET.SubElement(lineup, "stats", ovr="0")
-    for group in ("lineup", "bench", "starters", "relief"):
-        ET.SubElement(lineup, group)
+    stats = ET.SubElement(lineup, "stats")
+    players = []
+    for group in GROUP_SIZES:
+        group_node = ET.SubElement(lineup, group)
+        for card, position, order in profile.lineup_cards(group):
+            ET.SubElement(group_node, "position", squad_face(card, position, order, group))
+            players.append(card)
+    hitters = [card for card in players if card["position"] != "0"]
+    pitchers = [card for card in players if card["position"] == "0"]
+    stats.attrib.update({
+        "ovr": str(average_rating(players, "rank")),
+        "con": str(average_rating(hitters, "contact_left", "contact_right")),
+        "pwr": str(average_rating(hitters, "power_left", "power_right")),
+        "spd": str(average_rating(hitters, "speed")), "def": str(average_rating(hitters, "fielding_ability")),
+        "pit": str(average_rating(pitchers, "rank")),
+    })
     return response(lineup)
+
+
+def home_panels(profile):
+    roster = ET.Element("roster")
+    active = list(profile.lineup_cards("starters"))[:1] + sorted(profile.lineup_cards("lineup"), key=lambda row: row[1])
+    for order, (card, position, _) in enumerate(active, 1):
+        ET.SubElement(roster, "position", squad_face(card, position, order))
+    return response(roster, ET.Element("missions", refresh_time="0"))
 
 
 def rarity_response(profile):
@@ -240,16 +397,144 @@ def rarity_response(profile):
         slot = int(card["position"])
         position = slot + 2 if slot else pitching_roles.get(card.get("display_position"), 0)
         amounts[position][int(card["rarity_id"])] += int(card["quantity"])
+        if 0 < slot < 9:
+            amounts[11][int(card["rarity_id"])] += int(card["quantity"])
     for position in range(12):
         row = ET.SubElement(counts, "position", id=str(position))
         for rarity, amount in enumerate(amounts[position]):
             ET.SubElement(row, "rarity", id=str(rarity), amount=str(amount))
     squads = ET.Element("squads", active="0", has_curr_szn_squad="0")
-    ET.SubElement(squads, "squad", id="0", name=profile.data["squad_name"], ovr="0", is_active="1")
+    active = [card for group in GROUP_SIZES for card, _, _ in profile.lineup_cards(group)]
+    ET.SubElement(squads, "squad", id="0", name=profile.data["squad_name"], is_active="1",
+                  ovr=str(average_rating(active, "rank")), is_season_squad="0", season_name="")
     options = ET.Element("squad_options")
     ET.SubElement(options, "existing")
     ET.SubElement(options, "new")
     return response(counts, squads, options)
+
+
+def ordered_cards(cards):
+    return sorted(cards, key=lambda card: (-int(card.get("rank", 0)), int(card["id"])))
+
+
+def request_number(params, field, default, maximum, minimum=0):
+    try:
+        return bounded_int(params.get(field, default), maximum, minimum=minimum)
+    except ValueError:
+        return default
+
+
+def filter_inventory(profile, params):
+    pos = request_number(params, "filt_pos", -1, 9, -1)
+    role = request_number(params, "filt_role", -1, 2, -1)
+    kind = request_number(params, "filt_type", 0, 2)
+    per_page = request_number(params, "per_page", 14, 100, 1)
+    page = request_number(params, "page", 0, 20000)
+    active = {card["id"] for group in GROUP_SIZES for card, _, _ in profile.lineup_cards(group)}
+
+    def matches(card):
+        primary = int(card["position"])
+        if pos < 0:
+            return True
+        if pos == 0:
+            own = role < 0 or (role == 0) == (card.get("role", "0") == "0")
+            return primary == 0 and ((kind == 0 and own) or (kind == 2 and not own))
+        if primary == 0:
+            return False
+        own = pos in (primary, 9)
+        secondary = POSITIONS[pos] in card.get("display_secondary_positions", "").split(",")
+        return (own, not own and secondary, not own and not secondary)[kind]
+
+    pool = [card for card in ordered_cards(profile.owned_cards()) if card["id"] not in active and matches(card)]
+    pages = max(1, (len(pool) + per_page - 1) // per_page)
+    page = min(page, pages - 1)
+    offset = page * per_page
+    current = pool[offset:offset + per_page]
+    cards = ET.Element("arena_cards", count=str(len(current)), total=str(len(pool)))
+    for i, card in enumerate(current, offset + 1):
+        attrs = squad_face(card, int(card["position"]) if pos == -1 else pos, i)
+        ET.SubElement(cards, "arena_card", attrs)
+    return response(cards, ET.Element("page_stats", cur_page=str(page + 1), max_page=str(pages),
+                                      total=str(len(pool)), per_page=str(per_page)))
+
+
+def series_choices(profile):
+    names = {attrs.get("series", "Live") for attrs, _ in profile.catalog.values()}
+    names = sorted("Live Series" if name == "Live" else name for name in names)
+    return ["All Series", *names]
+
+
+def filter_options(parent, name, label, choices, selected, *, readonly=False):
+    tag = name if parent.tag == "dynamic_filters" else "search_filter"
+    options = ",".join(choices)
+    ET.SubElement(parent, tag, opt_type="enum", name=name, display_name=label, values=options,
+                  display_values=options, tool_tip="", min_length="0", max_length="0", step="1",
+                  default_value=selected, read_only="true" if readonly else "false")
+
+
+def inventory_collection(profile, params):
+    series = series_choices(profile)
+    chosen = params.get("filter_series", "All Series")
+    if chosen not in series:
+        chosen = "All Series"
+    wanted = "Live" if chosen == "Live Series" else chosen
+    kind = params.get("filter_type", "Mlb Player")
+    owned = ordered_cards(card for card in profile.owned_cards() if kind == "Mlb Player"
+                          and (wanted == "All Series" or card.get("series", "Live") == wanted))
+    total = sum(wanted == "All Series" or attrs.get("series", "Live") == wanted
+                for attrs, _ in profile.catalog.values()) if kind == "Mlb Player" else 0
+    items = ET.Element("items", count=str(len(owned)), total=str(len(owned)), page="1", pages="1",
+                       items_collected=str(len(owned)), items_total=str(total))
+    for order, card in enumerate(owned, 1):
+        ET.SubElement(items, "item", face(card, type_id=0, order=order, seq_level=0))
+    filters = ET.Element("dynamic_filters")
+    filter_options(filters, "filter_special", "Special", ["All Players"], "All Players", readonly=True)
+    filter_options(filters, "filter_type", "Type", ["Mlb Player"], "Mlb Player", readonly=True)
+    filter_options(filters, "filter_series", "Series", series, chosen)
+    return response(items, filters)
+
+
+def collections(profile, name, params):
+    clubs = defaultdict(list)
+    seen = set()
+    # The catalogue lists disc rows first. A verified archived Live row can fill a missing MLB slot.
+    for card, _ in profile.catalog.values():
+        club, pid = int(card["team_id"]), card["roster_player_id"]
+        if card.get("series") == "Live" and club < 30 and pid not in seen:
+            clubs[club].append(card)
+            seen.add(pid)
+    inventory = profile.data["inventory"]
+    if name == "collection.view_groups":
+        groups = ET.Element("collection_groups")
+        if clubs:
+            ET.SubElement(groups, "collection_group", id="1", name="Live Series", texture_name="COLLECT_LIVESERIES")
+        return response(groups)
+    if name == "collection.view_collections":
+        items = ET.Element("collections")
+        if str(params.get("collection_group_id", 1)) == "1":
+            for club, cards in sorted(clubs.items()):
+                title = cards[0].get("team_name", "")
+                owned = sum(card["id"] in inventory for card in cards)
+                ET.SubElement(items, "collection", id=str(101 + club), name=title,
+                              is_complete="true" if owned == len(cards) else "false",
+                              progress_current=str(owned), progress_max=str(len(cards)),
+                              texture_name=cards[0].get("collection_texture", "COLLECT_LIVESERIES"))
+        return response(items)
+    club = request_number(params, "collection_id", 0, 130) - 101
+    cards = ordered_cards(clubs[club])
+    title = cards[0].get("team_name", "") if cards else ""
+    result = ET.Element("collection", id=str(101 + club) if cards else "0", name=title,
+                        description=f"Live Series {title}" if cards else "")
+    items = ET.SubElement(result, "items")
+    owned = 0
+    for card in cards:
+        quantity = inventory.get(card["id"], 0)
+        collected = int(quantity > 0)
+        owned += collected
+        ET.SubElement(items, "item", face(card, quantity=quantity, collection_index=collected, type_id=0,
+                                        slot_type_id=0, sub_category_id=0, seq_level=0, short_description="Player card"))
+    ET.SubElement(result, "rewards", progress_current=str(owned), progress_max=str(max(1, len(cards))))
+    return response(result)
 
 
 # The outer status and response are supplied by the listener.
@@ -257,10 +542,8 @@ ENTRY_LISTS = {
     "arena_audio.view": '<teams total="1"><team name="None" index="0"/></teams>'
                         '<locations total="1"><location name="None" index="0"/></locations>',
     "arena_created_player.view": "",
-    "arena_home.panels": '<roster/><missions refresh_time="0"/>',
     "arena_season.view": "<season><rewards/></season>",
     "arena_squad.creation_card_picks": '<arena_cards/><draft_state round="0"/>',
-    "arena_squad.get_filter": "<search_filters/>",
     "arena_team.get_season_rewards": "<rewards/>",
     "arena_tutorial.check_y2y": '<y2y_tutorial complete="1"/>',
     "arena_tutorial.get_user_progress": (
@@ -273,9 +556,6 @@ ENTRY_LISTS = {
     "arena_tutorial.singles_mission.view_sets": "<SinglesMissionSets/>",
     "arena_tutorial.singles_mission.view_missions": "<SinglesMissionSet/>",
     "arena_tutorial.singles_mission.view_situations": "",
-    "collection.view_groups": "<collection_groups/>",
-    "collection.view_collections": "<collections/>",
-    "collection.view": '<collection><items/><rewards progress_current="0" progress_max="1"/></collection>',
     "compendium.view": "<compendium/>",
     "mission.trigger": "",
     "mlb_quest.trigger": "",
@@ -302,18 +582,20 @@ TEAM_WRITES = {
     "arena_team.upload_creation", "arena_team.update_stadium", "arena_team.update_home_stadium",
 }
 LINEUP_READS = {"arena_squad.view_lineup", "arena_squad.generate_lineup", "arena_squad.change"}
+SQUAD_WRITES = {"arena_squad.assign_player", "arena_squad.swap_player", "arena_squad.swap_position",
+                "arena_squad.rename"}
+COLLECTION_ROUTES = {"collection.view_groups", "collection.view_collections", "collection.view"}
 CONTENT_ACTIONS = {
-    "arena_squad.assign_player", "arena_squad.creation_pick_a_card", "arena_squad.delete", "arena_squad.dupe",
-    "arena_squad.swap_player", "arena_squad.swap_position",
+    "arena_squad.creation_pick_a_card", "arena_squad.delete", "arena_squad.dupe",
     "arena_tutorial.debug.advance", "arena_tutorial.debug.complete", "arena_tutorial.debug.reset",
     "collection.advance", "inventory.quick_sell", "marketplace.submit_order", "mission.advance",
     "mission.discard", "mlb_master.debug_operation", "show_shop_product.redeem_all",
     "singles_mission.reset_mission",
 }
-DD_ROUTES = frozenset(ENTRY_LISTS) | TEAM_WRITES | LINEUP_READS | CONTENT_ACTIONS | {
+DD_ROUTES = frozenset(ENTRY_LISTS) | TEAM_WRITES | LINEUP_READS | SQUAD_WRITES | COLLECTION_ROUTES | CONTENT_ACTIONS | {
     "arena_team.check_arena_state", "arena_team.view", "arena_team.view_uniform",
-    "arena_squad.rarity_counts", "arena_squad.rename", "arena_squad.filter_inventory",
-    "inventory.view_collection", "inventory.view",
+    "arena_home.panels", "arena_squad.rarity_counts", "arena_squad.filter_inventory", "arena_squad.get_filter",
+    "inventory.view_collection", "inventory.view", "inventory.view_item",
     "arena_buy_stadiums.unlocked_stadiums", "arena_buy_stadiums.unlocked_stadiums2",
 }
 
@@ -324,37 +606,53 @@ def entry_reply(profile, name, params, blobs):
     if name in TEAM_WRITES:
         profile.update_team(name, params, blobs)
     team = profile.data["team"]
+    has_dh = bool(profile.data.get("squad"))
     if name == "arena_team.check_arena_state":
         return arena_state(team is not None)
     if name == "arena_team.update_uniform_id":
-        node = ET.fromstring(team_response(team))
+        node = ET.fromstring(team_response(team, has_dh))
         ET.SubElement(node, "uniforms", {
             f"{side}_uniform_id": str(team.get(f"{side}_uniform_id", TEAM_ID)) for side in ("home", "away")
         })
         return ET.tostring(node, encoding="unicode")
     if name in TEAM_WRITES or name in {"arena_team.view", "arena_team.view_uniform"}:
-        return team_response(team)
+        return team_response(team, has_dh)
     if name == "arena_squad.rename":
         state = copy.deepcopy(profile.data)
         state["squad_name"] = xml_text(params.get("name", state["squad_name"]), 64)
         profile.save(state)
         return lineup_response(profile)
+    if name in SQUAD_WRITES:
+        profile.edit_squad(name, params)
+        return lineup_response(profile)
     if name in LINEUP_READS:
         return lineup_response(profile)
+    if name == "arena_home.panels":
+        return home_panels(profile)
     if name == "arena_squad.rarity_counts":
         return rarity_response(profile)
-    if name in {"inventory.view", "inventory.view_collection", "arena_squad.filter_inventory"}:
-        collection = name == "inventory.view_collection"
-        cards = ET.Element("arena_cards" if name == "arena_squad.filter_inventory" else "items")
-        for attrs in profile.owned_cards():
-            if name == "inventory.view":
-                ET.SubElement(cards, "item", id=attrs["id"], quantity=attrs["quantity"], is_new="0")
-            else:
-                ET.SubElement(cards, "item" if collection else "arena_card", attrs)
-        if collection:
-            return response(cards, *(ET.Element(key) for key in
-                                      ("dynamic_filters", "filter_series", "filter_special", "filter_type")))
-        return response(cards)
+    if name == "arena_squad.filter_inventory":
+        return filter_inventory(profile, params)
+    if name == "arena_squad.get_filter":
+        return response(ET.Element("search_filters"))
+    if name == "inventory.view":
+        items = ET.Element("items")
+        for item, quantity in profile.data["inventory"].items():
+            if item in profile.catalog:
+                ET.SubElement(items, "item", id=item, quantity=str(quantity), is_new="0")
+        return response(items)
+    if name == "inventory.view_collection":
+        return inventory_collection(profile, params)
+    if name == "inventory.view_item":
+        item = str(request_number(params, "item_id", 0, 0x7fffffff, 1))
+        entry = profile.catalog.get(item)
+        if entry is None:
+            raise DDRequestError("That card is unavailable in the local catalogue.")
+        attrs = dict(entry[0], item_id=item, quantity=str(profile.data["inventory"].get(item, 0)),
+                     is_active="true", remaining_time="0")
+        return response(ET.Element("player", attrs))
+    if name in COLLECTION_ROUTES:
+        return collections(profile, name, params)
     if name in {"arena_buy_stadiums.unlocked_stadiums", "arena_buy_stadiums.unlocked_stadiums2"}:
         stadiums = ET.Element("stadiums")
         for index in range(30):

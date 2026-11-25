@@ -15,13 +15,14 @@ from xml.sax.saxutils import escape
 from Crypto.Cipher import PKCS1_v1_5
 from Crypto.PublicKey import RSA
 
+from cards import CATALOGUE
+from dd import DD_ROUTES, PROFILE_NAME, SQUAD_WRITES, TEAM_WRITES, DDRequestError, LocalProfile, entry_reply, load_catalog
 from protocol import (
     ACCOUNT_ID, AUTH_CODE, CHUNK_HEADER, CIPHER_ID, FRAME_HEADER, HASH_ID, IDS, KEY_BITS,
     KEY_SIZE, MAX_CHUNK, NAMES, NODE, PROFILE, ChunkCodec, FrameBuffer, Reader, WireError,
     frame, parse_request, parse_session_key, public_offer, service_answer, string, ticket,
 )
 from rosters import prepare_rosters
-from dd import DD_ROUTES, PROFILE_NAME, TEAM_WRITES, DDRequestError, LocalProfile, entry_reply, load_catalog
 
 
 DEFAULT_KEYS = Path(__file__).resolve().parent / "keys"
@@ -109,6 +110,13 @@ STARTUP_RESPONSES = {
     "player.get_friend_list": "<response><Friends/></response>",
     # 0x838f70 stores the response as DYNAMIC_PANELS. An empty tree gives no panels.
     "dynamic_tiles.view": "<response/>",
+    # 0x7db480 and 0x7db580 iterate the games and images containers.
+    "live_games.tickers": "<response><games/></response>",
+    "announcement.list_main_menu_images": "<response><images/></response>",
+    # 0x8366c0 keeps the response as HIGH_PRIORITY_NEWS and accepts no telemetry.
+    "high_priority_news_updates.view": "<response/>",
+    # Community Rank reads COMSTATS.stat_names.stat and COMSTATS.players.player.stat.
+    "leaderboard.get_mlb_player_stats": "<response><stat_names/><players/></response>",
     # 0x1433bd0 accepts profile_version 12 and reads the local identity.
     "universal_profile.update": (
         f'<response><universal_profile profile_version="12" player_id="{ACCOUNT_ID}"'
@@ -189,7 +197,7 @@ class LocalSession:
                 except (ValueError, RecursionError):
                     query = None
                 if not isinstance(query, dict):
-                    if name in TEAM_WRITES or name == "arena_squad.rename":
+                    if name in TEAM_WRITES or name in SQUAD_WRITES:
                         raise DDRequestError("Invalid team or squad settings.")
                     query = {}
                 inner = entry_reply(self.profile, name, query, blobs)
@@ -341,7 +349,7 @@ def main():
     parser.add_argument("--starting-tickets", type=int, default=DEFAULT_TICKETS)
     parser.add_argument("--profile", default="player", help="Local state filename without its extension")
     parser.add_argument("--collection", choices=("all", "fresh"), default="all")
-    parser.add_argument("--card-catalog", type=Path, help="Local JSON catalogue with verified Show 20 item IDs")
+    parser.add_argument("--card-catalog", type=Path, help="Local card JSON (default: catalogue-local.json when present)")
     parser.add_argument("--roster-source", type=Path, help="FRONTEND/STATS directory of the Show 20 base game")
     args = parser.parse_args()
     if not 1 <= args.port <= 65535 or not 0 <= args.ping <= 60:
@@ -355,11 +363,13 @@ def main():
             generate_keys(args.keys)
             print(f"[show20] local keys ready at {args.keys.resolve()}")
         else:
+            catalog_path = args.card_catalog or (CATALOGUE if CATALOGUE.is_file() else None)
             profile = LocalProfile(PROFILE_DIR / f"{args.profile.lower()}.json",
                                    starting_stubs=args.starting_stubs, starting_tickets=args.starting_tickets,
-                                   collection=args.collection, catalog=load_catalog(args.card_catalog))
+                                   collection=args.collection, catalog=load_catalog(catalog_path))
+            squad_size = sum(map(len, profile.data.get("squad", {}).values()))
             print(f"[show20] profile={args.profile.lower()} collection={args.collection} "
-                  f"catalog={len(profile.catalog)} owned={len(profile.data['inventory'])}", flush=True)
+                  f"catalog={len(profile.catalog)} owned={len(profile.data['inventory'])} squad={squad_size}", flush=True)
             rosters = {}
             if args.roster_source:
                 rosters = prepare_rosters(args.roster_source, ROSTER_CACHE)

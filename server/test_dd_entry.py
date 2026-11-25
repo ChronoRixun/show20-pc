@@ -4,6 +4,7 @@ import uuid
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+from cards import GROUP_SIZES
 from dd import DDRequestError, LocalProfile, load_catalog
 from server import LocalSession
 
@@ -122,3 +123,135 @@ class DDEntryTests(unittest.TestCase):
             listener.service_reply("inventory.quick_sell", '{"id":123}', {}, None)
         self.assertIsNone(listener.service_reply("unknown.route", "{}", {}, None))
         self.assertEqual(p.path.read_bytes(), before)
+
+    def squad_catalogue(self):
+        roles = [(pos, 7) for pos in range(1, 9)] + [(1, 7)] * 5 + [(0, 0)] * 5 + [(0, 1)] * 7 + [(0, 2)]
+        roles += [(1, 7), (1, 7), (8, 7)]
+        rows = [
+            {"id": i, "starter": i <= 26, "roster_player_id": i + 400, "position": pos, "role": role,
+             "display_position": "C" if pos == 1 else "SP" if role == 0 else "",
+             "team_id": 1, "team_name": "Birds", "collection_texture": "COLLECT_BIRDS",
+             "rank": 100 - i, "rarity_id": 3, "series": "Live", "series_id": 1337, "first_name": "Casey",
+             "last_name": f"Player {i}", "actionshot_handle": "CATCHER_CASEY",
+             "has_actionshot": "true", "bat_hand": 1, "throw_hand": 0,
+             "appearance_names": "PACKED_U32", "player_appearances": ",".join(["12345"] * 60),
+             "_source": {"base": "fixture"}}
+            for i, (pos, role) in enumerate(roles, 1)
+        ]
+        rows[-1].update(series="Finest", series_id=10018, roster_player_id=408)
+        path = self.folder / "phase2.json"
+        path.write_text(json.dumps(rows), encoding="utf-8")
+        return load_catalog(path)
+
+    def test_existing_team_gets_cards_lineup_and_panels(self):
+        self.reply(self.open_profile(), "arena_team.create", {"name": "Local Club"})
+        catalog = self.squad_catalogue()
+        profile = self.open_profile(catalog=catalog)
+        self.assertEqual(len(self.reply(profile, "inventory.view").findall("items/item")), 29)
+        lineup = self.reply(profile, "arena_squad.view_lineup").find("arena_lineups")
+        self.assertEqual({group: len(lineup.findall(f"{group}/position")) for group in GROUP_SIZES}, GROUP_SIZES)
+        self.assertEqual(len({row.get("roster_player_id") for row in lineup.findall("./*/position")}), 26)
+        self.assertGreater(int(lineup.find("stats").get("ovr")), 0)
+        catcher = lineup.find("lineup/position[@new_position='1']")
+        self.assertEqual((catcher.get("id"), catcher.get("bat_hand")), ("1", "L"))
+        detail = self.reply(profile, "inventory.view_item", {"item_id": 1}).find("player")
+        self.assertEqual((detail.get("roster_player_id"), detail.get("bat_hand")), ("401", "1"))
+        self.assertEqual(len(detail.get("player_appearances").split(",")), 60)
+        self.assertNotIn("_source", detail.attrib)
+        self.assertEqual(lineup.get("has_dh"), "1")
+        dh = lineup.find("lineup/position[@new_position='9']")
+        self.assertEqual(dh.get("display_new_position"), "DH")
+        self.assertEqual(len(self.reply(profile, "arena_home.panels").findall("roster/position")), 10)
+        self.assertEqual(len(self.reply(profile, "arena_squad.get_filter").find("search_filters")), 0)
+
+    def test_squad_search_paging_and_edits_survive_restart(self):
+        catalog = self.squad_catalogue()
+        profile = self.open_profile(catalog=catalog)
+        self.reply(profile, "arena_team.create")
+        query = {"filt_pos": 1, "page": 1, "per_page": 1}
+        candidates = self.reply(profile, "arena_squad.filter_inventory", query)
+        self.assertEqual(candidates.find("page_stats").attrib["cur_page"], "2")
+        self.assertEqual(candidates.find("arena_cards/arena_card").attrib["id"], "28")
+        self.reply(profile, "arena_squad.assign_player", {"type": "lineup", "slot": 0, "item_mlb_player_id": 28})
+        self.reply(profile, "arena_squad.swap_position", {"slot_from": 0, "slot_to": 2})
+        self.reply(profile, "arena_squad.swap_player", {"type1": "lineup", "slot_from": 2, "type2": "bench", "slot_to": 0})
+        profile = self.open_profile(catalog=catalog)
+        lineup = self.reply(profile, "arena_squad.view_lineup").find("arena_lineups")
+        self.assertEqual(lineup.find("lineup/position[@new_position='1']").get("id"), "9")
+        self.assertEqual(lineup.find("bench/position").get("id"), "28")
+        self.assertEqual(lineup.findall("lineup/position")[2].get("new_position"), "1")
+        before = profile.path.read_bytes()
+        with self.assertRaises(DDRequestError):
+            self.reply(profile, "arena_squad.assign_player", {"type": "starters", "slot": 0, "item_mlb_player_id": 28})
+        self.assertEqual(profile.path.read_bytes(), before)
+        alternates = self.reply(profile, "arena_squad.filter_inventory", {"filt_pos": 8})
+        self.assertIsNotNone(alternates.find("arena_cards/arena_card[@id='29']"))
+        self.reply(profile, "arena_squad.assign_player", {"type": "lineup", "slot": 7, "item_mlb_player_id": 29})
+        self.assertEqual(self.open_profile(catalog=catalog).data["squad"]["lineup"][7], ["29", 8])
+
+    def test_fresh_grant_and_collections(self):
+        profile = self.open_profile(collection="fresh", catalog=self.squad_catalogue())
+        self.assertEqual(profile.data["inventory"], {})
+        self.reply(profile, "arena_team.create")
+        self.assertEqual(len(profile.data["inventory"]), 26)
+        groups = self.reply(profile, "collection.view_groups")
+        self.assertEqual(groups.find("collection_groups/collection_group").get("id"), "1")
+        clubs = self.reply(profile, "collection.view_collections", {"collection_group_id": 1})
+        self.assertEqual(clubs.find("collections/collection").get("texture_name"), "COLLECT_BIRDS")
+        club = self.reply(profile, "collection.view", {"collection_id": 102}).find("collection")
+        self.assertEqual(club.find("items/item[@id='28']").get("quantity"), "0")
+        self.assertEqual(club.find("rewards").get("progress_max"), "28")
+        self.assertEqual(len(self.reply(profile, "inventory.view_collection").findall("items/item")), 26)
+        view = self.reply(profile, "inventory.view_collection", {"filter_series": "Finest"})
+        self.assertEqual(view.find("items").get("items_collected"), "0")
+        self.assertEqual(view.find("items").get("items_total"), "1")
+        self.assertEqual(view.find("dynamic_filters/filter_series").get("default_value"), "Finest")
+
+    def test_empty_tickers_news_and_main_menu_images(self):
+        profile = self.open_profile()
+        self.assertIsNotNone(self.reply(profile, "live_games.tickers").find("games"))
+        self.assertIsNotNone(self.reply(profile, "announcement.list_main_menu_images").find("images"))
+        self.assertEqual(list(self.reply(profile, "high_priority_news_updates.view")), [])
+
+    def test_community_rank_returns_empty_tables(self):
+        response = self.reply(self.open_profile(), "leaderboard.get_mlb_player_stats", {"item_ids": "1"})
+        self.assertEqual([child.tag for child in response], ["stat_names", "players"])
+        self.assertEqual(list(response.find("stat_names")), [])
+        self.assertEqual(list(response.find("players")), [])
+
+    def test_collection_progress_deduplicates_live_and_emits_hands(self):
+        catalog = self.squad_catalogue()
+        catalog["30"] = (dict(catalog["1"][0], id="30", rank="99"), False)
+        profile = self.open_profile(catalog=catalog)
+        clubs = self.reply(profile, "collection.view_collections", {"collection_group_id": 1})
+        tile = clubs.find("collections/collection")
+        self.assertEqual((tile.get("is_complete"), tile.get("progress_current"), tile.get("progress_max")),
+                         ("true", "28", "28"))
+        club = self.reply(profile, "collection.view", {"collection_id": 102}).find("collection")
+        self.assertEqual(len(club.findall("items/item")), 28)
+        self.assertIsNone(club.find("items/item[@id='30']"))
+        self.assertEqual(club.find("rewards").attrib, {"progress_current": "28", "progress_max": "28"})
+        card = club.find("items/item[@id='1']")
+        self.assertEqual((card.get("quantity"), card.get("collection_index")), ("1", "1"))
+        self.assertEqual((card.get("bat_hand"), card.get("throw_hand")), ("L", "R"))
+        self.assertEqual((card.get("has_actionshot"), card.get("actionshot_handle")), ("true", "CATCHER_CASEY"))
+        detail = self.reply(profile, "inventory.view_item", {"item_id": 1}).find("player")
+        self.assertEqual((detail.get("quantity"), detail.get("bat_hand"), detail.get("throw_hand")), ("1", "1", "0"))
+
+    def test_legacy_squad_promotes_one_bench_hitter_without_reset(self):
+        catalog = self.squad_catalogue()
+        profile = self.open_profile(catalog=catalog)
+        self.reply(profile, "arena_team.create")
+        state = json.loads(profile.path.read_text(encoding="utf-8"))
+        old_lineup = [[str(i), i] for i in (3, 2, 1, 4, 5, 6, 7, 8)]
+        old_bench = [[str(i), 1] for i in range(9, 14)]
+        state["squad"].update(lineup=old_lineup, bench=old_bench)
+        profile.path.write_text(json.dumps(state), encoding="utf-8")
+
+        migrated = self.open_profile(catalog=catalog)
+        self.assertEqual(migrated.data["squad"]["lineup"], old_lineup + [["10", 9]])
+        self.assertEqual(migrated.data["squad"]["bench"], [["9", 1], *old_bench[2:]])
+        self.assertEqual(migrated.data["squad"]["starters"], state["squad"]["starters"])
+        self.assertEqual(migrated.data["squad"]["relief"], state["squad"]["relief"])
+        self.assertEqual(migrated.data["inventory"], state["inventory"])
+        self.assertEqual(self.open_profile(catalog=catalog).data, migrated.data)
