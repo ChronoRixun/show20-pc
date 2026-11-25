@@ -1,0 +1,1535 @@
+From 6918bcd5cdabad15db4f5397c0d6c5e8897be9e0 Mon Sep 17 00:00:00 2001
+From: ChronoRixun <174843372+ChronoRixun@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 04:16:40 -0600
+Subject: [PATCH 2/3] Show 20 diagnostics and first speed switches (all opt-in)
+
+- IT_GET_LOD_STATS: warn once; BB_SHOW20_LOD_STATS=1 answers it with
+  feedback banks (BB_SHOW20_LOD_STATS_TRACE=1 logs the packets).
+- BB_SHOW20_COMPUTE_PIPE=1: complete compute-queue packets no longer drain
+  the draw pipeline first.
+- BB_SHOW20_CLAMP_CACHE=1: mapped-span cache for buffer range checks.
+- BB_SHOW20_DISPATCH_STATS=1: per-shader dispatch recording costs.
+- BB_TEXTURE_TRACE_TRIGGER / BB_TEXTURE_TRACE_ADDRS: per-flip texture cache
+  registry changes, uploads and unmap provenance.
+- BB_TSHARP_TRACE_PS / _FRAMES / _TRIGGER: texture descriptors a pixel shader
+  reads per draw over consecutive frames, with their guest sources.
+All switches are inert unless set, and the Show 20 ones only act for CUSA17357.
+---
+ gpu/shadps4/video_core/amdgpu/liverpool.cpp   |  78 ++++-
+ .../video_core/buffer_cache/buffer_cache.cpp  |   9 +-
+ .../video_core/buffer_cache/buffer_cache.h    |   4 +-
+ .../renderer_vulkan/vk_presenter.cpp          |   1 +
+ .../renderer_vulkan/vk_rasterizer.cpp         | 307 +++++++++++++++++-
+ .../renderer_vulkan/vk_rasterizer.h           |  10 +-
+ .../texture_cache/texture_cache.cpp           | 282 +++++++++++++++-
+ .../video_core/texture_cache/texture_cache.h  |  52 ++-
+ gpu/shim/bbgpu.cpp                            |  20 +-
+ src/runtime_memory.c                          |  96 ++++--
+ 10 files changed, 809 insertions(+), 50 deletions(-)
+
+diff --git a/gpu/shadps4/video_core/amdgpu/liverpool.cpp b/gpu/shadps4/video_core/amdgpu/liverpool.cpp
+index 2cff6fb..f202250 100644
+--- a/gpu/shadps4/video_core/amdgpu/liverpool.cpp
++++ b/gpu/shadps4/video_core/amdgpu/liverpool.cpp
+@@ -10,6 +10,7 @@
+ #include "bbport_copy.h"
+ #include "bbport_toggles.h"
+ #include <cstdio>
++#include <cstdlib>
+ #include <boost/preprocessor/stringize.hpp>
+ 
+ #include "common/assert.h"
+@@ -22,12 +23,14 @@
+ #include "core/libraries/videoout/driver.h"
+ #include "core/memory.h"
+ #include "core/platform.h"
++#include "core/show23_gfx.h"
+ #include "video_core/amdgpu/liverpool.h"
+ #include "bbport_write_log.h"
+ #include "video_core/amdgpu/pm4_cmds.h"
+ #include "video_core/landing_gate.h"
+ #include "video_core/renderdoc.h"
+ #include "video_core/renderer_vulkan/vk_rasterizer.h"
++#include <utility>
+ 
+ namespace AmdGpu {
+ 
+@@ -276,6 +279,35 @@ void Liverpool::Process(std::stop_token stoken) {
+ }
+ 
+ namespace {
++/// bbport: Show 20 sends thousands of direct dispatches per frame. The recording thread
++/// gets a copy of the compute registers for each dispatch; packets setting those registers
++/// or doing no GPU work can leave it running. Fences and memory operations still drain it.
++bool Show20ComputePacketCanQueue(std::span<const u32> acb) {
++    const auto* header = reinterpret_cast<const PM4Header*>(acb.data());
++    if (header->type == 2) {
++        return true;
++    }
++    if (header->type != 3 || header->type3.NumWords() + 1 > acb.size()) {
++        return false;
++    }
++    switch (header->type3.opcode) {
++    case PM4ItOpcode::Nop:
++    case PM4ItOpcode::IndirectBuffer: // Each packet in the buffer is checked on entry.
++    case PM4ItOpcode::DispatchDirect:
++        return true;
++    case PM4ItOpcode::SetShReg: {
++        constexpr u32 ComputeBase = 0x200;
++        constexpr u32 ComputeEnd = ComputeBase + sizeof(ComputeProgram) / sizeof(u32);
++        const auto* set_data = reinterpret_cast<const PM4CmdSetData*>(header);
++        const u32 start = set_data->reg_offset;
++        const u32 words = header->type3.NumWords() - 1;
++        return start >= ComputeBase && start < ComputeEnd && words <= ComputeEnd - start;
++    }
++    default:
++        return false;
++    }
++}
++
+ /// bbport: packets the GPU command thread handles while the draw recording thread may still
+ /// work on earlier draws (register state, draws it hands over, nested buffers). Every other
+ /// packet first waits for that thread to run dry (Rasterizer::DrainDrawPipe).
+@@ -1550,7 +1582,37 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
+                 break;
+             }
+             case PM4ItOpcode::GetLodStats: {
+-                LOG_WARNING(Render_Vulkan, "Unimplemented IT_GET_LOD_STATS");
++                static const bool trace_lod = [] {
++                    const char* env = std::getenv("BB_SHOW20_LOD_STATS_TRACE");
++                    return Show23Gfx::g_show20 && env && env[0] == '1';
++                }();
++                if (trace_lod) {
++                    static u32 printed = 0;
++                    const size_t body = header->type3.NumWords();
++                    if (printed < 12 && body == 3 && dcb.size() >= 4) {
++                        ++printed;
++                        const u64 dest = (u64(dcb[2]) << 6) | (u64(dcb[3] & 3) << 38);
++                        std::printf("Show 20 LOD stats %u: %08x %08x %08x %08x "
++                                    "size-field=%#x dst=%#llx control=%#x\n",
++                                    printed, dcb[0], dcb[1], dcb[2], dcb[3], dcb[1],
++                                    static_cast<unsigned long long>(dest), dcb[3] & ~3u);
++                        if (printed == 12) {
++                            std::fflush(stdout);
++                        }
++                    }
++                }
++                if (rasterizer && header->type3.NumWords() == 3 && dcb.size() >= 4 &&
++                    (dcb[3] & ~3u) == 0xbfc00 &&
++                    rasterizer->WriteShow20LodStats((u64(dcb[2]) << 6) | (u64(dcb[3] & 3) << 38),
++                                                    dcb[1])) {
++                    break;
++                }
++                // bbport: MLB The Show 20 sends this two or three times a frame in games;
++                // a warning each time is a log line per packet. Once is enough.
++                static bool lod_stats_reported = false;
++                if (!std::exchange(lod_stats_reported, true)) {
++                    LOG_WARNING(Render_Vulkan, "Unimplemented IT_GET_LOD_STATS (reported once)");
++                }
+                 break;
+             }
+             case PM4ItOpcode::CondExec: {
+@@ -1617,11 +1679,23 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
+     };
+     boost::container::small_vector<IndirectPatch, 4> indirect_patches;
+ 
++    static const bool show20_compute_pipe = [] {
++        const char* env = std::getenv("BB_SHOW20_COMPUTE_PIPE");
++        const bool enabled = Show23Gfx::g_show20 && env && env[0] == '1';
++        if (enabled) {
++            std::printf("Show 20: pipelined compute queue packets enabled\n");
++        }
++        return enabled;
++    }();
+     auto base_addr = reinterpret_cast<VAddr>(acb.data());
+     size_t acb_size = acb.size_bytes();
+     while (!acb.empty()) {
+         ProcessCommands();
+-        if (rasterizer) {
++        if (rasterizer &&
++            !(show20_compute_pipe && indirect_patches.empty() && queue.tmp_dwords == 0 &&
++              !BbToggle::Disabled(BbToggle::DrawPipeline) &&
++              !BbToggle::Disabled(BbToggle::PipelinedDispatch) &&
++              Show20ComputePacketCanQueue(acb))) {
+             rasterizer->DrainDrawPipe(Vulkan::DrawPipe::ReasonCompute); // bbport: compute work uses the caches
+         }
+ 
+diff --git a/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp b/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
+index 9e39392..8d31b13 100644
+--- a/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
++++ b/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
+@@ -11,6 +11,7 @@
+ #include <bit>
+ #include <cstdlib>
+ #include <magic_enum/magic_enum.hpp>
++#include <xxhash.h>
+ #include "bbport_copy.h"
+ #include "bbport_toggles.h"
+ #include "common/thread.h"
+@@ -1467,13 +1468,14 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferUncached(VAddr device_add
+     return {arena, arena->Offset(device_addr)};
+ }
+ 
+-std::pair<const Buffer*, u64> BufferCache::ObtainBufferForImage(VAddr device_addr, u32 size) {
++std::pair<const Buffer*, u64> BufferCache::ObtainBufferForImage(VAddr device_addr, u32 size,
++                                                               std::optional<u64>* upload_hash) {
+     if (IsRegionGpuModified(device_addr, size)) {
+         return ObtainBuffer(device_addr, size, false);
+     }
+     const auto staging = staging_pool.Request(size, VideoCore::MemoryType::HostUncached,
+                                               instance.StorageMinAlignment());
+-    if (!BbToggle::Disabled(BbToggle::DeferredUploads)) {
++    if (!upload_hash && !BbToggle::Disabled(BbToggle::DeferredUploads)) {
+         // bbport: texture data is copied on the copy threads (streaming: 100+ MB per frame);
+         // the upload reads the staging only after submission, which waits for the copies.
+         constexpr u64 Chunk = 1_MB;
+@@ -1496,6 +1498,9 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferForImage(VAddr device_add
+     }
+     memory->CopySparseMemory(device_addr, staging.mapped, staging.size);
+     staging.Flush();
++    if (upload_hash) {
++        *upload_hash = XXH3_64bits(staging.mapped, size);
++    }
+     return {staging.buffer, staging.offset};
+ }
+ 
+diff --git a/gpu/shadps4/video_core/buffer_cache/buffer_cache.h b/gpu/shadps4/video_core/buffer_cache/buffer_cache.h
+index 8a41e16..7e84f7d 100644
+--- a/gpu/shadps4/video_core/buffer_cache/buffer_cache.h
++++ b/gpu/shadps4/video_core/buffer_cache/buffer_cache.h
+@@ -11,6 +11,7 @@
+ #include <functional>
+ #include <memory>
+ #include <mutex>
++#include <optional>
+ #include <span>
+ #include <thread>
+ #include <unordered_map>
+@@ -135,7 +136,8 @@ public:
+     void CheckStableBindings();
+ 
+     /// Attempts to obtain a buffer without modifying the cache contents.
+-    [[nodiscard]] std::pair<const Buffer*, u64> ObtainBufferForImage(VAddr device_addr, u32 size);
++    [[nodiscard]] std::pair<const Buffer*, u64> ObtainBufferForImage(
++        VAddr device_addr, u32 size, std::optional<u64>* upload_hash = nullptr);
+ 
+     /// Return true when a region is modified from the CPU
+     [[nodiscard]] bool IsRegionCpuModified(VAddr addr, size_t size);
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp
+index 4f31bcf..0416f45 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp
+@@ -596,6 +596,7 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup&
+     frame->ready_tick = draw_scheduler.CurrentTick();
+     SubmitInfo info{};
+     draw_scheduler.Flush(info);
++    texture_cache.TraceFlip(cpu_address);
+ 
+     // bbport: the GPU command thread runs at most BB_FRAMES_AHEAD (default 1) guest frames
+     // ahead of the GPU: it waits here for the frame that many flips back. When the GPU is the
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 61313c6..ed62af3 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -1,9 +1,12 @@
+ // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <algorithm>
+ #include <array>
+ #include <atomic>
+ #include <chrono>
++#include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ #include <map>
+ #include <mutex>
+@@ -932,6 +935,50 @@ static std::atomic<u64> kind_cycles[NumKinds], kind_count[NumKinds], phase_cycle
+ static std::atomic<u64> indirect_count_sum{0}, indirect_bytes_sum{0};
+ static thread_local bool in_indirect = false;
+ static thread_local bool in_dispatch = false;
++// bbport diagnosis: with BB_DRAW_PHASES=1, BB_SHOW20_DISPATCH_STATS=1 breaks out the
++// packed mesh accumulation shader on the recording thread.
++static constexpr u64 MeshAccumulation = 0xd590e176bbda9a02ull;
++enum CsPhase : u32 { CsTotal, CsBarrier, CsDescriptors, CsRecord, CsTrack, CsKick, NumCsPhases };
++static std::atomic<u64> cs_cycles[NumCsPhases], cs_bind_cycles[CBind - CClamp + 1];
++static std::atomic<u64> cs_dispatches, cs_barriers, cs_writes;
++static thread_local bool selected_dispatch = false;
++
++static bool ProfileDispatch(u64 hash) {
++    static const bool enabled = [] {
++        const char* env = std::getenv("BB_SHOW20_DISPATCH_STATS");
++        return Show23Gfx::g_show20 && env && env[0] == '1' && On();
++    }();
++    return enabled && hash == MeshAccumulation && DrawPipe::OnStageB();
++}
++
++static void AddDispatch(CsPhase phase, u64 start) {
++    if (start) {
++        cs_cycles[phase].fetch_add(__rdtsc() - start, std::memory_order_relaxed);
++    }
++}
++
++static void ReportDispatch(double cycles_per_us) {
++    const u64 count = cs_dispatches.exchange(0);
++    if (!count) {
++        return;
++    }
++    const double scale = cycles_per_us * count;
++    const auto us = [scale](std::atomic<u64>& cycles) { return cycles.exchange(0) / scale; };
++    const auto bind_us = [&us](Phase phase) { return us(cs_bind_cycles[phase - CClamp]); };
++    const auto barriers = static_cast<unsigned long long>(cs_barriers.exchange(0));
++    const double writes = double(cs_writes.exchange(0)) / count;
++    std::printf("Show 20 CS d590e176bbda9a02: %llu dispatches, %llu barrier requests, "
++                "%.1f descriptor writes/dispatch (stage B, us/dispatch)\n",
++                static_cast<unsigned long long>(count), barriers, writes);
++    std::printf("  dispatch %.2f resolve %.2f, barrier %.2f, push/descriptor %.2f, "
++                "record command %.2f, track %.2f, kick %.2f\n",
++                us(cs_cycles[CsTotal]), bind_us(CBind), us(cs_cycles[CsBarrier]),
++                us(cs_cycles[CsDescriptors]),
++                us(cs_cycles[CsRecord]), us(cs_cycles[CsTrack]), us(cs_cycles[CsKick]));
++    std::printf("  resolve: clamp %.2f, obtain %.2f, invalidate image %.2f, hazard lookup %.2f\n",
++                bind_us(CClamp), bind_us(CObtain), bind_us(CInvalidate), bind_us(CAccess));
++}
++
+ static void Report() {
+     static auto window = std::chrono::steady_clock::now();
+     static u64 window_tsc = __rdtsc();
+@@ -982,9 +1029,13 @@ static void Report() {
+         const u64 c = phase_cycles[p].exchange(0);
+         std::printf("    draw %-22s %7.1f ms/s\n", phases[p], c / cycles_per_us / 1e3 / seconds);
+     }
++    ReportDispatch(cycles_per_us);
+ }
+ static void Add(Phase p, u64 cycles) {
+     phase_cycles[p].fetch_add(cycles, std::memory_order_relaxed);
++    if (p >= CClamp && p <= CBind && selected_dispatch) {
++        cs_bind_cycles[p - CClamp].fetch_add(cycles, std::memory_order_relaxed);
++    }
+ }
+ } // namespace DrawPhases
+ 
+@@ -1596,6 +1647,157 @@ static bool SkipShader(u64 hash) {
+     return hash && std::find(skipped.begin(), skipped.end(), hash) != skipped.end();
+ }
+ 
++
++namespace {
++struct TSharpSourceRange {
++    u32 flat_first;
++    u32 root_sgpr;
++    u32 guest_offset;
++    u32 count;
++};
++
++std::span<const TSharpSourceRange> TSharpSources(u64 ps_hash, size_t flat_size) {
++    // Direct-root load/store pairs from the exact permutations' .srtprogram.txt.
++    static constexpr TSharpSourceRange main_2eca[] = {
++        {16, 4, 0, 116}, {132, 4, 480, 4}, {136, 6, 0, 40},
++        {176, 8, 0, 28}, {204, 10, 32, 4}, {208, 10, 128, 4},
++    };
++    static constexpr TSharpSourceRange alpha_2eca[] = {
++        {16, 8, 0, 84}, {100, 10, 0, 32}, {132, 12, 0, 28},
++    };
++    static constexpr TSharpSourceRange main_f403[] = {
++        {16, 4, 0, 172}, {188, 4, 704, 4}, {192, 6, 0, 52},
++        {244, 8, 0, 28}, {272, 10, 32, 4}, {276, 10, 128, 4},
++    };
++    if ((ps_hash == 0x2eca3227582e9147 || ps_hash == 0x2eca3227b3084799) && flat_size == 212) {
++        return main_2eca;
++    }
++    if (ps_hash == 0x2eca322798facff6 && flat_size == 160) {
++        return alpha_2eca;
++    }
++    if (ps_hash == 0xf403cf0fc1cbc549 && flat_size == 280) {
++        return main_f403;
++    }
++    return {};
++}
++} // namespace
++
++void Rasterizer::TraceTextureSharps(const GraphicsPipeline* pipeline, bool indexed,
++                                   u32 index_offset, VAddr indirect_args) {
++    static const u64 wanted = [] {
++        const char* env = std::getenv("BB_TSHARP_TRACE_PS");
++        return env ? u64(std::strtoull(env, nullptr, 16)) : u64{0};
++    }();
++    if (!wanted) {
++        return;
++    }
++    const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
++    const auto& regs = Regs();
++    const VAddr color = regs.color_buffers[0] ? regs.color_buffers[0].Address() : 0;
++    // Only the thread recording draws touches this state. Use the first write to each
++    // rotating display slot as the boundary. Further draws to that slot share the boundary.
++    static u32 frame = 0;
++    static u32 remaining = 0;
++    static u32 draw = 0;
++    static VAddr last_display = 0;
++    if (color != 0 && color != last_display && FrameCapture::IsDisplayBuffer(color)) {
++        last_display = color;
++        if (remaining) {
++            fmt::print("TSHARP end frame={} display={:#x} draws={}\n", frame, color, draw);
++            --remaining;
++            std::fflush(stdout);
++        }
++        ++frame;
++        draw = 0;
++        static const char* trigger = std::getenv("BB_TSHARP_TRACE_TRIGGER");
++        if (!remaining && trigger && std::remove(trigger) == 0) {
++            const char* env = std::getenv("BB_TSHARP_TRACE_FRAMES");
++            remaining = u32(std::clamp(env ? std::strtol(env, nullptr, 10) : 6L, 1L, 60L));
++            fmt::print("TSHARP armed ps={:016x} first_frame={} frames={} "
++                       "boundary_display={:#x} boundary_ps={:016x}\n",
++                       wanted, frame, remaining, color, ps ? ps->pgm_hash : 0);
++            std::fflush(stdout);
++        }
++        return;
++    }
++    if (!remaining || !ps || ps->pgm_hash != wanted) {
++        return;
++    }
++    const auto* vs = pipeline->GetStages()[u32(Shader::SwStage::Vertex)];
++    const VAddr ib = indexed ? regs.index_base_address.Address<VAddr>() +
++                                  u64(index_offset) *
++                                      (regs.index_buffer_type.index_type == AmdGpu::IndexType::Index16
++                                           ? 2 : 4)
++                             : 0;
++    const VAddr depth = regs.depth_buffer.DepthValid() ? regs.depth_buffer.DepthAddress() : 0;
++    const auto ud = ps->UserData();
++    const auto flat = ps->FlatUserData();
++    const auto sources = TSharpSources(wanted, flat.size());
++    const auto* prepared = FindPreparedStage(*ps);
++    ++draw;
++    fmt::print("TSHARP draw frame={} draw={} vs={:016x} ps={:016x} color={:#x} depth={:#x} "
++               "ib={:#x} args={:#x} indices={} instances={} reg_index_offset={} prep={} flat={}\n",
++               frame, draw, vs ? vs->pgm_hash : 0, wanted, color, depth, ib, indirect_args,
++               indirect_args ? 0 : regs.num_indices, regs.num_instances.NumInstances(),
++               u32(regs.index_offset), prepared != nullptr, flat.size());
++
++    for (u32 i = 0; i < ps->images.size(); ++i) {
++        const auto& image = ps->images[i];
++        if (image.is_table) {
++            const auto v = image.GetTableVSharp(*ps);
++            const VAddr table = v.base_address + u64(image.table_base_dw) * sizeof(u32);
++            fmt::print("TSHARP table frame={} draw={} image={} table={:#x} stride_dw={} count={}\n",
++                       frame, draw, i, table, image.table_stride_dw, image.table_count);
++            continue;
++        }
++        const auto current = image.GetSharp(*ps);
++        const auto bound = prepared ? prepared->image_sharps[i] : current;
++        std::array<u32, 8> packed{};
++        std::memcpy(packed.data(), &bound, sizeof(bound));
++        std::string row = fmt::format(
++            "TSHARP image frame={} draw={} image={} tex={:#x} flat_tex={:#x} raw="
++            "{:08x}/{:08x}/{:08x}/{:08x}/{:08x}/{:08x}/{:08x}/{:08x} src=",
++            frame, draw, i, bound.Address(), current.Address(), packed[0], packed[1], packed[2],
++            packed[3], packed[4], packed[5], packed[6], packed[7]);
++        for (u32 dw = 0; dw < (image.is_r128 ? 4u : 8u); ++dw) {
++            const u32 offset = image.sharp_fetch.offsets[dw];
++            if (offset == Shader::UNKNOWN_LOCATION) {
++                row += " unknown";
++            } else if (!(image.sharp_fetch.load_mask & (1u << dw))) {
++                row += " imm";
++            } else if (offset < ud.size()) {
++                row += fmt::format(" s{}={:08x}/reg={:08x}", offset, ud[offset],
++                                   regs.ps_program.user_data[offset]);
++            } else if (offset < flat.size()) {
++                VAddr source = 0;
++                for (const auto& range : sources) {
++                    if (offset >= range.flat_first && offset < range.flat_first + range.count &&
++                        range.root_sgpr + 1 < ud.size()) {
++                        const u32 s = range.root_sgpr;
++                        const VAddr root = (VAddr(ud[s]) | (VAddr(ud[s + 1]) << 32)) &
++                                           0x0000ffffffffffffull;
++                        if (root) {
++                            source = root + range.guest_offset + 4ull * (offset - range.flat_first);
++                        }
++                        const VAddr reg_root =
++                            (VAddr(regs.ps_program.user_data[s]) |
++                             (VAddr(regs.ps_program.user_data[s + 1]) << 32)) &
++                            0x0000ffffffffffffull;
++                        row += fmt::format(" f{}={:08x}@{:#x}/s{}/reg={:#x}/gpu{}", offset,
++                                           flat[offset], source, s, reg_root,
++                                           int(source && buffer_cache.IsRangeGpuWritten(source, 4)));
++                        break;
++                    }
++                }
++                if (!source) {
++                    row += fmt::format(" f{}={:08x}", offset, flat[offset]);
++                }
++            }
++        }
++        fmt::print("{}\n", row);
++    }
++}
++
+ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw* used_prepared,
+                             bool is_indexed, u32 index_offset) {
+     const u64 rest_start = DrawPhases::On() ? __rdtsc() : 0;
+@@ -1685,6 +1887,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
+     draw_inputs = {pipeline, draw_prepared, index_offset, is_indexed, true, false};
+     current_vs_hash = u32(pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash);
+     const u64 bind_t = rest_start ? __rdtsc() : 0;
++    TraceTextureSharps(pipeline, is_indexed, index_offset);
+     const bool bound = BindResources(pipeline);
+     if (bind_t) {
+         const u64 d = __rdtsc() - bind_t;
+@@ -2129,6 +2332,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
+         DrawPhases::indirect_bytes_sum.fetch_add(u64(stride) * max_count, std::memory_order_relaxed);
+     }
+     DrawPhases::in_indirect = true;
++    TraceTextureSharps(pipeline, is_indexed, 0, indirect.args);
+     const bool bound_ok = BindResources(pipeline);
+     DrawPhases::in_indirect = false;
+     if (!bound_ok) {
+@@ -2398,6 +2602,9 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
+     if (SkipShader(cs.pgm_hash)) {
+         return;
+     }
++    const bool profile_dispatch = DrawPhases::ProfileDispatch(cs.pgm_hash);
++    const auto phase_start = [profile_dispatch] { return profile_dispatch ? __rdtsc() : 0; };
++    const u64 dispatch_start = phase_start();
+     // After the resource binding: its transfers (image uploads, downloads) mark themselves.
+     const auto mark = [&] {
+         if (auto* profiler = GpuProfiler::Get()) {
+@@ -2450,11 +2657,20 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
+ 
+     const u64 bind_t0 = DrawPhases::On() ? __rdtsc() : 0;
+     DrawPhases::in_dispatch = true;
++    if (profile_dispatch) {
++        DrawPhases::selected_dispatch = true;
++    }
+     const bool bound_ok = BindResources(pipeline);
+     DrawPhases::in_dispatch = false;
++    if (profile_dispatch && !bound_ok) {
++        DrawPhases::selected_dispatch = false;
++    }
+     if (bind_t0) {
+         DrawPhases::Add(DrawPhases::CBind, __rdtsc() - bind_t0);
+     }
++    if (profile_dispatch) {
++        DrawPhases::selected_dispatch = false;
++    }
+     if (!bound_ok) {
+         return;
+     }
+@@ -2580,12 +2796,19 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
+     }
+ 
+     if (needs_barrier) {
++        const u64 barrier_start = phase_start();
+         runtime.FlushBarriers();
++        DrawPhases::AddDispatch(DrawPhases::CsBarrier, barrier_start);
++        if (profile_dispatch) {
++            DrawPhases::cs_barriers.fetch_add(1, std::memory_order_relaxed);
++        }
+     }
+ 
+     scheduler.EndRendering();
+     mark();
++    const u64 descriptors_start = phase_start();
+     pipeline->BindResources(set_writes, push_data);
++    DrawPhases::AddDispatch(DrawPhases::CsDescriptors, descriptors_start);
+ 
+     const vk::Pipeline handle = pipeline->Handle();
+     // bbport: workgroups compiled as smaller ones (Shader::WorkgroupSplit): that many times the
+@@ -2690,6 +2913,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
+             });
+         }
+     }
++    const u64 record_start = phase_start();
+     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
+         const vk::MemoryBarrier2 barrier = {
+             .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+@@ -2732,6 +2956,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
+             cmdbuf.pipelineBarrier2(dependency);
+         }
+     });
++    DrawPhases::AddDispatch(DrawPhases::CsRecord, record_start);
+     if (surface_fix) {
+         const u32 slot = surface_counts.next++ % SurfaceSlots;
+         const vk::Buffer count_buffer = surface_counts.buffer->buffer;
+@@ -2756,11 +2981,20 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
+     }
+     DebugState.IncDispatch();
+ 
++    const u64 track_start = phase_start();
+     ResetBindings(true);
++    DrawPhases::AddDispatch(DrawPhases::CsTrack, track_start);
++    const u64 kick_start = phase_start();
+     scheduler.KickRecording();
+     if (copy64_readback) {
+         scheduler.Flush();
+     }
++    DrawPhases::AddDispatch(DrawPhases::CsKick, kick_start);
++    DrawPhases::AddDispatch(DrawPhases::CsTotal, dispatch_start);
++    if (profile_dispatch) {
++        DrawPhases::cs_writes.fetch_add(set_writes.size(), std::memory_order_relaxed);
++        DrawPhases::cs_dispatches.fetch_add(1, std::memory_order_relaxed);
++    }
+ }
+ 
+ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
+@@ -3856,9 +4090,76 @@ static void RejectTexture(VAddr address, const VideoCore::ImageInfo& info, const
+     }
+ }
+ 
++namespace {
++bool Show20LodStatsEnabled() {
++    static const bool enabled = [] {
++        const char* env = std::getenv("BB_SHOW20_LOD_STATS");
++        return Show23Gfx::g_show20 && env && env[0] == '1';
++    }();
++    return enabled;
++}
++} // namespace
++
++bool Rasterizer::WriteShow20LodStats(VAddr address, u32 size_field) {
++    constexpr u32 HeaderBytes = 0x40;
++    constexpr u32 BankBytes = 0x800;
++    constexpr u32 BufferBytes = HeaderBytes + 2 * BankBytes;
++    if (!Show20LodStatsEnabled() || size_field != BufferBytes - 0x20 ||
++        !IsMapped(address, BufferBytes)) {
++        return false;
++    }
++
++    // The guest leaves the last consumed bank in the header. It starts with zero and consumes
++    // bank 0 after the first fence. Each later request goes to the other bank.
++    u32 consumed{};
++    std::memcpy(&consumed, std::bit_cast<const void*>(address), sizeof(consumed));
++    if (consumed != 0 && consumed != HeaderBytes && consumed != HeaderBytes + BankBytes) {
++        return false;
++    }
++    const u32 result_offset = consumed == HeaderBytes ? HeaderBytes + BankBytes : HeaderBytes;
++
++    // The streamer reads a 4-bit mip and the sum of two 24-bit counts per bank. A bind counts
++    // as use of the finest mip in that view. Mip 15 leaves an unused Show 20 bank out of the
++    // streamer's request loop.
++    std::array<u64, 256> result{};
++    u32 used = 0;
++    for (size_t i = 0; i < result.size(); ++i) {
++        const auto& bank = show20_lod_stats[i];
++        result[i] = (u64(bank.finest_mip) << 56) | bank.count;
++        used += bank.count != 0;
++    }
++    static_assert(sizeof(result) == BankBytes);
++    if (!memory->TryWriteBacking(std::bit_cast<void*>(address + result_offset),
++                                 result.data(), sizeof(result))) {
++        return false;
++    }
++    show20_lod_stats.fill({});
++    static u32 reported = 0;
++    if (reported < 8) {
++        ++reported;
++        std::printf("Show 20 LOD feedback: bank=%#x used=%u at %#llx\n", result_offset, used,
++                    static_cast<unsigned long long>(address));
++    }
++    return true;
++}
++
+ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* prepared,
+                               Shader::Backend::Bindings& binding, u32& write_index,
+                               bool& barrier, bool on_helper) {
++    if (stage.sw_stage == Shader::SwStage::Fragment && Show20LodStatsEnabled()) {
++        for (u32 i = 0; i < stage.images.size(); ++i) {
++            const auto& desc = stage.images[i];
++            if (desc.is_written || desc.is_table) {
++                continue;
++            }
++            const auto sharp = prepared ? prepared->image_sharps[i] : desc.GetSharp(stage);
++            if (sharp.lod_hw_cnt_en && sharp.Address()) {
++                auto& bank = show20_lod_stats[sharp.counter_bank_id];
++                bank.finest_mip = std::min(bank.finest_mip, u8(sharp.base_level));
++                bank.count = std::min(bank.count + 1, 0xffffffu);
++            }
++        }
++    }
+     const u32 first_image_idx = image_infos.size();
+     // bbport diagnosis: BB_TRACE_SHADER=<hash> prints the T# of every texture binding of that
+     // shader (first 8 draws).
+@@ -5113,15 +5414,15 @@ void Rasterizer::RegisterMemory(VAddr addr, u64 size) {
+     page_manager.OnGpuMap(addr, size);
+ }
+ 
+-void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
++void Rasterizer::UnmapMemory(VAddr addr, u64 size, const char* source) {
+     // bbport: guest threads unmap memory (games that move their pages do it hundreds of times
+     // per level load). The caches are changed on the command processor thread, between draws:
+     // a texture freed while that thread was preparing a draw with it reached the GPU destroyed
+     // (device lost reading an invalid address).
+-    const auto unmap = [this, addr, size] {
++    const auto unmap = [this, addr, size, source] {
+         DrainDrawPipe();
+         buffer_cache.InvalidateMemory(addr, size, true);
+-        texture_cache.UnmapMemory(addr, size);
++        texture_cache.UnmapMemory(addr, size, source);
+     };
+     if (AmdGpu::Liverpool::OnProcessorThread()) {
+         unmap();
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+index 905f4a8..8c6f4c5 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -68,6 +68,7 @@ public:
+ 
+     void DispatchDirect();
+     void DispatchIndirect(VAddr address, u32 offset, u32 size);
++    bool WriteShow20LodStats(VAddr address, u32 size_field);
+ 
+     void ScopeMarker(fmt::string_view fmt, fmt::format_args args, auto&& func) {
+         if (host_markers_enabled) {
+@@ -163,7 +164,7 @@ public:
+     bool IsMapped(VAddr addr, u64 size);
+     void MapMemory(VAddr addr, u64 size);
+     void RegisterMemory(VAddr addr, u64 size);
+-    void UnmapMemory(VAddr addr, u64 size);
++    void UnmapMemory(VAddr addr, u64 size, const char* source);
+ 
+     u64 Flush();
+     void Finish();
+@@ -276,6 +277,8 @@ private:
+                       Shader::Backend::Bindings& binding, u32& write_index, bool& barrier,
+                       bool on_helper = false);
+     bool BindResources(const Pipeline* pipeline);
++    void TraceTextureSharps(const GraphicsPipeline* pipeline, bool indexed, u32 index_offset,
++                            VAddr indirect_args = 0);
+     void BindSamplers(const Shader::Info& stage, const PreparedStage* prepared,
+                       Shader::Backend::Bindings& binding, u32& write_index);
+     /// bbport: a stage's resolved textures remembered by its prepared T# hashes
+@@ -298,6 +301,11 @@ private:
+         std::array<TextureSetEntry, MaxImages> entries{};
+     };
+     std::array<TextureSet, 32768> texture_sets{};
++    struct LodStatsBank {
++        u32 count{};
++        u8 finest_mip{15};
++    };
++    std::array<LodStatsBank, 256> show20_lod_stats{};
+     u64 texture_set_hits = 0, texture_set_misses = 0;
+     std::array<u64, 4> texture_set_why{}; ///< misses: other key, generation, image check, new
+     /// Returns true when the stage's images were bound from the memo.
+diff --git a/gpu/shadps4/video_core/texture_cache/texture_cache.cpp b/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
+index 3270a6a..ba3d904 100644
+--- a/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
++++ b/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
+@@ -2,7 +2,12 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include <algorithm>
++#include <array>
++#include <cstdio>
+ #include <cstdlib>
++#include <filesystem>
++#include <string>
++#include <utility>
+ #include <xxhash.h>
+ 
+ #include "bbport_toggles.h"
+@@ -31,6 +36,221 @@ namespace VideoCore {
+ static constexpr u64 PageShift = 12;
+ static constexpr u64 NumFramesBeforeRemoval = 32;
+ 
++struct TextureCache::CacheTrace {
++    static constexpr u32 FrameLimit = 8;
++    static constexpr size_t SamplesPerReason = 2;
++
++    struct Layout {
++        VAddr address{};
++        u64 bytes{};
++        Extent3D size{};
++        vk::Format format{};
++        u32 levels{};
++        u32 layers{};
++        u32 tile{};
++        bool block{};
++
++        static Layout From(const ImageInfo& info) {
++            return {info.guest_address, info.guest_size, info.size, info.pixel_format,
++                    info.resources.levels, info.resources.layers, u32(info.tile_mode),
++                    bool(info.props.is_block)};
++        }
++    };
++
++    struct Sample {
++        Layout image{};
++        Layout requested{};
++        u64 uid{};
++        u32 flags{};
++        int binding{};
++        UploadInfo upload{};
++        UnmapInfo unmap{};
++    };
++
++    struct Events {
++        u32 count{};
++        u32 block_count{};
++        size_t sample_count{};
++        std::array<Sample, SamplesPerReason> samples{};
++    };
++
++    struct Unmaps {
++        const char* source{};
++        u32 count{};
++    };
++
++    explicit CacheTrace(const char* path) : trigger{path} {
++        const char* value = std::getenv("BB_TEXTURE_TRACE_ADDRS");
++        for (auto& address : addresses) {
++            if (!value || !*value) {
++                break;
++            }
++            char* end = nullptr;
++            const auto parsed = std::strtoull(value, &end, 16);
++            if (end == value || !parsed || (*end && *end != ',')) {
++                break;
++            }
++            address = parsed;
++            value = *end ? end + 1 : end;
++        }
++    }
++
++    bool Watches(VAddr address) const {
++        return address != 0 && std::ranges::find(addresses, address) != addresses.end();
++    }
++
++    const std::filesystem::path trigger;
++    std::array<VAddr, 8> addresses{};
++    std::atomic<bool> active{false};
++    std::mutex mutex;
++    u32 frames{};
++    u64 generation{};
++    std::array<Events, size_t(TraceReason::Count)> events{};
++    std::array<Unmaps, 8> unmaps{};
++};
++
++void TextureCache::TraceImage(TraceReason reason, const Image& image, const ImageInfo* requested,
++                              int binding, const UploadInfo* upload, const UnmapInfo* unmap) {
++    if (!cache_trace || !cache_trace->active.load(std::memory_order_relaxed)) {
++        return;
++    }
++    std::scoped_lock lock{cache_trace->mutex};
++    if (!cache_trace->active.load(std::memory_order_relaxed)) {
++        return;
++    }
++    auto& events = cache_trace->events[size_t(reason)];
++    ++events.count;
++    events.block_count += image.info.props.is_block;
++    if (unmap) {
++        for (auto& entry : cache_trace->unmaps) {
++            if (!entry.source || entry.source == unmap->source) {
++                entry.source = unmap->source;
++                ++entry.count;
++                break;
++            }
++        }
++    }
++    if (cache_trace->addresses.front() && !cache_trace->Watches(image.info.guest_address)) {
++        return;
++    }
++    for (size_t i = 0; i < events.sample_count; ++i) {
++        const auto& sample = events.samples[i];
++        const auto& layout = sample.image;
++        if (layout.address == image.info.guest_address && layout.format == image.info.pixel_format &&
++            layout.size == image.info.size &&
++            (!upload || sample.upload.hash == upload->hash)) {
++            return;
++        }
++    }
++    // Save a BC example even when the first uploads in a frame were uncompressed.
++    size_t slot = events.sample_count;
++    if (slot == events.samples.size()) {
++        if (!image.info.props.is_block || events.samples.front().image.block ||
++            events.samples.back().image.block) {
++            return;
++        }
++        slot = events.samples.size() - 1;
++    } else {
++        ++events.sample_count;
++    }
++    events.samples[slot] = {
++        CacheTrace::Layout::From(image.info),
++        requested ? CacheTrace::Layout::From(*requested) : CacheTrace::Layout{},
++        image.image_uid, u32(image.flags), binding, upload ? *upload : UploadInfo{},
++        unmap ? *unmap : UnmapInfo{}};
++}
++
++void TextureCache::TraceFlip(VAddr display_address) {
++    if (!cache_trace) {
++        return;
++    }
++    auto& trace = *cache_trace;
++    std::unique_lock lock{trace.mutex};
++    if (trace.frames == CacheTrace::FrameLimit) {
++        return;
++    }
++    const u64 generation = RegistryGeneration();
++    if (!trace.active.load(std::memory_order_relaxed)) {
++        std::error_code error;
++        if (std::filesystem::exists(trace.trigger, error)) {
++            trace.generation = generation;
++            trace.active.store(true, std::memory_order_relaxed);
++        }
++        return;
++    }
++
++    const auto events = std::exchange(trace.events, {});
++    const auto unmaps = std::exchange(trace.unmaps, {});
++    const u32 frame = ++trace.frames;
++    const u64 delta = generation - std::exchange(trace.generation, generation);
++    if (frame == CacheTrace::FrameLimit) {
++        trace.active.store(false, std::memory_order_relaxed);
++    }
++    lock.unlock();
++
++    static constexpr std::array names{
++        "new-image", "new-stencil", "depth-remake", "to-blocks", "from-blocks", "volume-remake",
++        "format-mips", "grow-mips", "old-overlap", "merge-mip", "bad-mips", "unmap", "evict",
++        "upload-initial", "upload-cpu", "upload-maybe-cpu", "upload-gpu"};
++    static_assert(names.size() == size_t(TraceReason::Count));
++    const auto layout_text = [](const CacheTrace::Layout& layout) {
++        return fmt::format("{:#x}+{:#x} {}x{}x{} {} mips={} layers={} tile={}", layout.address,
++                           layout.bytes, layout.size.width, layout.size.height, layout.size.depth,
++                           vk::to_string(layout.format), layout.levels, layout.layers, layout.tile);
++    };
++
++    std::string output = fmt::format("Texture trace: flip {} display={:#x} registry={} delta={}",
++                                     frame, display_address, generation, delta);
++    for (size_t i = 0; i < events.size(); ++i) {
++        if (events[i].count) {
++            output += fmt::format(" {}={}", names[i], events[i].count);
++            if (i >= size_t(TraceReason::UploadInitial) && events[i].block_count) {
++                output += fmt::format(" {}-bc={}", names[i], events[i].block_count);
++            }
++        }
++    }
++    for (const auto& entry : unmaps) {
++        if (entry.source) {
++            output += fmt::format(" unmap-{}={}", entry.source, entry.count);
++        }
++    }
++    output += '\n';
++    for (size_t i = 0; i < events.size(); ++i) {
++        for (size_t j = 0; j < events[i].sample_count; ++j) {
++            const auto& sample = events[i].samples[j];
++            output += fmt::format("  texture {}: {} uid={} flags={:#x}", names[i],
++                                  layout_text(sample.image), sample.uid, sample.flags);
++            static constexpr std::array bindings{
++                "texture", "storage", "render-target", "depth-target", "video-out"};
++            if (sample.requested.address) {
++                output += fmt::format(" -> {}", layout_text(sample.requested));
++            }
++            if (sample.binding >= 0 && size_t(sample.binding) < bindings.size()) {
++                output += fmt::format(" binding={}", bindings[size_t(sample.binding)]);
++            }
++            if (sample.upload.mip_mask) {
++                output += fmt::format(" copied-mips={:#x}", sample.upload.mip_mask);
++            }
++            if (sample.upload.watched) {
++                if (sample.upload.hash) {
++                    output += fmt::format(" staging-hash={:016x}", *sample.upload.hash);
++                } else {
++                    output += " source=gpu-buffer";
++                }
++            }
++            if (sample.unmap.source) {
++                output += fmt::format(" source={} range={:#x}+{:#x}", sample.unmap.source,
++                                      sample.unmap.address, sample.unmap.size);
++            }
++            output += '\n';
++        }
++    }
++    std::fputs(output.c_str(), stdout);
++    if (frame == CacheTrace::FrameLimit) {
++        std::fflush(stdout);
++    }
++}
++
+ TextureCache::TextureCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& scheduler_,
+                            Vulkan::Runtime& runtime_, AmdGpu::Liverpool* liverpool_,
+                            BufferCache& buffer_cache_, PageManager& tracker_)
+@@ -38,6 +258,9 @@ TextureCache::TextureCache(const Vulkan::Instance& instance_, Vulkan::Scheduler&
+       buffer_cache{buffer_cache_}, tracker{tracker_}, blit_helper{instance, scheduler},
+       tile_manager{instance, scheduler, runtime, buffer_cache.GetStreamBuffer()},
+       readback_linear_images{EmulatorSettings.IsReadbackLinearImagesEnabled()} {
++    if (const char* trigger = std::getenv("BB_TEXTURE_TRACE_TRIGGER"); trigger && *trigger) {
++        cache_trace = std::make_unique<CacheTrace>(trigger);
++    }
+ 
+     u32 max_samplers = instance.GetMaxSamplerAllocationCount();
+     trigger_gc_samplers = max_samplers * 3 / 4;
+@@ -343,13 +566,15 @@ void TextureCache::InvalidateMemoryFromGPU(VAddr address, size_t max_size, bool
+     });
+ }
+ 
+-void TextureCache::UnmapMemory(VAddr cpu_addr, size_t size) {
++void TextureCache::UnmapMemory(VAddr cpu_addr, size_t size, const char* source) {
+     std::scoped_lock lk{mutex};
+ 
+     ImageIds deleted_images;
+     ForEachImageInRegion(cpu_addr, size, [&](ImageId id, Image&) { deleted_images.push_back(id); });
++    const UnmapInfo unmap{source, cpu_addr, size};
+     for (const ImageId id : deleted_images) {
+         // TODO: Download image data back to host.
++        TraceImage(TraceReason::Unmap, slot_images[id], nullptr, -1, nullptr, &unmap);
+         FreeImage(id);
+     }
+ }
+@@ -403,6 +628,7 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested_info, Bindi
+         auto new_info = requested_info;
+         new_info.resources = std::max(requested_info.resources, cache_image.info.resources);
+         new_info.UpdateSize();
++        TraceImage(TraceReason::DepthRemake, cache_image, &new_info, int(binding));
+         const auto new_image_id = slot_images.insert(instance, runtime, slot_image_views, new_info);
+         RegisterImage(new_image_id);
+ 
+@@ -443,7 +669,7 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
+             lhs_block_size != rhs_block_size) {
+             // Very likely this kind of overlap is caused by allocation from a pool.
+             if (safe_to_delete) {
+-                FreeImage(cache_image_id);
++                FreeImage(cache_image_id, TraceReason::OldOverlap);
+             }
+             return {merged_image_id, -1, -1};
+         }
+@@ -454,7 +680,7 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
+ 
+         // Compressed view of uncompressed image with same block size.
+         if (image_info.props.is_block && !cache_image.info.props.is_block) {
+-            return {ExpandImage(image_info, cache_image_id), -1, -1};
++            return {ExpandImage(image_info, cache_image_id, TraceReason::ToBlocks, binding), -1, -1};
+         }
+         // bbport: and the reverse, an uncompressed image where a compressed one is cached (one
+         // texel per block: R32G32 over BC1, R32G32B32A32 over BC7). MLB The Show 24 compresses
+@@ -474,13 +700,15 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
+                             image_info.size.width, image_info.size.height,
+                             vk::to_string(image_info.pixel_format).c_str());
+             }
+-            return {ExpandImage(image_info, cache_image_id), -1, -1};
++            return {ExpandImage(image_info, cache_image_id, TraceReason::FromBlocks, binding), -1,
++                    -1};
+         }
+ 
+         if (image_info.guest_size == cache_image.info.guest_size &&
+             (image_info.type == AmdGpu::ImageType::Color3D ||
+              cache_image.info.type == AmdGpu::ImageType::Color3D)) {
+-            return {ExpandImage(image_info, cache_image_id), -1, -1};
++            return {ExpandImage(image_info, cache_image_id, TraceReason::VolumeRemake, binding), -1,
++                    -1};
+         }
+ 
+         const bool pow2_padding_only =
+@@ -520,7 +748,8 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
+                             vk::to_string(image_info.pixel_format).c_str(),
+                             image_info.resources.levels);
+             }
+-            return {ExpandImage(image_info, cache_image_id), -1, -1};
++            return {ExpandImage(image_info, cache_image_id, TraceReason::FormatMips, binding), -1,
++                    -1};
+         }
+ 
+         // Size and resources are less than or equal, use image view.
+@@ -536,14 +765,14 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
+         // Size and resources are greater, expand the image.
+         if (image_info.type == cache_image.info.type &&
+             image_info.resources > cache_image.info.resources) {
+-            return {ExpandImage(image_info, cache_image_id), -1, -1};
++            return {ExpandImage(image_info, cache_image_id, TraceReason::GrowMips, binding), -1, -1};
+         }
+ 
+         // Size is greater but resources are not, because the tiling mode is different.
+         // Likely the address is reused for a image with a different tiling mode.
+         if (image_info.tile_mode != cache_image.info.tile_mode) {
+             if (safe_to_delete) {
+-                FreeImage(cache_image_id);
++                FreeImage(cache_image_id, TraceReason::OldOverlap);
+             }
+             return {merged_image_id, -1, -1};
+         }
+@@ -676,7 +905,7 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
+ 
+         // Image isn't a subresource but a chance overlap.
+         if (safe_to_delete) {
+-            FreeImage(cache_image_id);
++            FreeImage(cache_image_id, TraceReason::OldOverlap);
+         }
+ 
+         return {{}, -1, -1};
+@@ -692,7 +921,7 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
+                         GetImage(merged_image_id).binding.is_target = 1u;
+                     }
+ 
+-                    FreeImage(cache_image_id);
++                    FreeImage(cache_image_id, TraceReason::MergeMip);
+                     return {merged_image_id, -1, -1};
+                 }
+ 
+@@ -700,7 +929,7 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
+                 if (merged_image_id) {
+                     auto& merged_image = slot_images[merged_image_id];
+                     runtime.CopyMip(&cache_image, &merged_image, mip, slice);
+-                    FreeImage(cache_image_id);
++                    FreeImage(cache_image_id, TraceReason::MergeMip);
+                 }
+             }
+         }
+@@ -709,7 +938,9 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
+     return {merged_image_id, -1, -1};
+ }
+ 
+-ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
++ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id, TraceReason reason,
++                                  BindingType binding) {
++    TraceImage(reason, slot_images[image_id], &info, int(binding));
+     const auto new_image_id = slot_images.insert(instance, runtime, slot_image_views, info);
+     RegisterImage(new_image_id);
+ 
+@@ -872,6 +1103,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
+                         info.guest_address, info.size.width, info.size.height, info.size.depth,
+                         vk::to_string(info.pixel_format), info.resources.levels,
+                         info.resources.layers, info.guest_size);
++            TraceImage(TraceReason::BadMips, image_resolved, &info, int(desc.type));
+             FreeImage(image_id);
+             image_id = {};
+         }
+@@ -880,6 +1112,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
+     if (!image_id) {
+         image_id = slot_images.insert(instance, runtime, slot_image_views, info);
+         RegisterImage(image_id);
++        TraceImage(TraceReason::NewImage, slot_images[image_id], nullptr, int(desc.type));
+     }
+ 
+     Image& image = slot_images[image_id];
+@@ -1040,6 +1273,7 @@ ImageView& TextureCache::FindDepthTarget(ImageId image_id, const ImageDesc& desc
+             info.size = desc.info.size;
+             stencil_id = slot_images.insert(instance, runtime, slot_image_views, info);
+             RegisterImage(stencil_id);
++            TraceImage(TraceReason::NewStencil, slot_images[stencil_id]);
+         }
+         Image& stencil_image = slot_images[stencil_id];
+         TouchImage(stencil_image);
+@@ -1245,10 +1479,28 @@ void TextureCache::RefreshImage(Image& image) {
+         return;
+     }
+ 
++    const bool trace_upload = cache_trace && cache_trace->active.load(std::memory_order_relaxed);
++    UploadInfo upload{.watched = trace_upload && cache_trace->Watches(image.info.guest_address)};
+     scheduler.EndRendering();
+ 
+-    const auto [in_buffer, in_offset] =
+-        buffer_cache.ObtainBufferForImage(image.info.guest_address, image.info.guest_size);
++    const auto [in_buffer, in_offset] = buffer_cache.ObtainBufferForImage(
++        image.info.guest_address, image.info.guest_size, upload.watched ? &upload.hash : nullptr);
++    if (trace_upload) {
++        for (const auto& copy : image_copies) {
++            upload.mip_mask |= 1u << copy.imageSubresource.mipLevel;
++        }
++        auto reason = TraceReason::UploadMaybeCpu;
++        if (image.backing && image.backing->state.layout == vk::ImageLayout::eUndefined &&
++            (image.flags & ImageFlagBits::Dirty) == ImageFlagBits::Dirty) {
++            reason = TraceReason::UploadInitial;
++        } else if (is_gpu_dirty) {
++            reason = TraceReason::UploadGpu;
++        } else if (True(image.flags & ImageFlagBits::CpuDirty)) {
++            reason = TraceReason::UploadCpu;
++        }
++        TraceImage(reason, image, nullptr, -1, &upload);
++    }
++
+     const auto [buffer, offset] = tile_manager.DetileImage(in_buffer, in_offset, image.info);
+     for (auto& copy : image_copies) {
+         copy.bufferOffset += offset;
+@@ -1535,7 +1787,7 @@ void TextureCache::GarbageCollectImages() {
+             ++gc_downloads;
+         }
+         ++gc_evictions;
+-        FreeImage(image_id);
++        FreeImage(image_id, TraceReason::Evict);
+         if (total_used_memory < critical_gc_memory) {
+             if (aggresive) {
+                 num_deletions >>= 2;
+diff --git a/gpu/shadps4/video_core/texture_cache/texture_cache.h b/gpu/shadps4/video_core/texture_cache/texture_cache.h
+index e3f9419..97a3aa6 100644
+--- a/gpu/shadps4/video_core/texture_cache/texture_cache.h
++++ b/gpu/shadps4/video_core/texture_cache/texture_cache.h
+@@ -8,7 +8,9 @@
+ #include "bbport_toggles.h"
+ 
+ #include <condition_variable>
++#include <memory>
+ #include <mutex>
++#include <optional>
+ #include <thread>
+ #include <unordered_set>
+ #include <boost/container/small_vector.hpp>
+@@ -39,6 +41,27 @@ class BufferCache;
+ class PageManager;
+ 
+ class TextureCache {
++    enum class TraceReason : u8 {
++        NewImage,
++        NewStencil,
++        DepthRemake,
++        ToBlocks,
++        FromBlocks,
++        VolumeRemake,
++        FormatMips,
++        GrowMips,
++        OldOverlap,
++        MergeMip,
++        BadMips,
++        Unmap,
++        Evict,
++        UploadInitial,
++        UploadCpu,
++        UploadMaybeCpu,
++        UploadGpu,
++        Count,
++    };
++
+     // Default values for garbage collection
+     static constexpr s64 DEFAULT_PRESSURE_GC_MEMORY = 1_GB + 512_MB;
+     static constexpr s64 DEFAULT_CRITICAL_GC_MEMORY = 3_GB;
+@@ -94,6 +117,9 @@ public:
+         return registry_generation.load(std::memory_order_acquire);
+     }
+ 
++    /// bbport: ends the trace interval at a guest display flip, if tracing is armed.
++    void TraceFlip(VAddr display_address);
++
+     /// bbport: FindImage's access tick for an image found by a memoized lookup. The LRU touch
+     /// FindImage also does happens in UpdateImage (FindTexture), which every binding reaches.
+     void MarkFound(ImageId image_id) {
+@@ -117,7 +143,7 @@ public:
+     void UpdateButtonPrompts();
+ 
+     /// Evicts any images that overlap the unmapped range.
+-    void UnmapMemory(VAddr cpu_addr, size_t size);
++    void UnmapMemory(VAddr cpu_addr, size_t size, const char* source);
+ 
+     /// Schedules a copy of pending images for download back to CPU memory.
+     void ProcessDownloadImages();
+@@ -195,7 +221,8 @@ public:
+                                               ImageId cache_img_id);
+ 
+     /// Creates a new image with provided image info and copies subresources from image_id
+-    [[nodiscard]] ImageId ExpandImage(const ImageInfo& info, ImageId image_id);
++    [[nodiscard]] ImageId ExpandImage(const ImageInfo& info, ImageId image_id, TraceReason reason,
++                                      BindingType binding);
+ 
+     /// Reuploads image contents.
+     void RefreshImage(Image& image);
+@@ -394,12 +421,29 @@ private:
+     /// Touch the image in the LRU cache.
+     void TouchImage(const Image& image);
+ 
+-    void FreeImage(ImageId image_id) {
++    void FreeImage(ImageId image_id, TraceReason reason = TraceReason::Count) {
++        if (reason != TraceReason::Count) {
++            TraceImage(reason, slot_images[image_id]);
++        }
+         UntrackImage(image_id);
+         UnregisterImage(image_id);
+         DeleteImage(image_id);
+     }
+ 
++    struct UnmapInfo {
++        const char* source{};
++        VAddr address{};
++        size_t size{};
++    };
++    struct UploadInfo {
++        u32 mip_mask{};
++        bool watched{};
++        std::optional<u64> hash;
++    };
++    void TraceImage(TraceReason reason, const Image& image, const ImageInfo* requested = nullptr,
++                    int binding = -1, const UploadInfo* upload = nullptr,
++                    const UnmapInfo* unmap = nullptr);
++
+     void GarbageCollectImages();
+     void GarbageCollectSamplers();
+ 
+@@ -461,6 +505,8 @@ private:
+     };
+     std::array<FindImageCacheEntry, 1024> find_image_cache{};
+     std::atomic<u64> registry_generation{0};
++    struct CacheTrace;
++    std::unique_ptr<CacheTrace> cache_trace;
+     u32 button_prompt_switches = 0;
+     std::mutex samplers_mutex;
+     std::mutex download_images_mutex;
+diff --git a/gpu/shim/bbgpu.cpp b/gpu/shim/bbgpu.cpp
+index eb8cbcd..1328f1a 100644
+--- a/gpu/shim/bbgpu.cpp
++++ b/gpu/shim/bbgpu.cpp
+@@ -41,15 +41,18 @@ extern "C" {
+ int runtime_memory_is_mapped(uintptr_t address, uint64_t size);
+ int runtime_memory_write_backing(uintptr_t address, const void* data, uint64_t size);
+ uint64_t runtime_memory_clamp(uintptr_t address, uint64_t size);
++uint64_t runtime_memory_clamp_cached_span(uintptr_t address, uint64_t size);
+ int runtime_memory_region(uintptr_t address, uintptr_t* start, uintptr_t* end, int* mapped);
+ void runtime_memory_gpu_protect(uintptr_t address, uint64_t size, int read, int write);
+ typedef void (*RuntimeGpuRange)(uintptr_t address, uint64_t size);
++typedef void (*RuntimeGpuUnmapRange)(uintptr_t address, uint64_t size, const char* source);
+ // runtime_kernel.c: one clock for guest and GPU timestamps
+ uint64_t runtime_process_time_us(void);
+ uint64_t runtime_process_time_counter(void);
+ uint64_t runtime_tsc_frequency(void);
+ int32_t* runtime_errno(void);
+-void runtime_memory_set_gpu_hooks(RuntimeGpuRange map, RuntimeGpuRange unmap, RuntimeGpuRange invalidate);
++void runtime_memory_set_gpu_hooks(RuntimeGpuRange map, RuntimeGpuUnmapRange unmap,
++                                  RuntimeGpuRange invalidate);
+ }
+ 
+ Frontend::WindowSDL* g_window = nullptr;
+@@ -99,7 +102,9 @@ void MemoryManager::SetRasterizer(Vulkan::Rasterizer* rasterizer_) {
+             r->RegisterMemory(address, size);
+             r->MapMemory(address, size);
+         },
+-        [](uintptr_t address, uint64_t size) { Memory::Instance()->GetRasterizer()->UnmapMemory(address, size); },
++        [](uintptr_t address, uint64_t size, const char* source) {
++            Memory::Instance()->GetRasterizer()->UnmapMemory(address, size, source);
++        },
+         [](uintptr_t address, uint64_t size) {
+             Memory::Instance()->GetRasterizer()->InvalidateMemory(address, size);
+         });
+@@ -108,6 +113,17 @@ void MemoryManager::InvalidateMemory(VAddr address, u64 size) {
+     if (rasterizer) rasterizer->InvalidateMemory(address, size);
+ }
+ u64 MemoryManager::ClampRangeSize(VAddr virtual_addr, u64 size) {
++    static const bool show20_clamp_cache = [] {
++        const char* env = std::getenv("BB_SHOW20_CLAMP_CACHE");
++        const bool enabled = Show23Gfx::g_show20 && env && env[0] == '1';
++        if (enabled) {
++            std::printf("Show 20: mapped-span clamp cache enabled\n");
++        }
++        return enabled;
++    }();
++    if (show20_clamp_cache) {
++        return runtime_memory_clamp_cached_span(virtual_addr, size);
++    }
+     return runtime_memory_clamp(virtual_addr, size);
+ }
+ static void CopySparseSerial(VAddr source, u8* dest, u64 size) {
+diff --git a/src/runtime_memory.c b/src/runtime_memory.c
+index fd82a0f..7ee165f 100644
+--- a/src/runtime_memory.c
++++ b/src/runtime_memory.c
+@@ -100,9 +100,11 @@ static unsigned char *backing_base; /* second view of the pool: host writes bypa
+ static uint64_t flex_bitmap[FLEX_SPAN/PAGE/64];
+ /* GPU hooks (bbgpu): notified outside the lock, in order, after each operation. */
+ typedef void (*GpuRange)(uintptr_t address, uint64_t size);
+-static GpuRange hook_map, hook_unmap, hook_invalidate;
++typedef void (*GpuUnmapRange)(uintptr_t address, uint64_t size, const char *source);
++static GpuRange hook_map, hook_invalidate;
++static GpuUnmapRange hook_unmap;
+ enum { HOOK_MAP, HOOK_UNMAP, HOOK_INVALIDATE };
+-typedef struct { int kind; uintptr_t address; uint64_t size; } PendingHook;
++typedef struct { int kind; uintptr_t address; uint64_t size; const char *source; } PendingHook;
+ static PendingHook *pending; static size_t pending_count, pending_capacity;
+ static size_t allocations, maps, flexible_maps, protects, queries;
+ static uint64_t live_bytes, flexible_bytes;
+@@ -352,9 +354,8 @@ static void host_discard(uint64_t phys, uint64_t size) {
+     fallocate(pool_fd,FALLOC_FL_PUNCH_HOLE|FALLOC_FL_KEEP_SIZE,(off_t)phys,(off_t)size);
+ }
+ #endif
+-static void queue_hook(int kind, uintptr_t address, uint64_t size) {
+-    GpuRange hook = kind==HOOK_MAP ? hook_map : kind==HOOK_UNMAP ? hook_unmap : hook_invalidate;
+-    if (!hook) return;
++static void queue_hook(int kind, uintptr_t address, uint64_t size, const char *source) {
++    if (kind==HOOK_UNMAP ? !hook_unmap : !(kind==HOOK_MAP ? hook_map : hook_invalidate)) return;
+     /* One unmap can cover many mappings (games map video memory in 1 MiB pieces). */
+     if (pending_count==pending_capacity) {
+         size_t capacity=pending_capacity ? pending_capacity*2 : 256;
+@@ -362,7 +363,7 @@ static void queue_hook(int kind, uintptr_t address, uint64_t size) {
+         if (!grown) { fputs("STOP: out of memory for GPU memory notifications\n",stderr); exit(21); }
+         pending=grown; pending_capacity=capacity;
+     }
+-    pending[pending_count++]=(PendingHook){kind,address,size};
++    pending[pending_count++]=(PendingHook){kind,address,size,source};
+ }
+ /* Runs queued GPU notifications; callers invoke it after dropping the lock. */
+ static void flush_hooks(void) {
+@@ -371,9 +372,12 @@ static void flush_hooks(void) {
+         if (!pending_count) { write_unlock(); return; }
+         PendingHook h=pending[0];
+         memmove(pending,pending+1,--pending_count*sizeof(*pending));
+-        GpuRange hook = h.kind==HOOK_MAP ? hook_map : h.kind==HOOK_UNMAP ? hook_unmap : hook_invalidate;
++        GpuRange hook = h.kind==HOOK_MAP ? hook_map : hook_invalidate;
++        GpuUnmapRange unmap=hook_unmap;
+         write_unlock();
+-        if (hook) hook(h.address,h.size);
++        if (h.kind==HOOK_UNMAP) {
++            if (unmap) unmap(h.address,h.size,h.source);
++        } else if (hook) hook(h.address,h.size);
+     }
+ }
+ static int flex_test(uint64_t page) { return (int)((flex_bitmap[page/64]>>(page%64))&1); }
+@@ -495,7 +499,7 @@ static int32_t place(void **inout, uint64_t size, int prot, int flags, uint64_t
+     drop_range(address,address+size);
+     if (vma_insert(vma_index(address),(Vma){address,address+size,kind,prot,type,phys})) return NO_MEMORY;
+     if (kind==KIND_FLEXIBLE) flexible_bytes+=size;
+-    if (!is_reserved(kind)) queue_hook(HOOK_MAP,address,size);
++    if (!is_reserved(kind)) queue_hook(HOOK_MAP,address,size,NULL);
+     *inout=mapped;
+     return 0;
+ }
+@@ -587,13 +591,13 @@ static ABI int32_t direct_map_named(void **out, uint64_t size, int prot, int fla
+                                     uint64_t alignment, const char *name) {
+     (void)name; return direct_map(out,size,prot,flags,physical,alignment);
+ }
+-static int32_t unmap_locked(uintptr_t start, uint64_t size) {
++static int32_t unmap_locked(uintptr_t start, uint64_t size, const char *source) {
+     if (start%PAGE || !size) return INVALID;
+     uint64_t end=start+align_up(size,PAGE);
+     for (size_t i=vma_index(start); i<vma_count && vmas[i].start<end; ++i)
+         if (!is_reserved(vmas[i].kind)) {
+             uintptr_t a=vmas[i].start>start ? vmas[i].start : start, b=vmas[i].end<end ? vmas[i].end : end;
+-            queue_hook(HOOK_UNMAP,a,b-a);
++            queue_hook(HOOK_UNMAP,a,b-a,source);
+         }
+     for (size_t i=vma_index(start); i<vma_count && vmas[i].start<end; ++i) {
+         uintptr_t a=vmas[i].start>start ? vmas[i].start : start, b=vmas[i].end<end ? vmas[i].end : end;
+@@ -602,17 +606,21 @@ static int32_t unmap_locked(uintptr_t start, uint64_t size) {
+     drop_range(start,end);
+     return 0;
+ }
+-static ABI int32_t direct_unmap(void *address, uint64_t size) {
++static int32_t unmap_guest(void *address, uint64_t size, const char *source) {
+     /* The GPU forgets the range before it disappears (as shadPS4's early GPU unmap). */
+-    if (hook_unmap && !((uintptr_t)address%PAGE) && size) hook_unmap((uintptr_t)address,align_up(size,PAGE));
++    if (hook_unmap && !((uintptr_t)address%PAGE) && size)
++        hook_unmap((uintptr_t)address,align_up(size,PAGE),source);
+     write_lock();
+     size_t before=pending_count;
+-    int32_t result=unmap_locked((uintptr_t)address,size);
++    int32_t result=unmap_locked((uintptr_t)address,size,source);
+     pending_count=before; /* already notified above */
+     write_unlock();
+     if (memory_log()) printf("Memory: unmap %p size=0x%" PRIx64 " result=0x%x\n",address,size,(unsigned)result);
+     return result;
+ }
++static ABI int32_t direct_unmap(void *address, uint64_t size) {
++    return unmap_guest(address,size,"munmap");
++}
+ static ABI int32_t direct_release(uint64_t start, uint64_t size) {
+     if (start % PAGE || size % PAGE) return INVALID;
+     if (!size) return 0;
+@@ -624,7 +632,7 @@ static ABI int32_t direct_release(uint64_t start, uint64_t size) {
+         uint64_t length=v.end-v.start;
+         if ((v.kind==KIND_DIRECT || v.kind==KIND_POOLED) && v.phys<start+size && start<v.phys+length) {
+             uint64_t a=v.phys>start ? v.phys : start, b=v.phys+length<start+size ? v.phys+length : start+size;
+-            unmap_locked(v.start+(a-v.phys),b-a);
++            unmap_locked(v.start+(a-v.phys),b-a,"release-direct");
+             i=vma_index(v.start);
+             continue;
+         }
+@@ -671,7 +679,9 @@ static ABI int32_t map_flexible(void **inout, uint64_t size, int prot, int flags
+ static ABI int32_t map_flexible_named(void **inout, uint64_t size, int prot, int flags, const char *name) {
+     (void)name; return map_flexible(inout,size,prot,flags);
+ }
+-static ABI int32_t release_flexible(void *address, uint64_t size) { return direct_unmap(address,size); }
++static ABI int32_t release_flexible(void *address, uint64_t size) {
++    return unmap_guest(address,size,"release-flexible");
++}
+ static ABI int32_t reserve_range(void **inout, uint64_t size, int flags, uint64_t alignment) {
+     if (!alignment) alignment=PAGE;
+     if (!inout || !size || size%PAGE || !valid_alignment(alignment)) return INVALID;
+@@ -693,7 +703,7 @@ static int32_t protect_locked(uintptr_t start, uint64_t size, int prot, int type
+     int error; size_t i=carve(start,end,&error);
+     if (error) return NO_MEMORY;
+     for (; i<vma_count && vmas[i].start<end; ++i) { vmas[i].prot=prot; if (type>=0) vmas[i].type=type; }
+-    queue_hook(HOOK_INVALIDATE,start,end-start);
++    queue_hook(HOOK_INVALIDATE,start,end-start,NULL);
+     ++protects;
+     return 0;
+ }
+@@ -761,7 +771,7 @@ static ABI int32_t batch_map2(BatchEntry *entries, int count, int *processed, in
+                    (int)e->operation,e->start,(uint64_t)e->length,(uint64_t)e->offset,(unsigned)(uint8_t)e->prot,(int)e->type,flags);
+         switch (e->operation) {
+         case 0: result=map_direct_locked(&e->start,e->length,(uint8_t)e->prot,flags,(int64_t)e->offset,0); break;
+-        case 1: result=unmap_locked((uintptr_t)e->start,e->length); break;
++        case 1: result=unmap_locked((uintptr_t)e->start,e->length,"batch-map-op1"); break;
+         case 2: result=protect_locked((uintptr_t)e->start,e->length,(uint8_t)e->prot,-1); break;
+         case 3: result=map_flexible_locked(&e->start,e->length,(uint8_t)e->prot,flags); break;
+         case 4: result=protect_locked((uintptr_t)e->start,e->length,(uint8_t)e->prot,e->type); break;
+@@ -905,7 +915,7 @@ static int32_t pool_decommit_locked(uintptr_t start, uint64_t size) {
+         if (vmas[i].kind==KIND_POOLED) {
+             uintptr_t a=vmas[i].start>start ? vmas[i].start : start;
+             uintptr_t b=vmas[i].end<start+size ? vmas[i].end : start+size;
+-            queue_hook(HOOK_UNMAP,a,b-a);
++            queue_hook(HOOK_UNMAP,a,b-a,"pool-batch-op2");
+         }
+     void *at=(void *)start;
+     int32_t result=place(&at,size,0,MAP_FIXED_FLAG,PAGE,KIND_POOL_RESERVED,0,0);
+@@ -1056,13 +1066,14 @@ static void *toggle_watcher(void *path) {
+     }
+     return NULL;
+ }
+-void runtime_memory_set_gpu_hooks(GpuRange map, GpuRange unmap, GpuRange invalidate) {
++void runtime_memory_set_gpu_hooks(GpuRange map, GpuUnmapRange unmap, GpuRange invalidate) {
+     const char *toggles=getenv("BB_TOGGLE_FILE");
+     static pthread_t watcher;
+     if (toggles && !watcher) pthread_create(&watcher,NULL,toggle_watcher,(void *)toggles);
+     write_lock();
+     hook_map=map; hook_unmap=unmap; hook_invalidate=invalidate;
+-    for (size_t i=0;i<vma_count;++i) if (!is_reserved(vmas[i].kind)) queue_hook(HOOK_MAP,vmas[i].start,vmas[i].end-vmas[i].start);
++    for (size_t i=0;i<vma_count;++i) if (!is_reserved(vmas[i].kind))
++        queue_hook(HOOK_MAP,vmas[i].start,vmas[i].end-vmas[i].start,NULL);
+     write_unlock();
+     flush_hooks();
+ }
+@@ -1114,6 +1125,49 @@ uint64_t runtime_memory_clamp(uintptr_t address, uint64_t size) {
+     read_unlock();
+     return length<size ? length : size;
+ }
++/* A buffer range crossing adjacent VMAs misses the single-region cache.
++ * Cache the contiguous mapped span for the optional Show 20 clamp path.
++ * The single-region cache still describes one VMA for copies. */
++uint64_t runtime_memory_clamp_cached_span(uintptr_t address, uint64_t size) {
++    typedef struct { uint64_t generation; uintptr_t start, end; } MappedSpan;
++    static __thread MappedSpan spans[8];
++    static __thread unsigned next_span;
++    if (runtime_disabled_optimizations & 1) return runtime_memory_clamp(address,size);
++    if (!size) return 0;
++
++    MappedSpan *cache=spans;
++    uint64_t generation=__atomic_load_n(&table_generation,__ATOMIC_ACQUIRE);
++    if (!(generation & 1)) {
++        for (unsigned i=0;i<8;++i) {
++            const MappedSpan *span=&cache[i];
++            if (span->generation==generation && span->start<=address && address<span->end) {
++                uint64_t length=span->end-address;
++                return length<size ? length : size;
++            }
++        }
++    }
++
++    read_lock();
++    size_t first=vma_index(address);
++    if (first==vma_count || vmas[first].start>address || is_reserved(vmas[first].kind)) {
++        read_unlock();
++        return 0;
++    }
++    size_t last=first;
++    while (first && vmas[first-1].end==vmas[first].start && !is_reserved(vmas[first-1].kind))
++        --first;
++    while (last+1<vma_count && vmas[last].end==vmas[last+1].start &&
++           !is_reserved(vmas[last+1].kind))
++        ++last;
++
++    uintptr_t end=vmas[last].end;
++    generation=__atomic_load_n(&table_generation,__ATOMIC_ACQUIRE);
++    if (!(generation & 1))
++        cache[next_span++ % 8]=(MappedSpan){generation,vmas[first].start,end};
++    read_unlock();
++    uint64_t length=end-address;
++    return length<size ? length : size;
++}
+ /* Region around address: [start,end) mapped or a gap; 0 past the last mapping. */
+ int runtime_memory_region(uintptr_t address, uintptr_t *start, uintptr_t *end, int *mapped) {
+     const CachedRegion *c=(runtime_disabled_optimizations & 1) ? NULL : cached_region(address);
+-- 
+2.50.1.windows.1
+

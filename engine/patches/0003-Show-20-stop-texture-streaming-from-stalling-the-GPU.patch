@@ -1,0 +1,567 @@
+From c6cbc9a25a74b5ef8505486ad396a587144d2df5 Mon Sep 17 00:00:00 2001
+From: ChronoRixun <174843372+ChronoRixun@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 05:25:02 -0600
+Subject: [PATCH 3/3] Show 20: stop texture streaming from stalling the GPU
+ thread
+
+MLB The Show 20 streams textures through sceKernelMemoryPoolBatch. Each
+commit searched for free physical memory by scanning every mapping for
+every candidate address (about 6.5 ms per commit), and a whole batch ran
+under the region lock: the lock was held about 70% of the time at bat and
+the GPU thread's buffer range queries waited behind it (about 58 us per
+compute dispatch). Batting went from about 5 FPS to 15-23 FPS.
+
+- pool_free_span sorts the physical ranges in use once and sweeps them.
+- Each batch entry takes the region lock on its own.
+- BB_CLAMP_STATS=1 reports range-query cost, write-lock holders by
+  function, pool operation counts and times.
+- Colour/buffer trace for a pixel shader (BB_TSHARP_TRACE_BUFFERS=1).
+Neither change is reachable from Show 23 or 24, which do not use memory pools.
+---
+ .../renderer_vulkan/vk_rasterizer.cpp         | 138 +++++++++++-
+ gpu/shim/bbgpu.cpp                            |   4 +
+ gpu/shim/core/memory.h                        |   3 +
+ src/runtime_memory.c                          | 204 ++++++++++++++++--
+ 4 files changed, 325 insertions(+), 24 deletions(-)
+
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index ed62af3..c22905b 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -1680,6 +1680,20 @@ std::span<const TSharpSourceRange> TSharpSources(u64 ps_hash, size_t flat_size)
+     }
+     return {};
+ }
++void AppendVSharpSample(std::string& row, const char* label, std::span<const u8> bytes) {
++    row += fmt::format(" {}_bytes={}", label, bytes.size());
++    if (bytes.empty()) {
++        row += fmt::format(" {}_xxh3=- {}_hex=-", label, label);
++        return;
++    }
++    row += fmt::format(" {}_xxh3={:016x} {}_hex=", label,
++                       XXH3_64bits(bytes.data(), bytes.size()), label);
++    constexpr char hex[] = "0123456789abcdef";
++    for (const u8 byte : bytes.first(std::min<size_t>(64, bytes.size()))) {
++        row += hex[byte >> 4];
++        row += hex[byte & 15];
++    }
++}
+ } // namespace
+ 
+ void Rasterizer::TraceTextureSharps(const GraphicsPipeline* pipeline, bool indexed,
+@@ -1691,6 +1705,10 @@ void Rasterizer::TraceTextureSharps(const GraphicsPipeline* pipeline, bool index
+     if (!wanted) {
+         return;
+     }
++    static const bool trace_buffers = [] {
++        const char* env = std::getenv("BB_TSHARP_TRACE_BUFFERS");
++        return env && std::strcmp(env, "1") == 0;
++    }();
+     const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+     const auto& regs = Regs();
+     const VAddr color = regs.color_buffers[0] ? regs.color_buffers[0].Address() : 0;
+@@ -1699,16 +1717,24 @@ void Rasterizer::TraceTextureSharps(const GraphicsPipeline* pipeline, bool index
+     static u32 frame = 0;
+     static u32 remaining = 0;
+     static u32 draw = 0;
++    static size_t lines = 0;
++    static u32 omitted = 0;
+     static VAddr last_display = 0;
+     if (color != 0 && color != last_display && FrameCapture::IsDisplayBuffer(color)) {
+         last_display = color;
+         if (remaining) {
+             fmt::print("TSHARP end frame={} display={:#x} draws={}\n", frame, color, draw);
++            if (omitted) {
++                fmt::print("VSHARP cap frame={} omitted_draws={} printed_lines={}\n",
++                           frame, omitted, lines);
++            }
+             --remaining;
+             std::fflush(stdout);
+         }
+         ++frame;
+         draw = 0;
++        lines = 0;
++        omitted = 0;
+         static const char* trigger = std::getenv("BB_TSHARP_TRACE_TRIGGER");
+         if (!remaining && trigger && std::remove(trigger) == 0) {
+             const char* env = std::getenv("BB_TSHARP_TRACE_FRAMES");
+@@ -1718,11 +1744,24 @@ void Rasterizer::TraceTextureSharps(const GraphicsPipeline* pipeline, bool index
+                        wanted, frame, remaining, color, ps ? ps->pgm_hash : 0);
+             std::fflush(stdout);
+         }
+-        return;
++        if (!trace_buffers) {
++            return;
++        }
+     }
+     if (!remaining || !ps || ps->pgm_hash != wanted) {
+         return;
+     }
++    ++draw;
++    if (trace_buffers) {
++        // Cap both traces together, keeping all rows of each included draw.
++        constexpr size_t max_lines = 2048;
++        const size_t draw_lines = 2 + ps->buffers.size() + ps->images.size();
++        if (draw_lines > max_lines - lines) {
++            ++omitted;
++            return;
++        }
++        lines += draw_lines;
++    }
+     const auto* vs = pipeline->GetStages()[u32(Shader::SwStage::Vertex)];
+     const VAddr ib = indexed ? regs.index_base_address.Address<VAddr>() +
+                                   u64(index_offset) *
+@@ -1734,13 +1773,108 @@ void Rasterizer::TraceTextureSharps(const GraphicsPipeline* pipeline, bool index
+     const auto flat = ps->FlatUserData();
+     const auto sources = TSharpSources(wanted, flat.size());
+     const auto* prepared = FindPreparedStage(*ps);
+-    ++draw;
+     fmt::print("TSHARP draw frame={} draw={} vs={:016x} ps={:016x} color={:#x} depth={:#x} "
+                "ib={:#x} args={:#x} indices={} instances={} reg_index_offset={} prep={} flat={}\n",
+                frame, draw, vs ? vs->pgm_hash : 0, wanted, color, depth, ib, indirect_args,
+                indirect_args ? 0 : regs.num_indices, regs.num_instances.NumInstances(),
+                u32(regs.index_offset), prepared != nullptr, flat.size());
+ 
++    if (trace_buffers) {
++        std::string sgprs = fmt::format("VSHARP ud frame={} draw={} push_mask={:#06x} ud=",
++                                        frame, draw, ps->ud_mask.mask);
++        for (u32 s = 0; s < ud.size(); ++s) {
++            sgprs += fmt::format(" s{}={:08x}", s, ud[s]);
++        }
++        sgprs += " regs=";
++        for (u32 s = 0; s < Shader::NUM_USER_DATA_REGS; ++s) {
++            sgprs += fmt::format(" s{}={:08x}", s, regs.ps_program.user_data[s]);
++        }
++        fmt::print("{}\n", sgprs);
++
++        // One line per resource in the PS's IR buffer order. Reuse a bounded scratch copy
++        // so the printed prefix and its hash are from the same guest-memory sample.
++        static thread_local std::array<u8, 64 * 1024> sample;
++        for (u32 i = 0; i < ps->buffers.size(); ++i) {
++            const auto& desc = ps->buffers[i];
++            const auto* ring = FindRingBinding(*ps, i);
++            std::string row = fmt::format("VSHARP buffer frame={} draw={} slot={}", frame, draw, i);
++            if (desc.IsSpecial()) {
++                if (desc.buffer_type == Shader::BufferType::Flatbuf) {
++                    row += " kind=flatbuf";
++                    if (ring) {
++                        AppendVSharpSample(row, "ring",
++                                           {constant_ring->Data(ring->offset), ring->size});
++                    } else {
++                        AppendVSharpSample(row, "flat", {reinterpret_cast<const u8*>(flat.data()),
++                                                        flat.size_bytes()});
++                    }
++                } else {
++                    row += fmt::format(" kind=special special_type={}", u32(desc.buffer_type));
++                }
++                fmt::print("{}\n", row);
++                continue;
++            }
++
++            const auto v = prepared ? prepared->buffer_sharps[i] : desc.GetSharp(*ps);
++            std::array<u32, 4> raw;
++            static_assert(sizeof(raw) == sizeof(v));
++            std::memcpy(raw.data(), &v, sizeof(v));
++            const VAddr base = v.base_address;
++            const VAddr guest_base = ring ? ring->address : base;
++            const u32 size = v.GetSize();
++            const u32 guest_size = ring ? ring->size : size;
++            const bool valid = guest_base && guest_size &&
++                               memory->IsValidGpuMapping(guest_base, guest_size);
++            const bool gpu = valid && buffer_cache.IsRegionGpuModified(guest_base, guest_size);
++            const bool gpu_exact = valid && buffer_cache.IsRangeGpuWritten(guest_base, guest_size);
++            row += fmt::format(
++                " kind=guest raw={:08x}/{:08x}/{:08x}/{:08x} base={:#x} size={} stride={}"
++                " bind={} guest_base={:#x} guest_size={} gpu={} gpu_exact={} shader_writes={} src=",
++                raw[0], raw[1], raw[2], raw[3], base, size, v.GetStride(),
++                ring ? "ring" : "cache", guest_base, guest_size, int(gpu), int(gpu_exact),
++                int(desc.is_written));
++            for (u32 dw = 0; dw < raw.size(); ++dw) {
++                const u32 offset = desc.sharp_fetch.offsets[dw];
++                if (offset == Shader::UNKNOWN_LOCATION) {
++                    row += " unknown";
++                } else if (!(desc.sharp_fetch.load_mask & (1u << dw))) {
++                    row += fmt::format(" imm={:08x}", desc.sharp_fetch.immediates[dw]);
++                } else if (offset < ud.size()) {
++                    row += fmt::format(" s{}={:08x}/reg={:08x}", offset, ud[offset],
++                                       regs.ps_program.user_data[offset]);
++                } else if (offset < flat.size()) {
++                    row += fmt::format(" f{}={:08x}", offset, flat[offset]);
++                    for (const auto& range : sources) {
++                        const u32 s = range.root_sgpr;
++                        if (offset < range.flat_first || offset >= range.flat_first + range.count ||
++                            s + 1 >= ud.size()) {
++                            continue;
++                        }
++                        const VAddr root = (VAddr(ud[s]) | (VAddr(ud[s + 1]) << 32)) &
++                                           0x0000ffffffffffffull;
++                        if (root) {
++                            const VAddr address =
++                                root + range.guest_offset + 4ull * (offset - range.flat_first);
++                            row += fmt::format("@{:#x}/s{}/gpu{}", address, s,
++                                               int(buffer_cache.IsRangeGpuWritten(address, 4)));
++                        }
++                        break;
++                    }
++                } else {
++                    row += fmt::format(" f{}=unavailable", offset);
++                }
++            }
++            const size_t requested = valid ? std::min<size_t>(guest_size, sample.size()) : 0;
++            const size_t copied =
++                requested ? memory->TryReadBacking(guest_base, sample.data(), requested) : 0;
++            AppendVSharpSample(row, "guest", {sample.data(), copied});
++            if (ring) {
++                AppendVSharpSample(row, "ring", {constant_ring->Data(ring->offset), ring->size});
++            }
++            fmt::print("{}\n", row);
++        }
++    }
++
+     for (u32 i = 0; i < ps->images.size(); ++i) {
+         const auto& image = ps->images[i];
+         if (image.is_table) {
+diff --git a/gpu/shim/bbgpu.cpp b/gpu/shim/bbgpu.cpp
+index 1328f1a..04961f7 100644
+--- a/gpu/shim/bbgpu.cpp
++++ b/gpu/shim/bbgpu.cpp
+@@ -40,6 +40,7 @@ extern "C" {
+ // runtime_memory.c
+ int runtime_memory_is_mapped(uintptr_t address, uint64_t size);
+ int runtime_memory_write_backing(uintptr_t address, const void* data, uint64_t size);
++size_t runtime_memory_try_read_backing(uintptr_t address, void* data, size_t size);
+ uint64_t runtime_memory_clamp(uintptr_t address, uint64_t size);
+ uint64_t runtime_memory_clamp_cached_span(uintptr_t address, uint64_t size);
+ int runtime_memory_region(uintptr_t address, uintptr_t* start, uintptr_t* end, int* mapped);
+@@ -154,6 +155,9 @@ bool MemoryManager::TryWriteBacking(void* address, const void* data, u64 size) {
+     BbWriteLog::Note(reinterpret_cast<uintptr_t>(address), data, size, BbWriteLog::Backing);
+     return runtime_memory_write_backing(reinterpret_cast<uintptr_t>(address), data, size) != 0;
+ }
++size_t MemoryManager::TryReadBacking(VAddr address, void* data, size_t size) {
++    return runtime_memory_try_read_backing(address, data, size);
++}
+ void AddressSpace::Protect(VAddr virtual_addr, u64 size, MemoryPermission perms) {
+     BbStats::Timer timer{BbStats::t_protect};
+     const u64 pages = (size + 4095) / 4096;
+diff --git a/gpu/shim/core/memory.h b/gpu/shim/core/memory.h
+index baeefba..93115c9 100644
+--- a/gpu/shim/core/memory.h
++++ b/gpu/shim/core/memory.h
+@@ -19,6 +19,9 @@ public:
+     u64 ClampRangeSize(VAddr virtual_addr, u64 size);
+     void CopySparseMemory(VAddr source, u8* dest, u64 size);
+     bool TryWriteBacking(void* address, const void* data, u64 size);
++    /// Copy a prefix of the CPU backing without waiting for the mapping lock or faulting
++    /// on GPU page protection. Returns the number of bytes copied.
++    size_t TryReadBacking(VAddr address, void* data, size_t size);
+     /// CPU wrote guest memory outside page tracking (e.g. decoded video frames).
+     void InvalidateMemory(VAddr address, u64 size);
+     Vulkan::Rasterizer* GetRasterizer() const { return rasterizer; }
+diff --git a/src/runtime_memory.c b/src/runtime_memory.c
+index 7ee165f..422f5a8 100644
+--- a/src/runtime_memory.c
++++ b/src/runtime_memory.c
+@@ -82,11 +82,56 @@ static pthread_rwlock_t lock=PTHREAD_RWLOCK_INITIALIZER;
+ static __thread unsigned exclusive_depth;
+ /* Odd while a writer holds the lock; readers' region caches are valid for one even value. */
+ static uint64_t table_generation;
+-static void write_lock(void) {
+-    if (!exclusive_depth++) { pthread_rwlock_wrlock(&lock); __atomic_add_fetch(&table_generation,1,__ATOMIC_ACQ_REL); }
++/* BB_CLAMP_STATS=1: who changes the region table how often, and what the GPU's range
++ * queries cost (printed every 2 s by the querying thread). */
++static uint64_t stat_write_locks, stat_hold_ns, stat_hold_max_ns;
++static uint64_t stat_batches, stat_batch_entries, stat_op_ns[5], stat_op_count[5];
++static uint64_t stat_commits, stat_commit_bytes, stat_zero_ns, stat_commit_place_ns, stat_decommits, stat_decommit_ns;
++static int clamp_stats_on(void);
++static uint64_t mono_ns(void);
++static __thread uint64_t write_since;
++static __thread const char *write_site;
++typedef struct { const char *site; uint64_t count, ns, max_ns; } LockSite;
++static LockSite lock_sites[32];
++static void note_lock_site(const char *site, uint64_t held) {
++    for (int i=0;i<32;++i) {
++        const char *cur=__atomic_load_n(&lock_sites[i].site,__ATOMIC_ACQUIRE);
++        if (!cur) {
++            const char *expected=NULL;
++            if (!__atomic_compare_exchange_n(&lock_sites[i].site,&expected,site,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE) &&
++                expected!=site) continue;
++            cur=site;
++        }
++        if (cur!=site) continue;
++        __atomic_add_fetch(&lock_sites[i].count,1,__ATOMIC_RELAXED);
++        __atomic_add_fetch(&lock_sites[i].ns,held,__ATOMIC_RELAXED);
++        uint64_t max=__atomic_load_n(&lock_sites[i].max_ns,__ATOMIC_RELAXED);
++        while (held>max && !__atomic_compare_exchange_n(&lock_sites[i].max_ns,&max,held,1,__ATOMIC_RELAXED,__ATOMIC_RELAXED)) {}
++        return;
++    }
+ }
++static void write_lock_at(const char *site) {
++    if (!exclusive_depth++) {
++        pthread_rwlock_wrlock(&lock); __atomic_add_fetch(&table_generation,1,__ATOMIC_ACQ_REL);
++        __atomic_add_fetch(&stat_write_locks,1,__ATOMIC_RELAXED);
++        if (clamp_stats_on()) { write_since=mono_ns(); write_site=site; }
++    }
++}
++#define write_lock() write_lock_at(__func__)
++#define NEWLINE "\n"
+ static void write_unlock(void) {
+-    if (!--exclusive_depth) { __atomic_add_fetch(&table_generation,1,__ATOMIC_RELEASE); pthread_rwlock_unlock(&lock); }
++    if (!--exclusive_depth) {
++        if (write_since) {
++            const uint64_t held=mono_ns()-write_since;
++            write_since=0;
++            note_lock_site(write_site,held);
++            __atomic_add_fetch(&stat_hold_ns,held,__ATOMIC_RELAXED);
++            uint64_t max=__atomic_load_n(&stat_hold_max_ns,__ATOMIC_RELAXED);
++            while (held>max && !__atomic_compare_exchange_n(&stat_hold_max_ns,&max,held,1,
++                                                             __ATOMIC_RELAXED,__ATOMIC_RELAXED)) {}
++        }
++        __atomic_add_fetch(&table_generation,1,__ATOMIC_RELEASE); pthread_rwlock_unlock(&lock);
++    }
+ }
+ static void read_lock(void) { if (!exclusive_depth) pthread_rwlock_rdlock(&lock); }
+ static void read_unlock(void) { if (!exclusive_depth) pthread_rwlock_unlock(&lock); }
+@@ -841,31 +886,54 @@ static ABI int32_t pool_reserve(void *hint, uint64_t size, uint64_t alignment, i
+     return result;
+ }
+ 
+-/* Pool allocations use the physical space supplied by MemoryPoolExpand. */
++/* Pool allocations use the physical space supplied by MemoryPoolExpand. The physical ranges
++ * in use are sorted once per call and swept: the earlier scan of every mapping for every
++ * candidate address cost about 6.5 ms per commit in MLB The Show 20's texture streaming,
++ * under the region lock. Same answer as that scan: the first free gap of at least one
++ * commit page, in block order. */
++typedef struct { uint64_t start, end; } PhysRange;
++static int phys_range_order(const void *a, const void *b) {
++    const PhysRange *x=a, *y=b;
++    return x->start<y->start ? -1 : x->start>y->start;
++}
+ static uint64_t pool_free_span(uint64_t *size) {
++    static PhysRange *used; static size_t used_capacity;
++    size_t n=0;
++    for (size_t i=0;i<vma_count;++i) {
++        const Vma *v=&vmas[i];
++        if (v->kind!=KIND_POOLED && v->kind!=KIND_DIRECT) continue;
++        if (n==used_capacity) {
++            size_t capacity=used_capacity ? used_capacity*2 : 1024;
++            PhysRange *grown=realloc(used,capacity*sizeof(*used));
++            if (!grown) return UINT64_MAX;
++            used=grown; used_capacity=capacity;
++        }
++        used[n++]=(PhysRange){v->phys,v->phys+(v->end-v->start)};
++    }
++    qsort(used,n,sizeof(*used),phys_range_order);
+     for (size_t b=0;b<LIMIT;++b) {
+         const Block *block=&blocks[b];
+         if (!block->used || !block->pooled) continue;
+         uint64_t start=align_up(block->start,POOL_COMMIT_PAGE);
+-        uint64_t end=(block->start+block->size)&~(POOL_COMMIT_PAGE-1);
++        const uint64_t end=(block->start+block->size)&~(POOL_COMMIT_PAGE-1);
++        size_t k=0;
++        uint64_t covered_to=0; /* furthest end of the ranges starting at or before start */
+         while (start<end) {
+-            uint64_t free_end=end, next=start;
+-            for (size_t i=0;i<vma_count;++i) {
+-                const Vma *v=&vmas[i];
+-                if (v->kind!=KIND_POOLED && v->kind!=KIND_DIRECT) continue;
+-                uint64_t v_end=v->phys+v->end-v->start;
+-                if (v->phys<=start && next<v_end) next=v_end;
+-                if (v->phys>start && free_end>v->phys) free_end=v->phys;
++            while (k<n && used[k].start<=start) {
++                if (used[k].end>covered_to) covered_to=used[k].end;
++                ++k;
++            }
++            if (covered_to>start) {
++                start=align_up(covered_to,POOL_COMMIT_PAGE);
++                continue;
+             }
+-            if (next==start) {
+-                uint64_t room=(free_end-start)&~(POOL_COMMIT_PAGE-1);
+-                if (room) {
+-                    if (room<*size) *size=room;
+-                    return start;
+-                }
+-                next=free_end;
++            const uint64_t free_end=k<n && used[k].start<end ? used[k].start : end;
++            const uint64_t room=(free_end-start)&~(POOL_COMMIT_PAGE-1);
++            if (room) {
++                if (room<*size) *size=room;
++                return start;
+             }
+-            start=align_up(next,POOL_COMMIT_PAGE);
++            start=align_up(free_end,POOL_COMMIT_PAGE);
+         }
+     }
+     return UINT64_MAX;
+@@ -891,8 +959,14 @@ static int32_t pool_commit_locked(uintptr_t start, uint64_t size, int prot, int
+         uint64_t phys=pool_free_span(&chunk);
+         if (phys==UINT64_MAX || vma_reserve(vma_count+3)) { result=NO_MEMORY; break; }
+         void *at=(void *)(start+done);
++        const uint64_t z0=clamp_stats_on() ? mono_ns() : 0;
+         memset(backing_base+phys,0,chunk);
++        const uint64_t z1=z0 ? mono_ns() : 0;
+         result=place(&at,chunk,prot,MAP_FIXED_FLAG,PAGE,KIND_POOLED,type,phys);
++        if (z0) {
++            stat_zero_ns+=z1-z0; stat_commit_place_ns+=mono_ns()-z1;
++            ++stat_commits; stat_commit_bytes+=chunk;
++        }
+         if (result) break;
+         done+=chunk;
+     }
+@@ -918,7 +992,9 @@ static int32_t pool_decommit_locked(uintptr_t start, uint64_t size) {
+             queue_hook(HOOK_UNMAP,a,b-a,"pool-batch-op2");
+         }
+     void *at=(void *)start;
++    const uint64_t d0=clamp_stats_on() ? mono_ns() : 0;
+     int32_t result=place(&at,size,0,MAP_FIXED_FLAG,PAGE,KIND_POOL_RESERVED,0,0);
++    if (d0) { stat_decommit_ns+=mono_ns()-d0; ++stat_decommits; }
+     if (result) pending_count=prior_hooks;
+     return result;
+ }
+@@ -927,8 +1003,11 @@ static ABI int32_t pool_batch(const PoolBatchEntry *entries, int count, int *pro
+     int done=0;
+     int32_t result=INVALID;
+     if (entries && count>=0 && !flags) {
+-        write_lock();
++        /* Each entry takes the region lock on its own: MLB The Show 20 streams textures with
++         * batches whose entries together held the lock for up to 140 ms, and the GPU thread's
++         * range queries waited behind them (the console does not make a batch atomic either). */
+         result=0;
++        if (clamp_stats_on()) { ++stat_batches; stat_batch_entries+=(uint64_t)count; }
+         for (;done<count;++done) {
+             const PoolBatchEntry *e=&entries[done];
+             uintptr_t start=(uintptr_t)e->address;
+@@ -938,6 +1017,8 @@ static ABI int32_t pool_batch(const PoolBatchEntry *entries, int count, int *pro
+                 result=INVALID;
+                 break;
+             }
++            const uint64_t op0=clamp_stats_on() ? mono_ns() : 0;
++            write_lock();
+             switch (e->opcode) {
+             case 1: result=pool_commit_locked(start,e->size,e->prot,e->type); break;
+             case 2: result=pool_decommit_locked(start,e->size); break;
+@@ -949,9 +1030,12 @@ static ABI int32_t pool_batch(const PoolBatchEntry *entries, int count, int *pro
+                 break;
+             default: result=INVALID; break;
+             }
++            write_unlock();
++            if (op0 && e->opcode>=1 && e->opcode<=4) {
++                stat_op_ns[e->opcode]+=mono_ns()-op0; ++stat_op_count[e->opcode];
++            }
+             if (result) break;
+         }
+-        write_unlock();
+         flush_hooks();
+     }
+     if (processed) *processed=done;
+@@ -1091,6 +1175,25 @@ int runtime_memory_write_backing(uintptr_t address, const void *data, uint64_t s
+     read_unlock();
+     return ok;
+ }
++/* Sample the CPU backing without touching guest mappings protected by GPU tracking.
++ * Return a short count on an unmapped range and zero if a mapping writer holds the lock. */
++size_t runtime_memory_try_read_backing(uintptr_t address, void *data, size_t size) {
++    const int acquired = !exclusive_depth;
++    if (acquired && pthread_rwlock_tryrdlock(&lock) != 0) return 0;
++    size_t copied = 0;
++    while (backing_base && copied < size) {
++        const uintptr_t at = address + copied;
++        const size_t i = vma_index(at);
++        if (i == vma_count || vmas[i].start > at || is_reserved(vmas[i].kind)) break;
++        size_t n = vmas[i].end - at;
++        if (n > size - copied) n = size - copied;
++        memcpy((unsigned char *)data + copied, backing_base + vmas[i].phys + (at - vmas[i].start),
++               n);
++        copied += n;
++    }
++    if (acquired) pthread_rwlock_unlock(&lock);
++    return copied;
++}
+ /* Per-thread cache of recently found regions for the GPU's per-draw queries:
+  * entries hold for as long as the table generation they were read at. */
+ typedef struct { uint64_t generation; uintptr_t start, end; int kind; } CachedRegion;
+@@ -1128,10 +1231,64 @@ uint64_t runtime_memory_clamp(uintptr_t address, uint64_t size) {
+ /* A buffer range crossing adjacent VMAs misses the single-region cache.
+  * Cache the contiguous mapped span for the optional Show 20 clamp path.
+  * The single-region cache still describes one VMA for copies. */
++static int clamp_stats_on(void) {
++    static int on=-1;
++    if (on<0) { const char *e=getenv("BB_CLAMP_STATS"); on=e && e[0]=='1'; }
++    return on;
++}
++static void clamp_stats(int hit, uint64_t lock_ns, uint64_t total_ns) {
++    static __thread uint64_t hits, misses, lock_sum, total_sum, last_ns, last_writes, last_gen, last_hold;
++    hits+=hit; misses+=!hit; lock_sum+=lock_ns; total_sum+=total_ns;
++    struct timespec ts; clock_gettime(CLOCK_MONOTONIC,&ts);
++    uint64_t now=(uint64_t)ts.tv_sec*1000000000u+(uint64_t)ts.tv_nsec;
++    if (!last_ns) { last_ns=now; last_writes=stat_write_locks; last_gen=table_generation; last_hold=stat_hold_ns; return; }
++    if (now-last_ns<2000000000u) return;
++    double s=(double)(now-last_ns)/1e9;
++    uint64_t calls=hits+misses, writes=stat_write_locks-last_writes;
++    printf("Clamp stats: %.0f calls/s, hit %.1f%%, write locks %.0f/s, generations %.0f/s, "
++           "read-lock wait %.2f us/miss, %.2f us/call total; write lock held %.1f us avg, %.1f us max\n",
++           calls/s, calls ? 100.0*hits/calls : 0.0,
++           (double)writes/s, (double)(table_generation-last_gen)/s,
++           misses ? lock_sum/1000.0/misses : 0.0, calls ? total_sum/1000.0/calls : 0.0,
++           writes ? (double)(stat_hold_ns-last_hold)/1000.0/(double)writes : 0.0,
++           (double)__atomic_exchange_n(&stat_hold_max_ns,0,__ATOMIC_RELAXED)/1000.0);
++    printf("Pool stats: %.0f commits/s (%.1f MiB/s): zero %.0f us/s, map %.0f us/s; %.0f decommits/s: %.0f us/s\n",
++           stat_commits/s, stat_commit_bytes/s/1048576.0, stat_zero_ns/1000.0/s, stat_commit_place_ns/1000.0/s,
++           stat_decommits/s, stat_decommit_ns/1000.0/s);
++    stat_commits=stat_commit_bytes=stat_zero_ns=stat_commit_place_ns=stat_decommits=stat_decommit_ns=0;
++    printf("  pool batches %.0f/s, %.0f entries/s; per op (count/s, us/s): commit %.0f %.0f, decommit %.0f %.0f, protect %.0f %.0f, type-protect %.0f %.0f%s",
++           stat_batches/s, stat_batch_entries/s, stat_op_count[1]/s, stat_op_ns[1]/1000.0/s,
++           stat_op_count[2]/s, stat_op_ns[2]/1000.0/s, stat_op_count[3]/s, stat_op_ns[3]/1000.0/s,
++           stat_op_count[4]/s, stat_op_ns[4]/1000.0/s, NEWLINE);
++    stat_batches=stat_batch_entries=0;
++    for (int i=0;i<5;++i) stat_op_ns[i]=stat_op_count[i]=0;
++    for (int i=0;i<32;++i) {
++        const char *site=__atomic_load_n(&lock_sites[i].site,__ATOMIC_ACQUIRE);
++        if (!site) break;
++        const uint64_t n=__atomic_exchange_n(&lock_sites[i].count,0,__ATOMIC_RELAXED);
++        const uint64_t ns=__atomic_exchange_n(&lock_sites[i].ns,0,__ATOMIC_RELAXED);
++        const uint64_t mx=__atomic_exchange_n(&lock_sites[i].max_ns,0,__ATOMIC_RELAXED);
++        if (n) printf("  write lock in %s: %.0f/s, %.0f us/s held, %.1f us max\n",site,n/s,ns/1000.0/s,mx/1000.0);
++    }
++    hits=misses=lock_sum=total_sum=0; last_ns=now; last_writes=stat_write_locks; last_gen=table_generation; last_hold=stat_hold_ns;
++}
++static uint64_t mono_ns(void) {
++    struct timespec ts; clock_gettime(CLOCK_MONOTONIC,&ts);
++    return (uint64_t)ts.tv_sec*1000000000u+(uint64_t)ts.tv_nsec;
++}
++static uint64_t clamp_cached_span(uintptr_t address, uint64_t size, uint64_t *lock_ns, int *hit);
+ uint64_t runtime_memory_clamp_cached_span(uintptr_t address, uint64_t size) {
++    if (!clamp_stats_on()) { uint64_t l; int h; return clamp_cached_span(address,size,&l,&h); }
++    uint64_t t0=mono_ns(), lock_ns=0; int hit=0;
++    uint64_t r=clamp_cached_span(address,size,&lock_ns,&hit);
++    clamp_stats(hit,lock_ns,mono_ns()-t0);
++    return r;
++}
++static uint64_t clamp_cached_span(uintptr_t address, uint64_t size, uint64_t *lock_ns, int *hit) {
+     typedef struct { uint64_t generation; uintptr_t start, end; } MappedSpan;
+     static __thread MappedSpan spans[8];
+     static __thread unsigned next_span;
++    *lock_ns=0; *hit=0;
+     if (runtime_disabled_optimizations & 1) return runtime_memory_clamp(address,size);
+     if (!size) return 0;
+ 
+@@ -1141,13 +1298,16 @@ uint64_t runtime_memory_clamp_cached_span(uintptr_t address, uint64_t size) {
+         for (unsigned i=0;i<8;++i) {
+             const MappedSpan *span=&cache[i];
+             if (span->generation==generation && span->start<=address && address<span->end) {
++                *hit=1;
+                 uint64_t length=span->end-address;
+                 return length<size ? length : size;
+             }
+         }
+     }
+ 
++    uint64_t lock_start=clamp_stats_on() ? mono_ns() : 0;
+     read_lock();
++    if (lock_start) *lock_ns=mono_ns()-lock_start;
+     size_t first=vma_index(address);
+     if (first==vma_count || vmas[first].start>address || is_reserved(vmas[first].kind)) {
+         read_unlock();
+-- 
+2.50.1.windows.1
+

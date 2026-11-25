@@ -1,0 +1,2314 @@
+From 5f30ae72168ef6a113d100ee298cb37687110401 Mon Sep 17 00:00:00 2001
+From: ChronoRixun <174843372+ChronoRixun@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 00:55:43 -0600
+Subject: [PATCH 1/3] Run MLB The Show 20 (CUSA17357) to its first game
+
+- Resolve the system functions Show 20 imports that Show 23 and 24 do not:
+  rwlock attributes, user events, memory pools, sceKernelDlsym for the
+  linked modules, JSON value methods, audio mastering and volume, Gnm
+  resource registration, and offline HTTP, web API, signaling, video
+  recording, content export and custom data dialog (runtime_show20.c).
+- Turn the Show 23 graphics fixes on for Show 20 (8,160-face cube array as
+  a volume, position declaration, surface compute shaders 3d898518 and
+  e9933429); its texture tables stay at 1,024 entries.
+- Fold Show 20's ambient probe reduction (16x16x6 workgroup) like Show 23's;
+  as one workgroup it lost the device at the first lineup intro.
+- Report fault and checkpoints for a lost device on every Vulkan check.
+---
+ docs/show20-imports-checks.txt                | 149 +++++
+ docs/show20-imports.tsv                       | 123 ++++
+ .../core/libraries/gnmdriver/gnmdriver.cpp    |  34 ++
+ gpu/shadps4/core/libraries/kernel/equeue.cpp  |   9 +
+ .../backend/spirv/emit_spirv_atomic.cpp       |   2 +-
+ gpu/shadps4/shader_recompiler/runtime_info.h  |  10 +-
+ .../renderer_vulkan/vk_compute_pipeline.cpp   |   2 +-
+ .../renderer_vulkan/vk_instance.cpp           |   3 +
+ .../vk_pipeline_serialization.cpp             |   4 +-
+ .../video_core/renderer_vulkan/vk_platform.h  |   8 +
+ .../renderer_vulkan/vk_rasterizer.cpp         |   2 +-
+ .../renderer_vulkan/vk_semaphore.cpp          |  11 +
+ gpu/shim/core/show23_gfx.h                    |  24 +-
+ scripts/link_modules.py                       |   9 +
+ src/import_names.inc                          |  84 +++
+ src/probe.c                                   |  26 +-
+ src/runtime.c                                 |   2 +
+ src/runtime.h                                 |  12 +
+ src/runtime_audio.c                           |  32 +-
+ src/runtime_file.c                            |   8 +-
+ src/runtime_memory.c                          | 232 ++++++--
+ src/runtime_mlb.c                             | 149 ++++-
+ src/runtime_rwlock.c                          |  60 +-
+ src/runtime_show20.c                          | 530 ++++++++++++++++++
+ src/runtime_thread.c                          |   6 +-
+ 25 files changed, 1473 insertions(+), 58 deletions(-)
+ create mode 100644 docs/show20-imports-checks.txt
+ create mode 100644 docs/show20-imports.tsv
+ create mode 100644 src/runtime_show20.c
+
+diff --git a/docs/show20-imports-checks.txt b/docs/show20-imports-checks.txt
+new file mode 100644
+index 0000000..64b20cc
+--- /dev/null
++++ b/docs/show20-imports-checks.txt
+@@ -0,0 +1,149 @@
++Show 20 01.00 import verification
++
++Run the following from the repository root in PowerShell. The build slot is
++required for the two syntax commands. Each invocation checks one source file.
++
++C syntax command
++
++$env:Path = 'C:\msys64\clang64\bin;C:\msys64\usr\bin;'+$env:Path
++$env:MSYSTEM = 'CLANG64'
++$failed=0
++foreach ($stem in 'probe','runtime','runtime_audio','runtime_file','runtime_memory','runtime_mlb','runtime_rwlock','runtime_show20','runtime_thread') {
++  $f="src/$stem.c"
++  & C:/msys64/clang64/bin/clang.exe -fsyntax-only -std=c11 -Wall -Wextra -Werror -DNOMINMAX -DWIN32_LEAN_AND_MEAN -pthread -I. -Isrc -Ithird_party/Vulkan-Headers/include $f
++  if($LASTEXITCODE){ $failed++; "FAIL $f" } else { "PASS $f" }
++}
++exit $failed
++
++Output (exit 0)
++
++PASS src/probe.c
++PASS src/runtime.c
++PASS src/runtime_audio.c
++PASS src/runtime_file.c
++PASS src/runtime_memory.c
++PASS src/runtime_mlb.c
++PASS src/runtime_rwlock.c
++PASS src/runtime_show20.c
++PASS src/runtime_thread.c
++
++C++ syntax command
++
++$env:Path = 'C:\msys64\clang64\bin;C:\msys64\usr\bin;'+$env:Path
++$env:MSYSTEM = 'CLANG64'
++$failed=0
++foreach ($stem in 'kernel/equeue','gnmdriver/gnmdriver') {
++  $f="gpu/shadps4/core/libraries/$stem.cpp"
++  & C:/msys64/clang64/bin/clang++.exe -fsyntax-only -std=c++23 -DNOMINMAX -DWIN32_LEAN_AND_MEAN -DBOOST_ASIO_STANDALONE -DNDEBUG -include gpu/shim/bb_win_compat.h -Igpu/shim -Igpu/shadps4 -Igpu/third_party/half/include -Igpu/third_party/gcn/include -Igpu/third_party/xbyak -Igpu/third_party/magic_enum/include -Igpu/third_party/sirit/include -Ithird_party/Vulkan-Headers/include $f
++  if($LASTEXITCODE){ $failed++; "FAIL $f" } else { "PASS $f" }
++}
++exit $failed
++
++Output (exit 0)
++
++PASS gpu/shadps4/core/libraries/kernel/equeue.cpp
++PASS gpu/shadps4/core/libraries/gnmdriver/gnmdriver.cpp
++
++The initial MSYS bash invocation failed before reaching clang with
++"couldn't create signal pipe, Win32 error 5". The successful direct
++invocations set the CLANG64 environment specified by msys2-env.sh.
++
++Python unit tests and CUSA17357 prepare/link command
++
++$env:PYTHONDONTWRITEBYTECODE='1'
++@'
++import os,pathlib,struct,collections,sys,tempfile,unittest
++root=pathlib.Path.cwd()
++sys.path[:0]=[str(root/'tests'),str(root/'scripts')]
++from link_modules import link,game_modules
++from prepare import prepare
++game=pathlib.Path('<game folder>')
++mkdir=os.mkdir
++def inherited_acl(path, mode=0o777, *, dir_fd=None):
++ return mkdir(path,0o777 if mode==0o700 else mode,dir_fd=dir_fd)
++os.mkdir=inherited_acl
++with tempfile.TemporaryDirectory(dir=root,prefix='.show20-check-') as temp:
++ temp=pathlib.Path(temp)
++ tempfile.tempdir=str(temp)
++ suite=unittest.defaultTestLoader.loadTestsFromNames('test_prepare test_link_libc test_content test_i18n_base test_trophies test_probe test_runtime test_sema'.split())
++ result=unittest.TextTestRunner(verbosity=1).run(suite)
++ prepare(game,temp)
++ link(game,temp,game_modules(game))
++ with (temp/'boot-linked.bin').open('rb') as f:
++  magic,size,_,ns,nr,nn,_=struct.unpack('<8s6Q',f.read(56))
++  assert magic==b'BBPROBE5'
++  f.seek(40,1)
++  nm=struct.unpack('<Q',f.read(8))[0]
++  modules=[struct.unpack('<7Q',f.read(56)) for _ in range(nm)]
++  nb=struct.unpack('<Q',f.read(8))[0]
++  f.seek(nb*24+ns*24+nn*128+nr*32+size,1)
++  tag,n=struct.unpack('<8sQ',f.read(16))
++  assert tag==b'BBDLSYM1'
++  counts=collections.Counter()
++  for _ in range(n):
++   address,handle,nid=struct.unpack('<QI12s',f.read(24))
++   assert len(nid.rstrip(b'\0'))==11 and nid.endswith(b'\0')
++   mod=modules[{0x10:2,0x11:0,0x12:1}[handle]]
++   assert mod[0]<=address<mod[0]+mod[1]
++   counts[handle]+=1
++  assert not f.read(1)
++  print('PASS:',n,'export records',dict(counts))
++sys.exit(not result.wasSuccessful())
++'@ | python -B -
++
++Output summary and tail (exit 0)
++
++Ran 67 tests in 0.141s
++OK (skipped=29)
++MLB® The Show 20 | entry=0x80 | image=215,493,151 bytes
++823 imported symbols; 46,719 relocations; 61 required modules
++Unavailable non-loadable metadata headers: [10]; not a byte-exact ELF reconstruction
++Output: <engine source>\.show20-check-zav7p3t9
++libc _init_env verified RET: True
++Linked modules: libc.prx@0xcd90000, libSceFios2.prx@0xcec0000, PS4/ffmpeg.prx@0xd050000; 273 native bindings, 675 imports left to the host runtime, fs->gs patched=2535
++PASS: 2736 export records {17: 2557, 18: 168, 16: 11}
++
++The test harness uses inherited ACLs for its temporary workspace paths.
++A prior run with Python's default 0700 directory mode hit WinError 5.
++The restricted directory .show20-check-0o84xfv6 remains.
++
++Static comparison
++
++122 canonical scopes match the CUSA17357 eboot and import_names.inc.
++117 have source registrations. Five libc.prx identities match the eboot.
++Each of the CUSA35521 and CUSA43942 base eboot-plus-module sets overlaps
++seven scopes: sceKernelMkdir, scePthreadEqual and the five existing rwlock
++operations. These operations retain their existing behavior for both titles.
++Neither eboot-plus-module set requests the Dlsym export trailer.
++The 122 rows and their contract details are in show20-imports.tsv.
++
++Boot-log watch points (CUSA17357 eboot offsets)
++
++0x1573e6 / 0x157407 / 0x15741d
++  Texture-streaming lock setup. The caller selects rwlock type 2 and then
++  initializes SceTextureStreamingRwlock with the attribute.
++
++0x15b5ac / 0x153ac8
++  Pool reservation and the first of 19 direct batch call sites found by
++  matching the eboot's call instructions to its import jump slots.
++  Check reserve success and any MemoryPoolBatch opcode/processed errors.
++  Move returns EINVAL. The reference leaves Move unimplemented.
++
++0x10b292 / 0x10b38c / 0x10b3c9
++  Dlsym looks up PrxInitializePluginPack. No such export was found in the
++  three prelinked PRXs. Lookup and unload cover prelinked module handles.
++  The game path requiring this optional plugin lookup remains unverified.
++
++0x154e8b
++  The approved CUSA17357-only sceAudioOutMasteringInit handler logs and
++  returns zero for the observed flags of zero. This import is outside
++  the 122-row delta. sceVideoRecordingStop is in the delta and returns
++  zero for the no-recording case.
++
++Change hygiene
++
++git diff --check
++
++Exit 0, no output.
++
++Game boots, offline exhibition and a full build are outside these checks.
+diff --git a/docs/show20-imports.tsv b/docs/show20-imports.tsv
+new file mode 100644
+index 0000000..2ad505a
+--- /dev/null
++++ b/docs/show20-imports.tsv
+@@ -0,0 +1,123 @@
++symbol	runtime_scope	file	behavior	contract
++_Stoull	q+9E0X3aWpU#q#q	<game folder>/sce_module/libc.prx	real	Native linked export at libc.prx +0x3f120
++_ZN3sce4Json5Value10referValueERKNS0_6StringE	wLsJlmgEIaI#libSceJson2	src/runtime_mlb.c	real	Object member pointer or NULL
++_ZN3sce4Json6StringC1EPKc	9KUZFjI1IxA#libSceJson2	src/runtime_mlb.c	real	Construct owning string in caller storage. Invalid input or allocation failure stops.
++_ZNK3sce4Json5Value10getBooleanEv	zTwZdI8AZ5Y#libSceJson2	src/runtime_mlb.c	real	Get scalar or return zero for a missing/wrong-type value
++_ZNK3sce4Json5Value10getIntegerEv	DIxvoy7Ngvk#libSceJson2	src/runtime_mlb.c	real	Get scalar or return zero for a missing/wrong-type value
++_ZNK3sce4Json5Value11getUIntegerEv	sn4HNCtNRzY#libSceJson2	src/runtime_mlb.c	real	Get scalar or return zero for a missing/wrong-type value
++_ZNK3sce4Json6String6substrEmm	8OCexW9qJgQ#libSceJson2	src/runtime_mlb.c	real	Construct owning string in caller storage. Invalid input or allocation failure stops.
++_ZNK3sce4Json6StringeqEPKc	VbFjEs--uiA#libSceJson2	src/runtime_mlb.c	real	Compare to C string
++close	bY-PO6JhzhQ#I#J	src/runtime_file.c	real	Close guest descriptor. Returns -1 with guest errno on failure.
++ctime	0uAUs3hYuG4#q#q	<game folder>/sce_module/libc.prx	real	Native linked export at libc.prx +0x29a10
++roundf	DDHG1a6+3q0#q#q	<game folder>/sce_module/libc.prx	real	Native linked export at libc.prx +0xc2d00
++sceAudioInGetSilentState	BohEAQ7DlUE#Y#Z	src/runtime_audio.c	offline-unavailable	0x80260109 no microphone port, 0x80260101 invalid handle
++sceAudioOutMasteringGetState	r+qKw+ueD+Q#G#H	src/runtime_audio.c	no-op	Inactive (0)
++sceAudioOutMasteringSetParam	4055yaUg3EY#G#H	src/runtime_audio.c	offline-unavailable	0x80260203 unavailable, 0x80260201 invalid input
++sceAudioOutMasteringTerm	RVWtUgoif5o#G#H	src/runtime_audio.c	offline-unavailable	0x80260203 unavailable
++sceAudioOutOutputs	w3PdaSTSwGE#G#H	src/runtime_audio.c	real	Existing paced batch output. Errors 0x80260001/03/04/05.
++sceAudioOutSetVolume	b+uAV89IlxE#G#H	src/runtime_audio.c	real	Existing per-channel gain. Errors 0x80260001/03/04/09.
++sceContentExportFinish	tb3cZTCl8Ps#libSceContentExport	src/runtime_show20.c	offline-unavailable	0x809D3FFF unavailable, 0x809D3004 uninitialized, 0x809D3016 invalid input
++sceContentExportFromFile	OWCJUmrWH1g#libSceContentExport	src/runtime_show20.c	offline-unavailable	0x809D3FFF unavailable, 0x809D3004 uninitialized, 0x809D3016 invalid input
++sceContentExportInit2	0GnN4QCgIfs#libSceContentExport	src/runtime_show20.c	real	Initialize local export state. Errors 0x809D3016 and 0x809D3005.
++sceContentExportStart	FCygF4Ec4so#libSceContentExport	src/runtime_show20.c	offline-unavailable	0x809D3FFF unavailable, 0x809D3004 uninitialized
++sceContentExportTerm	+KDWny9Y-6k#libSceContentExport	src/runtime_show20.c	real	Clear export state. Error 0x809D3004.
++sceGameCustomDataDialogClose	3vyRmRU3CL8#libSceGameCustomDataDialog	src/runtime_show20.c	offline-unavailable	0x80B8000B no active dialog, 0x80B80003 uninitialized
++sceGameCustomDataDialogInitialize	xtbb-2f703A#libSceGameCustomDataDialog	src/runtime_show20.c	real	Initialize local dialog state. Error 0x80B80004.
++sceGameCustomDataDialogOpenA	QHFJB2F0p3k#libSceGameCustomDataDialog	src/runtime_show20.c	offline-unavailable	0x80B8000F unsupported, 0x80B80003 uninitialized, 0x80B8000A invalid
++sceGameCustomDataDialogTerminate	HwEtHFCpU5U#libSceGameCustomDataDialog	src/runtime_show20.c	real	Clear local dialog state. Error 0x80B80003.
++sceGameCustomDataDialogUpdateStatus	PkdLsRA4ON0#libSceGameCustomDataDialog	src/runtime_show20.c	real	Reports none (0) or initialized (1)
++sceGameLiveStreamingLaunchLiveViewerA	cvRCb7DTAig#e#f	src/runtime_show20.c	offline-unavailable	0x80B8000F unsupported
++sceGnmFindResourcesPublic	4Mv9OXypBG8#B#C	gpu/shadps4/core/libraries/gnmdriver/gnmdriver.cpp	offline-unavailable	0x8EEE00FF retail GNM resource-registration failure
++sceGnmGetOwnerName	QJjPjlmPAL0#B#C	gpu/shadps4/core/libraries/gnmdriver/gnmdriver.cpp	offline-unavailable	0x8EEE00FF retail GNM resource-registration failure
++sceGnmGetResourceBaseAddressAndSizeInBytes	4PKnYXOhcx4#B#C	gpu/shadps4/core/libraries/gnmdriver/gnmdriver.cpp	offline-unavailable	0x8EEE00FF retail GNM resource-registration failure
++sceGnmGetResourceName	O0S96YnD04U#B#C	gpu/shadps4/core/libraries/gnmdriver/gnmdriver.cpp	offline-unavailable	0x8EEE00FF retail GNM resource-registration failure
++sceGnmGetResourceShaderGuid	UBv7FkVfzcQ#B#C	gpu/shadps4/core/libraries/gnmdriver/gnmdriver.cpp	offline-unavailable	0x8EEE00FF retail GNM resource-registration failure
++sceGnmGetResourceType	bdqdvIkLPIU#B#C	gpu/shadps4/core/libraries/gnmdriver/gnmdriver.cpp	offline-unavailable	0x8EEE00FF retail GNM resource-registration failure
++sceGnmGetResourceUserData	UoBuWAhKk7U#B#C	gpu/shadps4/core/libraries/gnmdriver/gnmdriver.cpp	offline-unavailable	0x8EEE00FF retail GNM resource-registration failure
++sceGnmQueryResourceRegistrationUserMemoryRequirements	6IMbpR7nTzA#B#C	gpu/shadps4/core/libraries/gnmdriver/gnmdriver.cpp	offline-unavailable	0x8EEE00FF retail GNM resource-registration failure
++sceGnmRegisterGdsResource	9Mv61HaMhfA#B#C	gpu/shadps4/core/libraries/gnmdriver/gnmdriver.cpp	offline-unavailable	0x8EEE00FF retail GNM resource-registration failure
++sceGnmRegisterOwner	ZFqKFl23aMc#B#C	gpu/shadps4/core/libraries/gnmdriver/gnmdriver.cpp	offline-unavailable	0x8EEE00FF retail GNM resource-registration failure
++sceGnmRegisterResource	nvEwfYAImTs#B#C	gpu/shadps4/core/libraries/gnmdriver/gnmdriver.cpp	offline-unavailable	0x8EEE00FF retail GNM resource-registration failure
++sceGnmSetResourceRegistrationUserMemory	q-qhDxP67Hg#B#C	gpu/shadps4/core/libraries/gnmdriver/gnmdriver.cpp	offline-unavailable	0x8EEE00FF retail GNM resource-registration failure
++sceGnmSetResourceUserData	K3BKBBYKUSE#B#C	gpu/shadps4/core/libraries/gnmdriver/gnmdriver.cpp	offline-unavailable	0x8EEE00FF retail GNM resource-registration failure
++sceGnmUnregisterAllResourcesForOwner	yhFCnaz5daw#B#C	gpu/shadps4/core/libraries/gnmdriver/gnmdriver.cpp	offline-unavailable	0x8EEE00FF retail GNM resource-registration failure
++sceGnmUnregisterOwnerAndResources	fhKwCVVj9nk#B#C	gpu/shadps4/core/libraries/gnmdriver/gnmdriver.cpp	offline-unavailable	0x8EEE00FF retail GNM resource-registration failure
++sceGnmUnregisterResource	k8EXkhIP+lM#B#C	gpu/shadps4/core/libraries/gnmdriver/gnmdriver.cpp	offline-unavailable	0x8EEE00FF retail GNM resource-registration failure
++sceHttpAddRequestHeader	EY28T2bkN7k#K#L	src/runtime_show20.c	no-op	Validate configuration. No network/cookie activity. Errors 0x80431100 and 0x804311FE.
++sceHttpCookieFlush	seCvUt91WHY#K#L	src/runtime_show20.c	no-op	Validate object. No network/cookie activity. Error 0x80431100.
++sceHttpCreateConnectionWithURL	qgxDBjorUxs#K#L	src/runtime_show20.c	real	Allocate connection. Errors 0x80431100, 0x804311FE, 0x80433060 and 0x80431022.
++sceHttpCreateEpoll	6381dWF+xsQ#K#L	src/runtime_show20.c	real	Allocate epoll. Errors 0x80431100, 0x804311FE and 0x80431022.
++sceHttpCreateRequestWithURL	Aeu5wVKkF9w#K#L	src/runtime_show20.c	real	Allocate request. Errors 0x80431100, 0x80433060, 0x8043106B and 0x80431022.
++sceHttpCreateTemplate	0gYjPTR-6cY#K#L	src/runtime_show20.c	real	Allocate template. Errors 0x80431100, 0x804311FE, 0x8043106A and 0x80431022.
++sceHttpDeleteConnection	P6A3ytpsiYc#K#L	src/runtime_show20.c	real	Delete local object. Error 0x80431100.
++sceHttpDeleteRequest	qe7oZ+v4PWA#K#L	src/runtime_show20.c	real	Delete local object. Error 0x80431100.
++sceHttpDeleteTemplate	4I8vEpuEhZ8#K#L	src/runtime_show20.c	real	Delete local object. Error 0x80431100.
++sceHttpDestroyEpoll	wYhXVfS2Et4#K#L	src/runtime_show20.c	real	Delete local object. Error 0x80431100.
++sceHttpGetAllResponseHeaders	aCYPMSUIaP8#K#L	src/runtime_show20.c	offline-unavailable	0x80431063 network unavailable, 0x80431100 invalid ID, 0x804311FE invalid input
++sceHttpGetCookie	+G+UsJpeXPc#K#L	src/runtime_show20.c	real	Report empty local cookie store. Errors 0x80431100 and 0x804311FE.
++sceHttpGetCookieStats	xkymWiGdMiI#K#L	src/runtime_show20.c	real	Report empty local cookie store. Errors 0x80431100 and 0x804311FE.
++sceHttpGetResponseContentLength	yuO2H2Uvnos#K#L	src/runtime_show20.c	offline-unavailable	0x80431063 network unavailable, 0x80431100 invalid ID, 0x804311FE invalid input
++sceHttpGetStatusCode	0a2TBNfE3BU#K#L	src/runtime_show20.c	offline-unavailable	0x80431063 network unavailable, 0x80431100 invalid ID, 0x804311FE invalid input
++sceHttpInit	A9cVMUtEp4Y#K#L	src/runtime_show20.c	real	Allocate HTTP context. Errors 0x80020016 and 0x80431022.
++sceHttpParseResponseHeader	hPTXo3bICzI#K#L	src/runtime_show20.c	real	Find header field. Errors 0x80432025 (missing), 0x80432060 (null input) and 0x804321FE (invalid).
++sceHttpReadData	P5pdoykPYTk#K#L	src/runtime_show20.c	offline-unavailable	0x80431063 network unavailable, 0x80431100 invalid ID, 0x804311FE invalid input
++sceHttpSendRequest	1e2BNwI-XzE#K#L	src/runtime_show20.c	offline-unavailable	0x80431063 network unavailable, 0x80431100 invalid ID, 0x804311FE invalid input
++sceHttpSetCookieEnabled	XNUoD2B9a6A#K#L	src/runtime_show20.c	no-op	Validate configuration. No network/cookie activity. Errors 0x80431100 and 0x804311FE.
++sceHttpSetCookieRecvCallback	Kh6bS2HQKbo#K#L	src/runtime_show20.c	no-op	Validate object. No network/cookie activity. Error 0x80431100.
++sceHttpSetEpoll	-xm7kZQNpHI#K#L	src/runtime_show20.c	real	Update epoll attachment. Error 0x80431100.
++sceHttpSetNonblock	s2-NPIvz+iA#K#L	src/runtime_show20.c	no-op	Validate configuration. No network/cookie activity. Errors 0x80431100 and 0x804311FE.
++sceHttpSetRequestContentLength	PTiFIUxCpJc#K#L	src/runtime_show20.c	no-op	Validate object. No network/cookie activity. Error 0x80431100.
++sceHttpTerm	Ik-KpLTlf7Q#K#L	src/runtime_show20.c	real	Delete local object. Error 0x80431100.
++sceHttpUnsetEpoll	59tL1AQBb8U#K#L	src/runtime_show20.c	real	Update epoll attachment. Error 0x80431100.
++sceHttpWaitRequest	qISjDHrxONc#K#L	src/runtime_show20.c	no-op	Zero completions, positive timeout honored. Errors 0x80431100 and 0x804311FE.
++sceHttpsSetSslCallback	htyBOoWeS58#K#L	src/runtime_show20.c	no-op	Validate object. No network/cookie activity. Error 0x80431100.
++sceKernelAddUserEvent	4R6-OvI2cEA#p#J	gpu/shadps4/core/libraries/kernel/equeue.cpp	real	Register a user event. Errors 0x80020009 (invalid queue) and 0x8002000C (capacity).
++sceKernelDeleteUserEvent	LJDwdSNTnDg#p#J	gpu/shadps4/core/libraries/kernel/equeue.cpp	real	Trigger or remove an event. Errors 0x80020009 (invalid queue) and 0x80020002 (unknown event).
++sceKernelDlsym	LwG8g3niqwA#p#J	src/runtime_mlb.c	real	Resolve name/NID on explicitly loaded prelinked module. Errors 0x80020003 (unknown or missing) and 0x80020016 (invalid argument).
++sceKernelGetEventUserData	vz+pg2zdopI#p#J	gpu/shadps4/core/libraries/kernel/equeue.cpp	real	Return delivered user data. A null event asserts.
++sceKernelMemoryPoolBatch	YN878uKRBbE#p#J	src/runtime_memory.c	real	Commit/decommit/protect/type-protect and count completed entries. Errors 0x80020016 (including Move) and 0x8002000C.
++sceKernelMemoryPoolReserve	pU-QydtGcGY#p#J	src/runtime_memory.c	real	Reserve virtual pool address range. Errors 0x80020016 and 0x8002000C.
++sceKernelMkdir	1-LFLmRFxxM#p#J	src/runtime_file.c	real	Create guest directory. Errors 0x80020000 | guest errno.
++sceKernelStopUnloadModule	QKd0qM58Qes#p#J	src/runtime_mlb.c	real	Release explicit prelinked reference. Errors 0x80020003 (unknown or released) and 0x80020016 (invalid argument).
++sceKernelTriggerUserEvent	F6e0kwo4cnk#p#J	gpu/shadps4/core/libraries/kernel/equeue.cpp	real	Trigger or remove an event. Errors 0x80020009 (invalid queue) and 0x80020002 (unknown event).
++sceNpAuthGetAuthorizationCodeA	qAUXQ9GdWp8#X#Y	src/runtime_show20.c	offline-unavailable	0x80550006 signed out, 0x80550301 invalid input
++sceNpRegisterGamePresenceCallbackA	KswxLxk4c1Y#R#S	src/runtime_show20.c	real	Allocate local callback ID without delivery offline. Errors 0x80550003 and 0x8055001D.
++sceNpSignalingInitialize	3KOuC4RmZZU#T#U	src/runtime_show20.c	real	Set local lifecycle state. Errors 0x80552702 and 0x80552715.
++sceNpSignalingTerminate	NPhw0UXaNrk#T#U	src/runtime_show20.c	real	Clear lifecycle state. Error 0x80552701.
++sceNpUnregisterGamePresenceCallbackA	aJZyCcHxzu4#R#S	src/runtime_show20.c	real	Delete local callback ID. Error 0x80550009.
++sceNpWebApiCheckTimeout	gVNNyxf-1Sg#W#X	src/runtime_show20.c	no-op	No pending network operations
++sceNpWebApiCreateContextA	zk6c65xoyO0#W#X	src/runtime_show20.c	real	Allocate local user context. Errors 0x80552901, 0x80552902 and 0x80552904.
++sceNpWebApiCreateExtdPushEventFilter	M2BUB+DNEGE#W#X	src/runtime_show20.c	real	Allocate filter. Errors 0x80552901, 0x80552902 and 0x8055290D.
++sceNpWebApiCreateHandle	79M-JqvvGo0#W#X	src/runtime_show20.c	real	Allocate local Web API handle. Errors 0x80552901 and 0x80552904.
++sceNpWebApiCreateRequest	rdgs5Z1MyFw#W#X	src/runtime_show20.c	real	Allocate 64-bit request ID. Errors 0x80552901, 0x80552902, 0x80552905 and 0x80552908.
++sceNpWebApiDeleteContext	XUjdsSTTZ3U#W#X	src/runtime_show20.c	real	Delete local user context. Error 0x80552905.
++sceNpWebApiDeleteExtdPushEventFilter	pfaJtb7SQ80#W#X	src/runtime_show20.c	real	Delete filter and registrations. Error 0x8055290B.
++sceNpWebApiDeleteHandle	5Mn7TYwpl30#W#X	src/runtime_show20.c	real	Delete handle and its filters. Errors 0x80552904 and 0x8055290D.
++sceNpWebApiDeleteRequest	noQgleu+KLE#W#X	src/runtime_show20.c	real	Delete request. Error 0x80552906.
++sceNpWebApiInitialize	G3AnLNdRBjE#W#X	src/runtime_show20.c	real	Allocate local Web API context. Errors 0x80552901 and 0x80552902.
++sceNpWebApiReadData	CQtPRSF6Ds8#W#X	src/runtime_show20.c	offline-unavailable	0x80552907 not signed in, 0x80552906 invalid ID, 0x80552902 invalid input
++sceNpWebApiRegisterExtdPushEventCallbackA	jhXKGQJ4egI#W#X	src/runtime_show20.c	real	Register local callback without delivery offline. Errors 0x80552901/02/05/0B.
++sceNpWebApiSendRequest2	KjNeZ-29ysQ#W#X	src/runtime_show20.c	offline-unavailable	0x80552907 not signed in, 0x80552906 invalid ID, 0x80552902 invalid input
++sceNpWebApiSetRequestTimeout	qWcbJkBj1Lg#W#X	src/runtime_show20.c	no-op	Validate request ID. Error 0x80552906.
++sceNpWebApiTerminate	asz3TtIqGF8#W#X	src/runtime_show20.c	real	Delete local Web API context. Error 0x80552904.
++sceNpWebApiUnregisterExtdPushEventCallback	PqCY25FMzPs#W#X	src/runtime_show20.c	real	Delete callback registration. Errors 0x80552905 and 0x8055290C.
++scePthreadEqual	3PtV6p3QNX4#p#J	src/runtime_thread.c	real	Guest handle comparison
++scePthreadRwlockDestroy	BB+kb08Tl9A#p#J	src/runtime_rwlock.c	real	Destroy registered lock. Errors 0x80020016 and 0x80020010 (busy).
++scePthreadRwlockInit	6ULAa0fq4jA#p#J	src/runtime_rwlock.c	real	Allocate object. Errors 0x80020016 (invalid) and 0x8002000C (out of memory).
++scePthreadRwlockRdlock	Ox9i0c7L5w0#p#J	src/runtime_rwlock.c	real	Acquire lock. Errors 0x80020016, 0x8002000B, 0x8002000C, 0x80020023.
++scePthreadRwlockUnlock	+L98PIbGttk#p#J	src/runtime_rwlock.c	real	Release held lock. Errors 0x80020016 and 0x80020001 (not owner).
++scePthreadRwlockWrlock	mqdNorrB+gI#p#J	src/runtime_rwlock.c	real	Acquire lock. Errors 0x80020016, 0x8002000B, 0x8002000C, 0x80020023.
++scePthreadRwlockattrDestroy	i2ifZ3fS2fo#p#J	src/runtime_rwlock.c	real	Destroy attributes or set private type 0 to 2. Error 0x80020016.
++scePthreadRwlockattrInit	yOfGg-I1ZII#p#J	src/runtime_rwlock.c	real	Allocate object. Errors 0x80020016 (invalid) and 0x8002000C (out of memory).
++scePthreadRwlockattrSettype	h-OifiouBd8#p#J	src/runtime_rwlock.c	real	Destroy attributes or set private type 0 to 2. Error 0x80020016.
++sceSaveDataTransferringMount	WAzWTZm1H+I#O#P	src/runtime_show20.c	offline-unavailable	0x809F0008 not found, 0x809F0000 invalid input, 0x809F0011 invalid user
++sceSystemServiceLaunchEventDetails	wX9wVFaegaM#V#W	src/runtime_show20.c	offline-unavailable	0x80A10004 no event
++sceSystemServiceLaunchTournamentList	G5AwzWnHxks#V#W	src/runtime_show20.c	offline-unavailable	0x80A10004 no event
++sceVideoRecordingClose	KHvkPQJDMLk#f#g	src/runtime_show20.c	offline-unavailable	0x80A80006 no recording, 0x80A80003 invalid flag
++sceVideoRecordingGetStatus	fZJQzFK4Gv4#f#g	src/runtime_show20.c	offline-unavailable	0x80A80006 no recording
++sceVideoRecordingOpen2	s28dalBwp2g#f#g	src/runtime_show20.c	offline-unavailable	0x80A80008 unsupported, 0x80A80003 invalid input
++sceVideoRecordingQueryMemSize2	bGYkY6q3bIw#f#g	src/runtime_show20.c	offline-unavailable	0x80A80008 unsupported, 0x80A80003 invalid input
++sceVideoRecordingStart	tWoe9IlGAhs#f#g	src/runtime_show20.c	offline-unavailable	0x80A80006 no recording
++sceVideoRecordingStop	OOFxrMY+mfI#f#g	src/runtime_show20.c	no-op	0, nothing is recording
++srand	VPbJwTCgME0#q#q	<game folder>/sce_module/libc.prx	real	Native linked export at libc.prx +0x43c30
++strlcpy	SfQIZcqvvms#q#q	<game folder>/sce_module/libc.prx	real	Native linked export at libc.prx +0xb3390
+diff --git a/gpu/shadps4/core/libraries/gnmdriver/gnmdriver.cpp b/gpu/shadps4/core/libraries/gnmdriver/gnmdriver.cpp
+index 7b79f82..2a24b40 100644
+--- a/gpu/shadps4/core/libraries/gnmdriver/gnmdriver.cpp
++++ b/gpu/shadps4/core/libraries/gnmdriver/gnmdriver.cpp
+@@ -1,6 +1,8 @@
+ // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <atomic>
++#include <cstdio>
+ #include "bbport_waitstats.h"
+ #include "gnm_error.h"
+ #include "gnmdriver.h"
+@@ -893,6 +895,8 @@ int PS4_SYSV_ABI sceGnmEndWorkload(u64 workload) {
+ }
+ 
+ s32 PS4_SYSV_ABI sceGnmFindResourcesPublic() {
++    static std::atomic_flag seen{};
++    if (!seen.test_and_set(std::memory_order_relaxed)) std::printf("Runtime: %s\n", __func__);
+     LOG_TRACE(Lib_GnmDriver, "called");
+     // Not available in retail firmware
+     return ORBIS_GNM_ERROR_FAILURE;
+@@ -973,6 +977,8 @@ int PS4_SYSV_ABI sceGnmGetOffChipTessellationBufferSize() {
+ }
+ 
+ int PS4_SYSV_ABI sceGnmGetOwnerName() {
++    static std::atomic_flag seen{};
++    if (!seen.test_and_set(std::memory_order_relaxed)) std::printf("Runtime: %s\n", __func__);
+     LOG_TRACE(Lib_GnmDriver, "called");
+     // Not available in retail firmware
+     return ORBIS_GNM_ERROR_FAILURE;
+@@ -991,30 +997,40 @@ u32 PS4_SYSV_ABI sceGnmGetProtectionFaultTimeStamp() {
+ }
+ 
+ int PS4_SYSV_ABI sceGnmGetResourceBaseAddressAndSizeInBytes() {
++    static std::atomic_flag seen{};
++    if (!seen.test_and_set(std::memory_order_relaxed)) std::printf("Runtime: %s\n", __func__);
+     LOG_TRACE(Lib_GnmDriver, "called");
+     // Not available in retail firmware
+     return ORBIS_GNM_ERROR_FAILURE;
+ }
+ 
+ int PS4_SYSV_ABI sceGnmGetResourceName() {
++    static std::atomic_flag seen{};
++    if (!seen.test_and_set(std::memory_order_relaxed)) std::printf("Runtime: %s\n", __func__);
+     LOG_TRACE(Lib_GnmDriver, "called");
+     // Not available in retail firmware
+     return ORBIS_GNM_ERROR_FAILURE;
+ }
+ 
+ int PS4_SYSV_ABI sceGnmGetResourceShaderGuid() {
++    static std::atomic_flag seen{};
++    if (!seen.test_and_set(std::memory_order_relaxed)) std::printf("Runtime: %s\n", __func__);
+     LOG_TRACE(Lib_GnmDriver, "called");
+     // Not available in retail firmware
+     return ORBIS_GNM_ERROR_FAILURE;
+ }
+ 
+ int PS4_SYSV_ABI sceGnmGetResourceType() {
++    static std::atomic_flag seen{};
++    if (!seen.test_and_set(std::memory_order_relaxed)) std::printf("Runtime: %s\n", __func__);
+     LOG_TRACE(Lib_GnmDriver, "called");
+     // Not available in retail firmware
+     return ORBIS_GNM_ERROR_FAILURE;
+ }
+ 
+ int PS4_SYSV_ABI sceGnmGetResourceUserData() {
++    static std::atomic_flag seen{};
++    if (!seen.test_and_set(std::memory_order_relaxed)) std::printf("Runtime: %s\n", __func__);
+     LOG_TRACE(Lib_GnmDriver, "called");
+     // Not available in retail firmware
+     return ORBIS_GNM_ERROR_FAILURE;
+@@ -1266,6 +1282,8 @@ int PS4_SYSV_ABI sceGnmPaHeartbeat() {
+ }
+ 
+ int PS4_SYSV_ABI sceGnmQueryResourceRegistrationUserMemoryRequirements() {
++    static std::atomic_flag seen{};
++    if (!seen.test_and_set(std::memory_order_relaxed)) std::printf("Runtime: %s\n", __func__);
+     LOG_TRACE(Lib_GnmDriver, "called");
+     // Not available in retail firmware
+     return ORBIS_GNM_ERROR_FAILURE;
+@@ -1278,6 +1296,8 @@ int PS4_SYSV_ABI sceGnmRaiseUserExceptionEvent() {
+ }
+ 
+ int PS4_SYSV_ABI sceGnmRegisterGdsResource() {
++    static std::atomic_flag seen{};
++    if (!seen.test_and_set(std::memory_order_relaxed)) std::printf("Runtime: %s\n", __func__);
+     LOG_TRACE(Lib_GnmDriver, "called");
+     // Not available in retail firmware
+     return ORBIS_GNM_ERROR_FAILURE;
+@@ -1289,6 +1309,8 @@ void PS4_SYSV_ABI sceGnmRegisterGnmLiveCallbackConfig() {
+ }
+ 
+ s32 PS4_SYSV_ABI sceGnmRegisterOwner(void* handle, const char* name) {
++    static std::atomic_flag seen{};
++    if (!seen.test_and_set(std::memory_order_relaxed)) std::printf("Runtime: %s\n", __func__);
+     LOG_TRACE(Lib_GnmDriver, "called");
+     // Not available in retail firmware
+     return ORBIS_GNM_ERROR_FAILURE;
+@@ -1297,6 +1319,8 @@ s32 PS4_SYSV_ABI sceGnmRegisterOwner(void* handle, const char* name) {
+ s32 PS4_SYSV_ABI sceGnmRegisterResource(void* res_handle, void* owner_handle, const void* addr,
+                                         size_t size, const char* name, int res_type,
+                                         u64 user_data) {
++    static std::atomic_flag seen{};
++    if (!seen.test_and_set(std::memory_order_relaxed)) std::printf("Runtime: %s\n", __func__);
+     LOG_TRACE(Lib_GnmDriver, "called");
+     // Not available in retail firmware
+     return ORBIS_GNM_ERROR_FAILURE;
+@@ -1766,12 +1790,16 @@ s32 PS4_SYSV_ABI sceGnmSetPsShader350(u32* cmdbuf, u32 size, const u32* ps_regs)
+ }
+ 
+ int PS4_SYSV_ABI sceGnmSetResourceRegistrationUserMemory() {
++    static std::atomic_flag seen{};
++    if (!seen.test_and_set(std::memory_order_relaxed)) std::printf("Runtime: %s\n", __func__);
+     LOG_TRACE(Lib_GnmDriver, "called");
+     // Not available in retail firmware
+     return ORBIS_GNM_ERROR_FAILURE;
+ }
+ 
+ int PS4_SYSV_ABI sceGnmSetResourceUserData() {
++    static std::atomic_flag seen{};
++    if (!seen.test_and_set(std::memory_order_relaxed)) std::printf("Runtime: %s\n", __func__);
+     LOG_TRACE(Lib_GnmDriver, "called");
+     // Not available in retail firmware
+     return ORBIS_GNM_ERROR_FAILURE;
+@@ -2399,18 +2427,24 @@ int PS4_SYSV_ABI sceGnmUnmapComputeQueue(u32 vqid) {
+ }
+ 
+ int PS4_SYSV_ABI sceGnmUnregisterAllResourcesForOwner() {
++    static std::atomic_flag seen{};
++    if (!seen.test_and_set(std::memory_order_relaxed)) std::printf("Runtime: %s\n", __func__);
+     LOG_TRACE(Lib_GnmDriver, "called");
+     // Not available in retail firmware
+     return ORBIS_GNM_ERROR_FAILURE;
+ }
+ 
+ int PS4_SYSV_ABI sceGnmUnregisterOwnerAndResources() {
++    static std::atomic_flag seen{};
++    if (!seen.test_and_set(std::memory_order_relaxed)) std::printf("Runtime: %s\n", __func__);
+     LOG_TRACE(Lib_GnmDriver, "called");
+     // Not available in retail firmware
+     return ORBIS_GNM_ERROR_FAILURE;
+ }
+ 
+ int PS4_SYSV_ABI sceGnmUnregisterResource() {
++    static std::atomic_flag seen{};
++    if (!seen.test_and_set(std::memory_order_relaxed)) std::printf("Runtime: %s\n", __func__);
+     LOG_TRACE(Lib_GnmDriver, "called");
+     // Not available in retail firmware
+     return ORBIS_GNM_ERROR_FAILURE;
+diff --git a/gpu/shadps4/core/libraries/kernel/equeue.cpp b/gpu/shadps4/core/libraries/kernel/equeue.cpp
+index 86e61ac..78c7ea8 100644
+--- a/gpu/shadps4/core/libraries/kernel/equeue.cpp
++++ b/gpu/shadps4/core/libraries/kernel/equeue.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include "bbport_waitstats.h"
+ #include <atomic>
++#include <cstdio>
+ #include <mutex>
+ #include <shared_mutex>
+ #include <unordered_map>
+@@ -605,6 +606,8 @@ int PS4_SYSV_ABI sceKernelDeleteTimerEvent(OrbisKernelEqueue eq, int id) {
+ }
+ 
+ int PS4_SYSV_ABI sceKernelAddUserEvent(OrbisKernelEqueue eq, int id) {
++    static std::atomic_flag seen{};
++    if (!seen.test_and_set(std::memory_order_relaxed)) std::printf("Runtime: %s\n", __func__);
+     if (!kqueues.contains(eq)) {
+         return ORBIS_KERNEL_ERROR_EBADF;
+     }
+@@ -637,6 +640,8 @@ int PS4_SYSV_ABI sceKernelAddUserEventEdge(OrbisKernelEqueue eq, int id) {
+ }
+ 
+ void* PS4_SYSV_ABI sceKernelGetEventUserData(const OrbisKernelEvent* ev) {
++    static std::atomic_flag seen{};
++    if (!seen.test_and_set(std::memory_order_relaxed)) std::printf("Runtime: %s\n", __func__);
+     ASSERT(ev);
+     return ev->udata;
+ }
+@@ -646,6 +651,8 @@ u64 PS4_SYSV_ABI sceKernelGetEventId(const OrbisKernelEvent* ev) {
+ }
+ 
+ int PS4_SYSV_ABI sceKernelTriggerUserEvent(OrbisKernelEqueue eq, int id, void* udata) {
++    static std::atomic_flag seen{};
++    if (!seen.test_and_set(std::memory_order_relaxed)) std::printf("Runtime: %s\n", __func__);
+     if (!kqueues.contains(eq)) {
+         return ORBIS_KERNEL_ERROR_EBADF;
+     }
+@@ -657,6 +664,8 @@ int PS4_SYSV_ABI sceKernelTriggerUserEvent(OrbisKernelEqueue eq, int id, void* u
+ }
+ 
+ int PS4_SYSV_ABI sceKernelDeleteUserEvent(OrbisKernelEqueue eq, int id) {
++    static std::atomic_flag seen{};
++    if (!seen.test_and_set(std::memory_order_relaxed)) std::printf("Runtime: %s\n", __func__);
+     if (!kqueues.contains(eq)) {
+         return ORBIS_KERNEL_ERROR_EBADF;
+     }
+diff --git a/gpu/shadps4/shader_recompiler/backend/spirv/emit_spirv_atomic.cpp b/gpu/shadps4/shader_recompiler/backend/spirv/emit_spirv_atomic.cpp
+index b2938a3..4f6b150 100644
+--- a/gpu/shadps4/shader_recompiler/backend/spirv/emit_spirv_atomic.cpp
++++ b/gpu/shadps4/shader_recompiler/backend/spirv/emit_spirv_atomic.cpp
+@@ -256,7 +256,7 @@ Id EmitSharedAtomicDec64(EmitContext& ctx, Id offset) {
+ // assumes about the addend. On for that shader in Show 23 (BB_SHOW23_ATOMIC_CAS=0 turns it
+ // off).
+ static bool AtomicAddAsCas(u64 pgm_hash) {
+-    return Show23Gfx::AtomicCas() && u32(pgm_hash) == Show23Gfx::SurfaceShader;
++    return Show23Gfx::AtomicCas() && Show23Gfx::IsSurfaceShader(u32(pgm_hash));
+ }
+ 
+ Id EmitBufferAtomicIAdd32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value) {
+diff --git a/gpu/shadps4/shader_recompiler/runtime_info.h b/gpu/shadps4/shader_recompiler/runtime_info.h
+index 7857449..c8424bd 100644
+--- a/gpu/shadps4/shader_recompiler/runtime_info.h
++++ b/gpu/shadps4/shader_recompiler/runtime_info.h
+@@ -278,9 +278,17 @@ struct HwComputeRuntimeInfo {
+ // Show 23's ambient probe writes one LDS record per cube texel, then invocation zero
+ // reduces all six faces. Only this known reduction can schedule face zero last.
+ inline constexpr u64 CubeProbeReductionHash = 0xe5a9a36c;
++// MLB The Show 20 (CUSA17357): the same reduction (16x16x6 workgroup, one 16-byte LDS record per
++// texel, one barrier, one invocation reduces and stores); as one Vulkan workgroup it is 1536
++// invocations and the device is lost at the first lineup intro.
++inline constexpr u64 Show20CubeProbeReductionHash = 0xff967f5f548c251full;
++
++inline constexpr bool IsCubeProbeReduction(u64 hash) {
++    return hash == CubeProbeReductionHash || hash == Show20CubeProbeReductionHash;
++}
+ 
+ inline bool FoldCubeProbe(u64 hash, const HwComputeRuntimeInfo& cs) {
+-    return hash == CubeProbeReductionHash && !cs.indirect &&
++    return IsCubeProbeReduction(hash) && !cs.indirect &&
+            cs.workgroup_size == std::array<u32, 3>{16, 16, 6};
+ }
+ 
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_compute_pipeline.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_compute_pipeline.cpp
+index 17e4bd4..0715fdc 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_compute_pipeline.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_compute_pipeline.cpp
+@@ -106,7 +106,7 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
+     SetObjectName(device, *pipeline_layout, "Compute PipelineLayout {}", debug_str);
+ 
+     const vk::ComputePipelineCreateInfo compute_pipeline_ci = {
+-        .flags = info->pgm_hash == Shader::CubeProbeReductionHash
++        .flags = Shader::IsCubeProbeReduction(info->pgm_hash)
+                      ? vk::PipelineCreateFlagBits::eDispatchBase : vk::PipelineCreateFlags{},
+         .stage = shader_ci,
+         .layout = *pipeline_layout,
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp
+index 1f798c1..a1c2175 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp
+@@ -29,6 +29,8 @@ bool g_device_fault_ext = false;
+ // last checkpoints a GPU crash report prints.
+ bool g_gpu_checkpoints = false;
+ VkQueue g_crash_queue = VK_NULL_HANDLE;
++// The device a lost-device report reads its fault and checkpoint data from (vk_platform.h Check).
++VkDevice g_crash_device = VK_NULL_HANDLE;
+ 
+ namespace {
+ 
+@@ -773,6 +775,7 @@ bool Instance::CreateDevice() {
+     graphics_queue = device->getQueue(queue_family_index, 0);
+     present_queue = device->getQueue(queue_family_index, 0);
+     g_crash_queue = graphics_queue;
++    g_crash_device = *device;
+     if (side_queue_family_index != queue_family_index) {
+         side_queue = device->getQueue(side_queue_family_index, 0);
+     } else if (physical_device.getQueueFamilyProperties()[queue_family_index].queueCount > 1) {
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
+index 601475f..951b71d 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
+@@ -31,7 +31,7 @@ static constexpr u32 ShaderBinaryVersion = 16u; // 13: table images; 14: same-of
+ static constexpr u32 ShaderMetaVersion = 8u; // bbport: InfoPersistent::cs_split_eligible
+ static constexpr u32 PipelineKeyVersion = 6u; // bbport: Info layout (cs_split_eligible)
+ static constexpr u32 BinaryVersionFor(u64 hash) {
+-    return hash == Shader::CubeProbeReductionHash ? (ShaderBinaryVersion | 0x80000000u)
++    return Shader::IsCubeProbeReduction(hash) ? (ShaderBinaryVersion | 0x80000000u)
+                                                   : ShaderBinaryVersion;
+ }
+ /// show23-gfx: Show 23 shaders whose SPIR-V a graphics fix changes carry a flag in their binary
+@@ -50,7 +50,7 @@ static u32 Show23GfxFlags(const Shader::Info& info) {
+         info.hw_stage == Shader::HwStage::Vertex) {
+         flags |= Show23Gfx::CacheXfbFlag; // e0ba17a9: position output declaration
+     }
+-    if (Show23Gfx::AtomicCas() && u32(info.pgm_hash) == Show23Gfx::SurfaceShader) {
++    if (Show23Gfx::AtomicCas() && Show23Gfx::IsSurfaceShader(u32(info.pgm_hash))) {
+         flags |= Show23Gfx::CacheAtomicCasFlag; // cd1d7dec: slot reservation by compare-exchange
+     }
+     return flags;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_platform.h b/gpu/shadps4/video_core/renderer_vulkan/vk_platform.h
+index 47f4680..2d1ba06 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_platform.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_platform.h
+@@ -55,8 +55,13 @@ void SetObjectName(vk::Device device, const HandleType& handle, const char* form
+     SetObjectName(device, handle, debug_name);
+ }
+ 
++void DeviceLostFromCheck();
++
+ template <StringLiteral msg = "">
+ static void Check(vk::Result r) {
++    if (r == vk::Result::eErrorDeviceLost) {
++        DeviceLostFromCheck();
++    }
+     if constexpr (msg.len <= 1) {
+         ASSERT_MSG(r == vk::Result::eSuccess, "vk::Result={}", vk::to_string(r));
+     } else {
+@@ -67,6 +72,9 @@ static void Check(vk::Result r) {
+ 
+ template <StringLiteral msg = "", typename T>
+ static T Check(vk::ResultValue<T> r) {
++    if (r.result == vk::Result::eErrorDeviceLost) {
++        DeviceLostFromCheck();
++    }
+     if constexpr (msg.len <= 1) {
+         ASSERT_MSG(r.result == vk::Result::eSuccess, "vk::Result={}", vk::to_string(r.result));
+     } else {
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 538d8ab..61313c6 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -2638,7 +2638,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
+     bool surface_fix = false;
+     vk::Buffer surface_args_src{};
+     u64 surface_args_offset = 0;
+-    if (Show23Gfx::SurfaceZero() && u32(cs.pgm_hash) == Show23Gfx::SurfaceShader &&
++    if (Show23Gfx::SurfaceZero() && Show23Gfx::IsSurfaceShader(u32(cs.pgm_hash)) &&
+         cs.buffers.size() >= 7) {
+         const auto stream = cs.buffers[6].GetSharp(cs);
+         const auto args = cs.buffers[4].GetSharp(cs);
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_semaphore.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_semaphore.cpp
+index 7d72506..88b626f 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_semaphore.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_semaphore.cpp
+@@ -23,6 +23,7 @@ void (*g_gpu_crash_context)() = nullptr;
+ // bbport: the draws and dispatches the GPU last reached (BB_GPU_CHECKPOINTS=1).
+ void (*g_gpu_checkpoint_report)() = nullptr;
+ extern bool g_device_fault_ext;
++extern VkDevice g_crash_device;
+ } // namespace Vulkan
+ namespace VideoCore {
+ void DumpBuffersNear(u64 address);
+@@ -159,3 +160,13 @@ void Semaphore::Wait(u64 tick) {
+ }
+ 
+ } // namespace Vulkan
++
++namespace Vulkan {
++// bbport: a Vulkan call outside the submit and wait paths returned "device lost"
++// (vk_platform.h Check): report it the same way when the device is known.
++void DeviceLostFromCheck() {
++    if (g_crash_device != VK_NULL_HANDLE) {
++        DeviceLost(vk::Device(g_crash_device));
++    }
++}
++} // namespace Vulkan
+diff --git a/gpu/shim/core/show23_gfx.h b/gpu/shim/core/show23_gfx.h
+index fb93a17..5cea076 100644
+--- a/gpu/shim/core/show23_gfx.h
++++ b/gpu/shim/core/show23_gfx.h
+@@ -1,8 +1,10 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ // show23-gfx: graphics fixes for MLB The Show 23 (CUSA35521), ported from the show23-pc emulator
+ // fork (commits 0bded361, e6129e40, e0ba17a9). Everything here is off unless the title id given
+-// to bbgpu_init is CUSA35521, so Show 24 and other titles keep their behaviour. Configure runs
+-// once, before the Vulkan device exists and before any shader is compiled.
++// to bbgpu_init is CUSA35521 or CUSA17357 (MLB The Show 20, which has the same 8,160-face cube
++// array and the same surface compute pattern, but no 1088-entry texture tables), so Show 24 and
++// other titles keep their behaviour. Configure runs once, before the Vulkan device exists and
++// before any shader is compiled.
+ //
+ // Per-fix switches (environment, default on for Show 23):
+ //   BB_SHOW23_GFX=0          all of them off
+@@ -18,7 +20,8 @@
+ 
+ namespace Show23Gfx {
+ 
+-inline bool g_title{};          // the title is CUSA35521 and BB_SHOW23_GFX is not 0
++inline bool g_title{};          // the title is CUSA35521 or CUSA17357 and BB_SHOW23_GFX is not 0
++inline bool g_show20{};         // the title is CUSA17357
+ inline bool g_deep_arrays{};    // 0bded361
+ inline bool g_large_tables{};   // e6129e40 (1088-entry tables bounded by the table's V#)
+ inline bool g_xfb_requested{};  // e0ba17a9, before the device was asked
+@@ -48,22 +51,29 @@ inline bool EnvOff(const char* name) {
+ }
+ 
+ inline void Configure(const char* serial) {
+-    g_title = serial && std::strcmp(serial, "CUSA35521") == 0 && !EnvOff("BB_SHOW23_GFX");
++    g_show20 = serial && std::strcmp(serial, "CUSA17357") == 0;
++    g_title = serial && (std::strcmp(serial, "CUSA35521") == 0 || g_show20) &&
++              !EnvOff("BB_SHOW23_GFX");
+     g_deep_arrays = g_title && !EnvOff("BB_SHOW23_DEEP_ARRAYS");
+-    g_large_tables = g_title && !EnvOff("BB_SHOW23_TABLE1088");
++    g_large_tables = g_title && !g_show20 && !EnvOff("BB_SHOW23_TABLE1088");
+     g_xfb_requested = g_title && !EnvOff("BB_SHOW23_XFB");
+     g_surface_zero = g_title && !EnvOff("BB_SHOW23_SURFACE_ZERO");
+     g_atomic_cas = g_title && !EnvOff("BB_SHOW23_ATOMIC_CAS");
+     if (g_title) {
+-        std::printf("Show 23 graphics: deep arrays %s, texture tables %s, position declaration %s, "
++        std::printf("%s graphics: deep arrays %s, texture tables %s, position declaration %s, "
+                     "surface stream zeroing %s\n",
+-                    g_deep_arrays ? "as volumes" : "off", g_large_tables ? "1088 entries" : "off",
++                    g_show20 ? "Show 20" : "Show 23", g_deep_arrays ? "as volumes" : "off", g_large_tables ? "1088 entries" : "off",
+                     g_xfb_requested ? "requested" : "off", g_surface_zero ? "on" : "off");
+     }
+ }
+ 
+ /// The marching-cubes compute shader whose vertex stream is zeroed (see g_surface_zero).
+ inline constexpr u32 SurfaceShader = 0xcd1d7dec;
++/// Show 20 has two variants with the same atomic add / unsigned minimum sequence (both shader
++/// banks of VOXELPOPULICOMPUTE): 3d898518 and e9933429.
++inline bool IsSurfaceShader(u32 hash) {
++    return g_show20 ? (hash == 0x3d898518u || hash == 0xe9933429u) : hash == SurfaceShader;
++}
+ inline bool SurfaceZero() {
+     return g_surface_zero;
+ }
+diff --git a/scripts/link_modules.py b/scripts/link_modules.py
+index 373b1f3..b463d3d 100644
+--- a/scripts/link_modules.py
++++ b/scripts/link_modules.py
+@@ -22,6 +22,8 @@ DEFAULT_MODULES = ('libc.prx', 'libSceFios2.prx')
+ # Game modules shipped outside sce_module that the eboot needs at start (DT_NEEDED), linked after
+ # the system ones when the game has them (MLB The Show: PS4/ffmpeg.prx).
+ GAME_MODULES = ('PS4/ffmpeg.prx',)
++# Guest handles returned by sceKernelLoadStartModule in runtime_mlb.c.
++DLSYM_HANDLES = {'PS4/ffmpeg.prx': 0x10, 'libc.prx': 0x11, 'libSceFios2.prx': 0x12}
+ 
+ 
+ def module_path(game, name):
+@@ -159,6 +161,7 @@ def link(game, out, module_names=DEFAULT_MODULES, exe='eboot.bin'):
+         return identities[key]
+ 
+     exports, by_nid = {}, collections.defaultdict(list)
++    dlsym_exports = []
+     table = []
+     base = (size + 65535) & ~65535
+     fs_patched = patch_fs_loads(image, main['ph'], 0)
+@@ -225,6 +228,8 @@ def link(game, out, module_names=DEFAULT_MODULES, exe='eboot.bin'):
+                 entry_value = (base + s['value'], 2 if s['type'] == 1 else 1, filename)
+                 exports[s['identity']] = entry_value
+                 by_nid[(s['identity'][0], s['identity'][1][0])].append(entry_value)
++                if filename in DLSYM_HANDLES:
++                    dlsym_exports.append((base + s['value'], DLSYM_HANDLES[filename], s['identity'][0]))
+                 count += 1
+         fs_patched += patch_fs_loads(image, m['ph'], base)
+         table.append(dict(file=filename, base=base, size=modsize, init=base + m['tags'].get(12, 0),
+@@ -270,6 +275,10 @@ def link(game, out, module_names=DEFAULT_MODULES, exe='eboot.bin'):
+         for relocation in relocs:
+             f.write(struct.pack('<QQqq', *relocation))
+         f.write(image)
++        if 'LwG8g3niqwA#p#J' in names:
++            f.write(struct.pack('<8sQ', b'BBDLSYM1', len(dlsym_exports)))
++            for address, handle, symbol_nid in dlsym_exports:
++                f.write(struct.pack('<QI12s', address, handle, symbol_nid.encode('ascii')))
+     report = dict(modules=[{k: (hex(v) if k in ('base', 'init', 'tls_address') else v) for k, v in t.items()} for t in table],
+                   bindings=len(bindings), imports=len(names), fs_loads_patched=fs_patched,
+                   main_tls=dict(zip(('vaddr', 'filesz', 'memsz', 'align'), main_tls_values)),
+diff --git a/src/import_names.inc b/src/import_names.inc
+index 4307806..8ca680a 100644
+--- a/src/import_names.inc
++++ b/src/import_names.inc
+@@ -1329,3 +1329,87 @@
+ {"yb2cRhagD1I#B#C","sceGnmDrawInitDefaultHardwareState350"},
+ {"ytQULN-nhL4#I#J","pthread_rwlock_init"},
+ {"zF8-CRvRXnM#F#G","sceFiosFileGetSizeSync"},
++{"+G+UsJpeXPc#K#L","sceHttpGetCookie"},
++{"+KDWny9Y-6k#libSceContentExport","sceContentExportTerm"},
++{"-431A-YBAks#q#q","llrint"},
++{"0GnN4QCgIfs#libSceContentExport","sceContentExportInit2"},
++{"0uAUs3hYuG4#q#q","ctime"},
++{"3vyRmRU3CL8#libSceGameCustomDataDialog","sceGameCustomDataDialogClose"},
++{"4055yaUg3EY#G#H","sceAudioOutMasteringSetParam"},
++{"4Mv9OXypBG8#B#C","sceGnmFindResourcesPublic"},
++{"4PKnYXOhcx4#B#C","sceGnmGetResourceBaseAddressAndSizeInBytes"},
++{"5Mn7TYwpl30#W#X","sceNpWebApiDeleteHandle"},
++{"6IMbpR7nTzA#B#C","sceGnmQueryResourceRegistrationUserMemoryRequirements"},
++{"79M-JqvvGo0#W#X","sceNpWebApiCreateHandle"},
++{"8OCexW9qJgQ#libSceJson2","_ZNK3sce4Json6String6substrEmm"},
++{"94dk1V7XfYw#q#q","_ZNSt13runtime_errorD0Ev"},
++{"9KUZFjI1IxA#libSceJson2","_ZN3sce4Json6StringC1EPKc"},
++{"9Mv61HaMhfA#B#C","sceGnmRegisterGdsResource"},
++{"BohEAQ7DlUE#Y#Z","sceAudioInGetSilentState"},
++{"DIxvoy7Ngvk#libSceJson2","_ZNK3sce4Json5Value10getIntegerEv"},
++{"F27xQUBtNdU#q#q","_ZNKSt8ios_base7failure8_DoraiseEv"},
++{"FCygF4Ec4so#libSceContentExport","sceContentExportStart"},
++{"G5AwzWnHxks#V#W","sceSystemServiceLaunchTournamentList"},
++{"HwEtHFCpU5U#libSceGameCustomDataDialog","sceGameCustomDataDialogTerminate"},
++{"K3BKBBYKUSE#B#C","sceGnmSetResourceUserData"},
++{"KHvkPQJDMLk#f#g","sceVideoRecordingClose"},
++{"Kh6bS2HQKbo#K#L","sceHttpSetCookieRecvCallback"},
++{"KjNeZ-29ysQ#W#X","sceNpWebApiSendRequest2"},
++{"KswxLxk4c1Y#R#S","sceNpRegisterGamePresenceCallbackA"},
++{"M2BUB+DNEGE#W#X","sceNpWebApiCreateExtdPushEventFilter"},
++{"O0S96YnD04U#B#C","sceGnmGetResourceName"},
++{"OOFxrMY+mfI#f#g","sceVideoRecordingStop"},
++{"OWCJUmrWH1g#libSceContentExport","sceContentExportFromFile"},
++{"PkdLsRA4ON0#libSceGameCustomDataDialog","sceGameCustomDataDialogUpdateStatus"},
++{"PqCY25FMzPs#W#X","sceNpWebApiUnregisterExtdPushEventCallback"},
++{"QHFJB2F0p3k#libSceGameCustomDataDialog","sceGameCustomDataDialogOpenA"},
++{"QJjPjlmPAL0#B#C","sceGnmGetOwnerName"},
++{"RVWtUgoif5o#G#H","sceAudioOutMasteringTerm"},
++{"UBv7FkVfzcQ#B#C","sceGnmGetResourceShaderGuid"},
++{"UoBuWAhKk7U#B#C","sceGnmGetResourceUserData"},
++{"VOKOgR7L-2Y#q#q","lrint"},
++{"VbFjEs--uiA#libSceJson2","_ZNK3sce4Json6StringeqEPKc"},
++{"WAzWTZm1H+I#O#P","sceSaveDataTransferringMount"},
++{"XNUoD2B9a6A#K#L","sceHttpSetCookieEnabled"},
++{"YN878uKRBbE#p#J","sceKernelMemoryPoolBatch"},
++{"ZFqKFl23aMc#B#C","sceGnmRegisterOwner"},
++{"aCYPMSUIaP8#K#L","sceHttpGetAllResponseHeaders"},
++{"aJZyCcHxzu4#R#S","sceNpUnregisterGamePresenceCallbackA"},
++{"bF4eWOM5ouo#q#q","_Getpcostate"},
++{"bGYkY6q3bIw#f#g","sceVideoRecordingQueryMemSize2"},
++{"bdqdvIkLPIU#B#C","sceGnmGetResourceType"},
++{"cvRCb7DTAig#e#f","sceGameLiveStreamingLaunchLiveViewerA"},
++{"fZJQzFK4Gv4#f#g","sceVideoRecordingGetStatus"},
++{"fhKwCVVj9nk#B#C","sceGnmUnregisterOwnerAndResources"},
++{"gVNNyxf-1Sg#W#X","sceNpWebApiCheckTimeout"},
++{"h-OifiouBd8#p#J","scePthreadRwlockattrSettype"},
++{"hPTXo3bICzI#K#L","sceHttpParseResponseHeader"},
++{"htyBOoWeS58#K#L","sceHttpsSetSslCallback"},
++{"hzsdjKbFD7g#q#q","_Getpwcostate"},
++{"i2ifZ3fS2fo#p#J","scePthreadRwlockattrDestroy"},
++{"jhXKGQJ4egI#W#X","sceNpWebApiRegisterExtdPushEventCallbackA"},
++{"k8EXkhIP+lM#B#C","sceGnmUnregisterResource"},
++{"nvEwfYAImTs#B#C","sceGnmRegisterResource"},
++{"oK6C1fys3dU#q#q","_Wctob"},
++{"pU-QydtGcGY#p#J","sceKernelMemoryPoolReserve"},
++{"pfaJtb7SQ80#W#X","sceNpWebApiDeleteExtdPushEventFilter"},
++{"q-qhDxP67Hg#B#C","sceGnmSetResourceRegistrationUserMemory"},
++{"qAUXQ9GdWp8#X#Y","sceNpAuthGetAuthorizationCodeA"},
++{"qWcbJkBj1Lg#W#X","sceNpWebApiSetRequestTimeout"},
++{"r+qKw+ueD+Q#G#H","sceAudioOutMasteringGetState"},
++{"rcVv5ivMhY0#q#q","lrintf"},
++{"ruZtIwbCFjk#q#q","_ZTVSt7collateIcE"},
++{"s28dalBwp2g#f#g","sceVideoRecordingOpen2"},
++{"seCvUt91WHY#K#L","sceHttpCookieFlush"},
++{"sn4HNCtNRzY#libSceJson2","_ZNK3sce4Json5Value11getUIntegerEv"},
++{"tWoe9IlGAhs#f#g","sceVideoRecordingStart"},
++{"tb3cZTCl8Ps#libSceContentExport","sceContentExportFinish"},
++{"wLsJlmgEIaI#libSceJson2","_ZN3sce4Json5Value10referValueERKNS0_6StringE"},
++{"wX9wVFaegaM#V#W","sceSystemServiceLaunchEventDetails"},
++{"x7vtyar1sEY#q#q","_ZNSt8ios_base7failureD0Ev"},
++{"xkymWiGdMiI#K#L","sceHttpGetCookieStats"},
++{"xtbb-2f703A#libSceGameCustomDataDialog","sceGameCustomDataDialogInitialize"},
++{"yOfGg-I1ZII#p#J","scePthreadRwlockattrInit"},
++{"yhFCnaz5daw#B#C","sceGnmUnregisterAllResourcesForOwner"},
++{"zTwZdI8AZ5Y#libSceJson2","_ZNK3sce4Json5Value10getBooleanEv"},
++{"zk6c65xoyO0#W#X","sceNpWebApiCreateContextA"},
+diff --git a/src/probe.c b/src/probe.c
+index 1a7095a..9490a32 100644
+--- a/src/probe.c
++++ b/src/probe.c
+@@ -1534,6 +1534,7 @@ int main(int argc, char **argv) {
+         sfo_value(sfo,"TITLE_ID",serial,sizeof(serial),NULL);
+         sfo_value(sfo,"TITLE",title,sizeof(title),NULL);
+         sfo_value(sfo,"APP_VER",version,sizeof(version),NULL);
++        runtime_show20_configure(serial);
+         bbnet_configure(app0,serial,title,version);
+         show23_local_verify(app0,argv[1],serial,version); /* exits unless CUSA35521 1.00 verified */
+     }
+@@ -1685,7 +1686,30 @@ int main(int argc, char **argv) {
+ #ifdef _WIN32
+     red_zone_reserve(image, round_page(size)); /* before bbgpu_init: the driver's allocations may fill its reach */
+ #endif
+-    if (fread(image, 1, size, f) != size || fgetc(f) != EOF) fail("incorrect memory image size");
++    if (fread(image, 1, size, f) != size) fail("incorrect memory image size");
++    int trailer=fgetc(f);
++    if (trailer!=EOF) {
++        char tag[8]={(char)trailer};
++        if (!multi || fread(tag+1,1,7,f)!=7 || memcmp(tag,"BBDLSYM1",8))
++            fail("incorrect memory image size");
++        uint64_t count=read64(f);
++        if (count>32768) fail("too many module exports");
++        _Static_assert(sizeof(RuntimeModuleExport)==24,"linked export layout");
++        RuntimeModuleExport *exports=calloc((size_t)count,sizeof(*exports));
++        if ((count && !exports) || (count && fread(exports,sizeof(*exports),(size_t)count,f)!=count) ||
++            fgetc(f)!=EOF) fail("invalid module export table");
++        for (uint64_t i=0;i<count;++i) {
++            const RuntimeModuleExport *e=&exports[i];
++            const char *alphabet="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-";
++            int in_module=0;
++            for (uint64_t m=0;m<module_count;++m)
++                if (e->offset>=modules[m].base && e->offset-modules[m].base<modules[m].size) in_module=1;
++            if (!in_module || !mapped(segments,ns,e->offset,1) || e->handle<0x10 || e->handle>0x12 ||
++                e->nid[11] || strspn(e->nid,alphabet)!=11) fail("invalid linked export");
++        }
++        if (native_libc) runtime_module_exports(image,exports,(size_t)count);
++        else free(exports);
++    }
+     fclose(f);
+     if (!cpu_only) {
+         char title[128]="Bloodborne", serial[16]="UNKNOWN", sfo[4096];
+diff --git a/src/runtime.c b/src/runtime.c
+index ed555c3..a88324d 100644
+--- a/src/runtime.c
++++ b/src/runtime.c
+@@ -228,6 +228,8 @@ static uintptr_t resolve_exact(const char *name, int is_data) {
+     if (kernel) return kernel;
+     uintptr_t trophy = runtime_trophy_resolve(name);
+     if (trophy) return trophy;
++    uintptr_t show20 = runtime_show20_resolve(name);
++    if (show20) return show20;
+     uintptr_t services = runtime_services_resolve(name);
+     if (services) return services;
+     uintptr_t ajm = runtime_ajm_resolve(name);
+diff --git a/src/runtime.h b/src/runtime.h
+index 74ebc8d..599dcf5 100644
+--- a/src/runtime.h
++++ b/src/runtime.h
+@@ -2,6 +2,7 @@
+ #define BB_RUNTIME_H
+ #include <stdint.h>
+ #include <stddef.h>
++#include <stdio.h>
+ #ifdef _WIN32
+ #include "compat_win.h"
+ /* No signals on Windows: the exception handler resumes the thread in bb_longjmp
+@@ -83,6 +84,17 @@ uintptr_t runtime_audio_resolve(const char *name);
+ void *runtime_audio_function(const char *symbol);
+ /* MLB The Show 24: libraries and kernel functions the Uncharted runtime did not need (runtime_mlb.c). */
+ uintptr_t runtime_mlb_resolve(const char *name);
++uintptr_t runtime_show20_resolve(const char *name);
++void runtime_show20_configure(const char *serial);
++int runtime_show20_enabled(void);
++typedef struct { uint64_t offset; uint32_t handle; char nid[12]; } RuntimeModuleExport;
++void runtime_module_exports(const void *image, const RuntimeModuleExport *exports, size_t count);
++/* Imports used by MLB The Show 20, including functions shared with the base runtime. */
++#define SHOW20_ONCE(symbol) do { \
++    static int seen; \
++    if (runtime_show20_enabled() && !__atomic_exchange_n(&seen,1,__ATOMIC_RELAXED)) \
++        printf("Runtime: %s\n",symbol); \
++} while (0)
+ /* libScePngDec, libSceJpegDec (runtime_imagedec.c). */
+ uintptr_t runtime_imagedec_resolve(const char *name);
+ void runtime_audio_report(void);
+diff --git a/src/runtime_audio.c b/src/runtime_audio.c
+index 36ea42e..cacfd0d 100644
+--- a/src/runtime_audio.c
++++ b/src/runtime_audio.c
+@@ -271,6 +271,7 @@ static ABI int32_t audio_output(int32_t handle, const void *data) { return outpu
+ static ABI int32_t audio_queue(int32_t handle, const void *data) { return output_port(handle,data,0); }
+ typedef struct { int32_t handle; const void *data; } OutputParam;
+ static ABI int32_t audio_outputs(const OutputParam *params, uint32_t count) {
++    SHOW20_ONCE("sceAudioOutOutputs");
+     if (!params) return ERR_INVALID_POINTER;
+     if (!count || count>PORTS) return ERR_PORT_FULL;
+     int32_t result=0;
+@@ -280,6 +281,7 @@ static ABI int32_t audio_outputs(const OutputParam *params, uint32_t count) {
+     return result;
+ }
+ static ABI int32_t audio_volume(int32_t handle, int32_t flags, const int32_t *volume) {
++    SHOW20_ONCE("sceAudioOutSetVolume");
+     int32_t error=0;
+     pthread_mutex_lock(&table_lock);
+     Port *p=port_of(handle,&error);
+@@ -320,7 +322,32 @@ static ABI int32_t audio_last_time(int32_t handle, uint64_t *time) {
+     *time=p->last_output_us; return 0;
+ }
+ 
++/* The SDL sink has no console mastering processor or microphone ports. */
++static ABI int32_t mastering_init(uint32_t flags) {
++    SHOW20_ONCE("sceAudioOutMasteringInit");
++    return flags ? (int32_t)0x80260201 : 0;
++}
++static ABI int32_t mastering_state(void) {
++    SHOW20_ONCE("sceAudioOutMasteringGetState");
++    return 0;
++}
++static ABI int32_t mastering_param(const void *param, uint32_t flags) {
++    SHOW20_ONCE("sceAudioOutMasteringSetParam");
++    if (!param || flags) return (int32_t)0x80260201;
++    return (int32_t)0x80260203;
++}
++static ABI int32_t mastering_term(void) {
++    SHOW20_ONCE("sceAudioOutMasteringTerm");
++    return (int32_t)0x80260203;
++}
++static ABI int32_t audio_in_silent(int32_t handle) {
++    SHOW20_ONCE("sceAudioInGetSilentState");
++    return (int32_t)(handle<=0 ? 0x80260101 : 0x80260109);
++}
++
+ static const RuntimeExport exports[]={
++    {"sceAudioOutMasteringGetState",mastering_state}, {"sceAudioOutMasteringSetParam",mastering_param},
++    {"sceAudioOutMasteringTerm",mastering_term}, {"sceAudioInGetSilentState",audio_in_silent},
+     {"sceAudioOutInit",audio_init}, {"sceAudioOutOpen",audio_open}, {"sceAudioOutClose",audio_close},
+     {"sceAudioOutOutput",audio_output}, {"sceAudioOutOutputs",audio_outputs},
+     {"sceAudioOutSetVolume",audio_volume}, {"sceAudioOutGetPortState",audio_state},
+@@ -333,5 +360,8 @@ void *runtime_audio_function(const char *symbol) {
+         if (!strcmp(symbol,exports[i].name)) return exports[i].function;
+     return NULL;
+ }
+-uintptr_t runtime_audio_resolve(const char *name) { return RUNTIME_LOOKUP(exports,name); }
++uintptr_t runtime_audio_resolve(const char *name) {
++    if (runtime_show20_enabled() && !strcmp(name,"xX4RLegarbg#G#H")) return (uintptr_t)mastering_init;
++    return RUNTIME_LOOKUP(exports,name);
++}
+ void runtime_audio_report(void) { printf("Runtime: audio ports opened=%zu, buffers output=%zu\n",ports_opened,buffers_out); }
+diff --git a/src/runtime_file.c b/src/runtime_file.c
+index 68b30a9..69ec174 100644
+--- a/src/runtime_file.c
++++ b/src/runtime_file.c
+@@ -574,7 +574,11 @@ PAIR(ftruncate,(int fd,int64_t l),(fd,l))
+ PAIR(truncate,(const char *p,int64_t l),(p,l))
+ PAIR(fsync,(int fd),(fd))
+ static ABI int64_t posix_access(const char *p,int m) { return posix(do_access(p,m)); }
+-static ABI int64_t sce_mkdir(const char *p,int m) { return sce(path_op(p,0,m)); }
++static ABI int64_t guest_close(int fd) {
++    SHOW20_ONCE("close");
++    return posix_close(fd);
++}
++static ABI int64_t sce_mkdir(const char *p,int m) { SHOW20_ONCE("sceKernelMkdir"); return sce(path_op(p,0,m)); }
+ static ABI int64_t posix_mkdir(const char *p,int m) { return posix(path_op(p,0,m)); }
+ static ABI int64_t sce_rmdir(const char *p) { return sce(path_op(p,1,0)); }
+ static ABI int64_t posix_rmdir(const char *p) { return posix(path_op(p,1,0)); }
+@@ -629,7 +633,7 @@ static const RuntimeExport exports[]={
+     {"sceKernelLwfsSetAttribute",lwfs_ok}, {"sceKernelLwfsWrite",lwfs_write},
+     {"sceKernelLwfsLseek",lwfs_lseek},
+     {"sceKernelOpen",sce_open}, {"open",posix_open}, {"_open",posix_open},
+-    {"sceKernelClose",sce_close}, {"close",posix_close}, {"_close",posix_close},
++    {"sceKernelClose",sce_close}, {"close",guest_close}, {"_close",posix_close},
+     {"sceKernelRead",sce_read}, {"read",posix_read}, {"_read",posix_read},
+     {"sceKernelPread",sce_pread}, {"pread",posix_pread},
+     {"sceKernelWrite",sce_write}, {"write",posix_write}, {"_write",posix_write},
+diff --git a/src/runtime_memory.c b/src/runtime_memory.c
+index a120d29..fd82a0f 100644
+--- a/src/runtime_memory.c
++++ b/src/runtime_memory.c
+@@ -61,8 +61,9 @@ static uintptr_t user_max_value(void) {
+ #define NO_SPACE ((int32_t)UINT32_C(0x80020023))
+ #define MAP_FIXED_FLAG 0x10
+ #define MAP_NO_OVERWRITE 0x80
+-enum { KIND_RESERVED=1, KIND_DIRECT, KIND_FLEXIBLE };
+-typedef struct { uint64_t start, size; int type, used; } Block;
++enum { KIND_RESERVED=1, KIND_DIRECT, KIND_FLEXIBLE, KIND_POOL_RESERVED, KIND_POOLED };
++static int is_reserved(int kind) { return kind==KIND_RESERVED || kind==KIND_POOL_RESERVED; }
++typedef struct { uint64_t start, size; int type, used, pooled; } Block;
+ typedef struct { uintptr_t start, end; int kind, prot, type; uint64_t phys; } Vma;
+ typedef struct {
+     uintptr_t start, end; uint64_t offset; int32_t protection, memory_type;
+@@ -398,13 +399,17 @@ static size_t vma_index(uintptr_t a) { /* first VMA with end > a */
+     while (lo<hi) { size_t mid=(lo+hi)/2; if (vmas[mid].end<=a) lo=mid+1; else hi=mid; }
+     return lo;
+ }
++static int vma_reserve(size_t needed) {
++    if (needed<=vma_capacity) return 0;
++    size_t capacity=vma_capacity ? vma_capacity*2 : 256;
++    if (capacity<needed) capacity=needed;
++    Vma *next=realloc(vmas,capacity*sizeof(*vmas));
++    if (!next) return -1;
++    vmas=next; vma_capacity=capacity;
++    return 0;
++}
+ static int vma_insert(size_t at, Vma v) {
+-    if (vma_count==vma_capacity) {
+-        size_t capacity=vma_capacity ? vma_capacity*2 : 256;
+-        Vma *next=realloc(vmas,capacity*sizeof(*vmas));
+-        if (!next) return -1;
+-        vmas=next; vma_capacity=capacity;
+-    }
++    if (vma_reserve(vma_count+1)) return -1;
+     memmove(vmas+at+1,vmas+at,(vma_count-at)*sizeof(*vmas));
+     vmas[at]=v; ++vma_count; return 0;
+ }
+@@ -418,7 +423,7 @@ static int split_at(uintptr_t a) {
+     right.start=a;
+     /* Direct and flexible mappings both sit on the backing pool at a byte offset: the right half
+      * continues from where the left half stops (write_backing and drop_range read phys). */
+-    if (right.kind==KIND_DIRECT || right.kind==KIND_FLEXIBLE) right.phys+=a-vmas[i].start;
++    if (right.kind==KIND_DIRECT || right.kind==KIND_FLEXIBLE || right.kind==KIND_POOLED) right.phys+=a-vmas[i].start;
+     vmas[i].end=a;
+     return vma_insert(i+1,right);
+ }
+@@ -430,14 +435,14 @@ static size_t carve(uintptr_t start, uintptr_t end, int *error) {
+ static int covered(uintptr_t start, uintptr_t end, int allow_reserved) {
+     size_t i=vma_index(start); uintptr_t at=start;
+     for (; at<end; ++i) {
+-        if (i==vma_count || vmas[i].start>at || (!allow_reserved && vmas[i].kind==KIND_RESERVED)) return 0;
++        if (i==vma_count || vmas[i].start>at || (!allow_reserved && is_reserved(vmas[i].kind))) return 0;
+         at=vmas[i].end;
+     }
+     return 1;
+ }
+ static int overlaps(uintptr_t start, uintptr_t end, int ignore_reserved) {
+     for (size_t i=vma_index(start); i<vma_count && vmas[i].start<end; ++i)
+-        if (!ignore_reserved || vmas[i].kind!=KIND_RESERVED) return 1;
++        if (!ignore_reserved || !is_reserved(vmas[i].kind)) return 1;
+     return 0;
+ }
+ /* First-fit search in the PS4 user range, starting from the hint. */
+@@ -485,12 +490,12 @@ static int32_t place(void **inout, uint64_t size, int prot, int flags, uint64_t
+         if (!address && !(uintptr_t)*inout) address=find_free(USER_MIN,size,alignment);
+         if (!address) return NO_MEMORY;
+     }
+-    if (host_map(address,size,host_prot(prot),kind==KIND_RESERVED,phys)) return NO_MEMORY;
++    if (host_map(address,size,host_prot(prot),is_reserved(kind),phys)) return NO_MEMORY;
+     void *mapped=(void *)address;
+     drop_range(address,address+size);
+     if (vma_insert(vma_index(address),(Vma){address,address+size,kind,prot,type,phys})) return NO_MEMORY;
+     if (kind==KIND_FLEXIBLE) flexible_bytes+=size;
+-    if (kind!=KIND_RESERVED) queue_hook(HOOK_MAP,address,size);
++    if (!is_reserved(kind)) queue_hook(HOOK_MAP,address,size);
+     *inout=mapped;
+     return 0;
+ }
+@@ -511,8 +516,8 @@ static int direct_range_allocated(uint64_t phys, uint64_t size) {
+ }
+ 
+ static ABI uint64_t direct_size(void) { return POOL_SIZE; }
+-static ABI int32_t direct_allocate(int64_t low, int64_t high, uint64_t size,
+-                                  uint64_t alignment, int type, int64_t *out) {
++static int32_t allocate_direct(int64_t low, int64_t high, uint64_t size,
++                               uint64_t alignment, int type, int64_t *out, int pooled) {
+     if (!alignment) alignment = PAGE;
+     if (!out || low < 0 || high < 0 || !size || size % PAGE || !valid_alignment(alignment) || type < 0 || type > 10)
+         return INVALID;
+@@ -538,14 +543,19 @@ static ABI int32_t direct_allocate(int64_t low, int64_t high, uint64_t size,
+         if (!overlap) break;
+     }
+     /* Claimed before the commit: host_commit may drop the lock while the page file grows. */
+-    blocks[slot] = (Block){start, size, type, 1};
++    blocks[slot] = (Block){start, size, type, 1, 0};
+     if (host_commit(start, size)) { blocks[slot].used = 0; write_unlock(); return NO_MEMORY; }
++    blocks[slot].pooled=pooled;
+     *out = (int64_t)start;
+     ++allocations; live_bytes += size;
+     write_unlock();
+     printf("Runtime: direct allocation offset=0x%" PRIx64 ", size=%" PRIu64 " bytes, type=%d\n", start, size, type);
+     return 0;
+ }
++static ABI int32_t direct_allocate(int64_t low, int64_t high, uint64_t size,
++                                  uint64_t alignment, int type, int64_t *out) {
++    return allocate_direct(low,high,size,alignment,type,out,0);
++}
+ static int32_t map_direct_locked(void **out, uint64_t size, int prot, int flags, int64_t physical, uint64_t alignment) {
+     if (!alignment) alignment=PAGE;
+     if (!out || physical < 0 || (uint64_t)physical % PAGE || !size || size % PAGE || !valid_alignment(alignment) ||
+@@ -581,7 +591,7 @@ static int32_t unmap_locked(uintptr_t start, uint64_t size) {
+     if (start%PAGE || !size) return INVALID;
+     uint64_t end=start+align_up(size,PAGE);
+     for (size_t i=vma_index(start); i<vma_count && vmas[i].start<end; ++i)
+-        if (vmas[i].kind!=KIND_RESERVED) {
++        if (!is_reserved(vmas[i].kind)) {
+             uintptr_t a=vmas[i].start>start ? vmas[i].start : start, b=vmas[i].end<end ? vmas[i].end : end;
+             queue_hook(HOOK_UNMAP,a,b-a);
+         }
+@@ -612,7 +622,7 @@ static ABI int32_t direct_release(uint64_t start, uint64_t size) {
+     for (size_t i=0; i<vma_count;) {
+         Vma v=vmas[i];
+         uint64_t length=v.end-v.start;
+-        if (v.kind==KIND_DIRECT && v.phys<start+size && start<v.phys+length) {
++        if ((v.kind==KIND_DIRECT || v.kind==KIND_POOLED) && v.phys<start+size && start<v.phys+length) {
+             uint64_t a=v.phys>start ? v.phys : start, b=v.phys+length<start+size ? v.phys+length : start+size;
+             unmap_locked(v.start+(a-v.phys),b-a);
+             i=vma_index(v.start);
+@@ -698,13 +708,13 @@ static ABI int32_t kernel_mprotect(const void *address, uint64_t size, int prot)
+ static ABI int32_t query_protection(void *address, void **start, void **end, uint32_t *prot) {
+     read_lock();
+     size_t i=vma_index((uintptr_t)address);
+-    if (i==vma_count || vmas[i].start>(uintptr_t)address || vmas[i].kind==KIND_RESERVED) {
++    if (i==vma_count || vmas[i].start>(uintptr_t)address || is_reserved(vmas[i].kind)) {
+         read_unlock(); return ACCESS;
+     }
+     /* Report the whole contiguous run with identical protection. */
+     size_t first=i, last=i;
+-    while (first && vmas[first-1].end==vmas[first].start && vmas[first-1].kind!=KIND_RESERVED && vmas[first-1].prot==vmas[i].prot) --first;
+-    while (last+1<vma_count && vmas[last+1].start==vmas[last].end && vmas[last+1].kind!=KIND_RESERVED && vmas[last+1].prot==vmas[i].prot) ++last;
++    while (first && vmas[first-1].end==vmas[first].start && !is_reserved(vmas[first-1].kind) && vmas[first-1].prot==vmas[i].prot) --first;
++    while (last+1<vma_count && vmas[last+1].start==vmas[last].end && !is_reserved(vmas[last+1].kind) && vmas[last+1].prot==vmas[i].prot) ++last;
+     if (start) *start=(void *)vmas[first].start;
+     if (end) *end=(void *)vmas[last].end;
+     if (prot) *prot=(uint32_t)vmas[i].prot;
+@@ -722,8 +732,9 @@ static ABI int32_t virtual_query(const void *address, int flags, VirtualQueryInf
+     info->start=v.start; info->end=v.end;
+     info->offset=v.kind==KIND_DIRECT ? v.phys : 0;
+     info->protection=v.prot; info->memory_type=v.type;
+-    info->flags=(v.kind==KIND_FLEXIBLE ? 1u : 0) | (v.kind==KIND_DIRECT ? 2u : 0) | (v.kind!=KIND_RESERVED ? 16u : 0);
+-    strcpy(info->name, v.kind==KIND_RESERVED ? "reserved" : v.kind==KIND_DIRECT ? "direct" : "flexible");
++    info->flags=(v.kind==KIND_FLEXIBLE ? 1u : 0) | (v.kind==KIND_DIRECT ? 2u : 0) |
++                (v.kind==KIND_POOL_RESERVED || v.kind==KIND_POOLED ? 8u : 0) | (!is_reserved(v.kind) ? 16u : 0);
++    strcpy(info->name, is_reserved(v.kind) ? "reserved" : v.kind==KIND_DIRECT ? "direct" : "flexible");
+     __atomic_add_fetch(&queries,1,__ATOMIC_RELAXED);
+     read_unlock();
+     return 0;
+@@ -781,9 +792,166 @@ static ABI int32_t kernel_mmap(void *address, uint64_t size, int prot, int flags
+ }
+ /* Memory pools (MLB The Show 24 imports only the expansion): the pool's backing is direct memory. */
+ static ABI int32_t pool_expand(int64_t low, int64_t high, uint64_t size, uint64_t alignment, int64_t *out) {
+-    return direct_allocate(low, high, size, alignment, 0, out);
++    int pooled=runtime_show20_enabled();
++    if (pooled && !alignment) alignment=UINT64_C(0x10000);
++    return allocate_direct(low,high,size,alignment,0,out,pooled);
++}
++
++#define POOL_RESERVE_PAGE UINT64_C(0x200000)
++#define POOL_COMMIT_PAGE UINT64_C(0x10000)
++typedef struct {
++    uint32_t opcode, flags;
++    void *address;
++    uint64_t size;
++    uint8_t prot, type;
++    uint8_t reserved[6];
++} PoolBatchEntry;
++_Static_assert(sizeof(PoolBatchEntry)==32,"PS4 memory pool batch entry layout");
++
++static ABI int32_t pool_reserve(void *hint, uint64_t size, uint64_t alignment, int flags, void **out) {
++    SHOW20_ONCE("sceKernelMemoryPoolReserve");
++    if (!alignment) alignment=POOL_RESERVE_PAGE;
++    uintptr_t start=(uintptr_t)hint;
++    if (!out || !size || size%POOL_RESERVE_PAGE || !valid_alignment(alignment) ||
++        size>USER_MAX-USER_MIN || start>=USER_MAX)
++        return INVALID;
++    if (flags&~(MAP_FIXED_FLAG|MAP_NO_OVERWRITE)) {
++        fprintf(stderr,"Runtime: sceKernelMemoryPoolReserve: invalid flags %#x\n",(unsigned)flags);
++        return INVALID;
++    }
++    if ((flags&MAP_FIXED_FLAG) && (start<USER_MIN || start>USER_MAX-size || start%alignment))
++        return INVALID;
++    write_lock();
++    int32_t result=NO_MEMORY;
++    if (!vma_reserve(vma_count+3) && (!(flags&MAP_FIXED_FLAG) || !overlaps(start,start+size,0))) {
++        result=place(&hint,size,0,flags,alignment,KIND_POOL_RESERVED,0,0);
++        if (!result) *out=hint;
++    }
++    write_unlock();
++    return result;
++}
++
++/* Pool allocations use the physical space supplied by MemoryPoolExpand. */
++static uint64_t pool_free_span(uint64_t *size) {
++    for (size_t b=0;b<LIMIT;++b) {
++        const Block *block=&blocks[b];
++        if (!block->used || !block->pooled) continue;
++        uint64_t start=align_up(block->start,POOL_COMMIT_PAGE);
++        uint64_t end=(block->start+block->size)&~(POOL_COMMIT_PAGE-1);
++        while (start<end) {
++            uint64_t free_end=end, next=start;
++            for (size_t i=0;i<vma_count;++i) {
++                const Vma *v=&vmas[i];
++                if (v->kind!=KIND_POOLED && v->kind!=KIND_DIRECT) continue;
++                uint64_t v_end=v->phys+v->end-v->start;
++                if (v->phys<=start && next<v_end) next=v_end;
++                if (v->phys>start && free_end>v->phys) free_end=v->phys;
++            }
++            if (next==start) {
++                uint64_t room=(free_end-start)&~(POOL_COMMIT_PAGE-1);
++                if (room) {
++                    if (room<*size) *size=room;
++                    return start;
++                }
++                next=free_end;
++            }
++            start=align_up(next,POOL_COMMIT_PAGE);
++        }
++    }
++    return UINT64_MAX;
++}
++
++static int pool_range(uintptr_t start, uint64_t size, int reserved_only) {
++    for (uintptr_t at=start;at<start+size;) {
++        size_t i=vma_index(at);
++        if (i==vma_count || vmas[i].start>at) return 0;
++        if (vmas[i].kind!=KIND_POOL_RESERVED && (reserved_only || vmas[i].kind!=KIND_POOLED)) return 0;
++        at=vmas[i].end;
++    }
++    return 1;
++}
++static int32_t pool_commit_locked(uintptr_t start, uint64_t size, int prot, int type) {
++    if ((prot&~0x33) || type>10 || !pool_range(start,size,1)) return INVALID;
++    if (prot&2) prot|=1;
++    size_t prior_hooks=pending_count;
++    uint64_t done=0;
++    int32_t result=NO_MEMORY;
++    while (done<size) {
++        uint64_t chunk=size-done;
++        uint64_t phys=pool_free_span(&chunk);
++        if (phys==UINT64_MAX || vma_reserve(vma_count+3)) { result=NO_MEMORY; break; }
++        void *at=(void *)(start+done);
++        memset(backing_base+phys,0,chunk);
++        result=place(&at,chunk,prot,MAP_FIXED_FLAG,PAGE,KIND_POOLED,type,phys);
++        if (result) break;
++        done+=chunk;
++    }
++    if (result && done) {
++        /* No part of a failed commit or its notifications escapes the region lock. */
++        void *at=(void *)start;
++        if (place(&at,done,0,MAP_FIXED_FLAG,PAGE,KIND_POOL_RESERVED,0,0)) {
++            fputs("STOP: could not restore failed memory pool commit\n",stderr);
++            exit(21);
++        }
++        pending_count=prior_hooks;
++    }
++    return result;
++}
++static int32_t pool_decommit_locked(uintptr_t start, uint64_t size) {
++    if (!pool_range(start,size,0)) return INVALID;
++    if (vma_reserve(vma_count+3)) return NO_MEMORY;
++    size_t prior_hooks=pending_count;
++    for (size_t i=vma_index(start);i<vma_count && vmas[i].start<start+size;++i)
++        if (vmas[i].kind==KIND_POOLED) {
++            uintptr_t a=vmas[i].start>start ? vmas[i].start : start;
++            uintptr_t b=vmas[i].end<start+size ? vmas[i].end : start+size;
++            queue_hook(HOOK_UNMAP,a,b-a);
++        }
++    void *at=(void *)start;
++    int32_t result=place(&at,size,0,MAP_FIXED_FLAG,PAGE,KIND_POOL_RESERVED,0,0);
++    if (result) pending_count=prior_hooks;
++    return result;
++}
++static ABI int32_t pool_batch(const PoolBatchEntry *entries, int count, int *processed, int flags) {
++    SHOW20_ONCE("sceKernelMemoryPoolBatch");
++    int done=0;
++    int32_t result=INVALID;
++    if (entries && count>=0 && !flags) {
++        write_lock();
++        result=0;
++        for (;done<count;++done) {
++            const PoolBatchEntry *e=&entries[done];
++            uintptr_t start=(uintptr_t)e->address;
++            uint64_t granularity=e->opcode<=2 ? POOL_COMMIT_PAGE : PAGE;
++            if (e->flags || start<USER_MIN || start>=USER_MAX || start%granularity ||
++                !e->size || e->size%granularity || e->size>USER_MAX-start) {
++                result=INVALID;
++                break;
++            }
++            switch (e->opcode) {
++            case 1: result=pool_commit_locked(start,e->size,e->prot,e->type); break;
++            case 2: result=pool_decommit_locked(start,e->size); break;
++            case 3:
++            case 4:
++                if (e->opcode==4 && e->type>10) result=INVALID;
++                else if (vma_reserve(vma_count+2)) result=NO_MEMORY;
++                else result=protect_locked(start,e->size,e->prot,e->opcode==4 ? e->type : -1);
++                break;
++            default: result=INVALID; break;
++            }
++            if (result) break;
++        }
++        write_unlock();
++        flush_hooks();
++    }
++    if (processed) *processed=done;
++    if (result)
++        fprintf(stderr,"Runtime: sceKernelMemoryPoolBatch: flags %#x, processed %d/%d, opcode %u, result %#x\n",
++                (unsigned)flags,done,count,entries && done<count ? entries[done].opcode : 0,(unsigned)result);
++    return result;
+ }
+ static const RuntimeExport exports[]={
++    {"sceKernelMemoryPoolReserve",pool_reserve}, {"sceKernelMemoryPoolBatch",pool_batch},
+     {"sceKernelMemoryPoolExpand",pool_expand}, {"sceKernelMmap",kernel_mmap},
+     {"sceKernelGetDirectMemorySize",direct_size}, {"sceKernelAllocateDirectMemory",direct_allocate},
+     {"sceKernelMapDirectMemory",direct_map}, {"sceKernelMapNamedDirectMemory",direct_map_named},
+@@ -894,7 +1062,7 @@ void runtime_memory_set_gpu_hooks(GpuRange map, GpuRange unmap, GpuRange invalid
+     if (toggles && !watcher) pthread_create(&watcher,NULL,toggle_watcher,(void *)toggles);
+     write_lock();
+     hook_map=map; hook_unmap=unmap; hook_invalidate=invalidate;
+-    for (size_t i=0;i<vma_count;++i) if (vmas[i].kind!=KIND_RESERVED) queue_hook(HOOK_MAP,vmas[i].start,vmas[i].end-vmas[i].start);
++    for (size_t i=0;i<vma_count;++i) if (!is_reserved(vmas[i].kind)) queue_hook(HOOK_MAP,vmas[i].start,vmas[i].end-vmas[i].start);
+     write_unlock();
+     flush_hooks();
+ }
+@@ -904,7 +1072,7 @@ int runtime_memory_write_backing(uintptr_t address, const void *data, uint64_t s
+     int ok=1;
+     for (uintptr_t at=address, end=address+size; at<end && ok;) {
+         size_t i=vma_index(at);
+-        if (i==vma_count || vmas[i].start>at || vmas[i].kind==KIND_RESERVED) { ok=0; break; }
++        if (i==vma_count || vmas[i].start>at || is_reserved(vmas[i].kind)) { ok=0; break; }
+         uint64_t n=(vmas[i].end<end ? vmas[i].end : end)-at;
+         memcpy(backing_base+vmas[i].phys+(at-vmas[i].start),(const unsigned char *)data+(at-address),n);
+         at+=n;
+@@ -935,12 +1103,12 @@ static void cache_region(size_t i) {
+ /* Mapped length from address, up to size, across adjacent mappings. */
+ uint64_t runtime_memory_clamp(uintptr_t address, uint64_t size) {
+     const CachedRegion *c=(runtime_disabled_optimizations & 1) ? NULL : cached_region(address);
+-    if (c && c->kind!=KIND_RESERVED && size<=c->end-address) return size;
++    if (c && !is_reserved(c->kind) && size<=c->end-address) return size;
+     read_lock();
+     { size_t i=vma_index(address); if (i<vma_count && vmas[i].start<=address) cache_region(i); }
+     uint64_t length=0;
+     for (size_t i=vma_index(address); i<vma_count && length<size; ++i) {
+-        if (vmas[i].start>address+length || vmas[i].kind==KIND_RESERVED) break;
++        if (vmas[i].start>address+length || is_reserved(vmas[i].kind)) break;
+         length=vmas[i].end-address;
+     }
+     read_unlock();
+@@ -949,13 +1117,13 @@ uint64_t runtime_memory_clamp(uintptr_t address, uint64_t size) {
+ /* Region around address: [start,end) mapped or a gap; 0 past the last mapping. */
+ int runtime_memory_region(uintptr_t address, uintptr_t *start, uintptr_t *end, int *mapped) {
+     const CachedRegion *c=(runtime_disabled_optimizations & 1) ? NULL : cached_region(address);
+-    if (c) { *start=c->start; *end=c->end; *mapped=c->kind!=KIND_RESERVED; return 1; }
++    if (c) { *start=c->start; *end=c->end; *mapped=!is_reserved(c->kind); return 1; }
+     read_lock();
+     size_t i=vma_index(address);
+     int found=i<vma_count;
+     if (found && vmas[i].start<=address) {
+         cache_region(i);
+-        *start=vmas[i].start; *end=vmas[i].end; *mapped=vmas[i].kind!=KIND_RESERVED;
++        *start=vmas[i].start; *end=vmas[i].end; *mapped=!is_reserved(vmas[i].kind);
+     } else if (found) {
+         *start=i ? vmas[i-1].end : 0; *end=vmas[i].start; *mapped=0;
+     }
+@@ -966,7 +1134,7 @@ int runtime_memory_region(uintptr_t address, uintptr_t *start, uintptr_t *end, i
+ void runtime_memory_gpu_protect(uintptr_t address, uint64_t size, int read, int write) {
+     read_lock();
+     for (size_t i=vma_index(address); i<vma_count && vmas[i].start<address+size; ++i) {
+-        if (vmas[i].kind==KIND_RESERVED) continue;
++        if (is_reserved(vmas[i].kind)) continue;
+         uintptr_t a=vmas[i].start>address ? vmas[i].start : address;
+         uintptr_t b=vmas[i].end<address+size ? vmas[i].end : address+size;
+         int guest=host_prot(vmas[i].prot);
+@@ -978,7 +1146,7 @@ void runtime_memory_gpu_protect(uintptr_t address, uint64_t size, int read, int
+ /* Host view of a guest range, for the GPU backend: the range must be mapped. */
+ int runtime_memory_is_mapped(uintptr_t address, uint64_t size) {
+     const CachedRegion *c=(runtime_disabled_optimizations & 1) ? NULL : cached_region(address);
+-    if (c && c->kind!=KIND_RESERVED && size<=c->end-address) return 1;
++    if (c && !is_reserved(c->kind) && size<=c->end-address) return 1;
+     read_lock();
+     int result=covered(address,address+size,0);
+     read_unlock();
+diff --git a/src/runtime_mlb.c b/src/runtime_mlb.c
+index b4bedaf..439afee 100644
+--- a/src/runtime_mlb.c
++++ b/src/runtime_mlb.c
+@@ -21,6 +21,9 @@
+ #ifdef _WIN32
+ #include <windows.h>
+ #include <bcrypt.h>
++#else
++#include <libavutil/sha.h>
++#include <libavutil/mem.h>
+ #endif
+ 
+ #define ERR(n) ((int32_t)(UINT32_C(0x80020000)|(n)))
+@@ -63,11 +66,29 @@ static ABI int32_t module_segment_info(void *info) { (void)info; return ERR(3);
+ /* Game modules are linked at load time (scripts/link_modules.py). Loading one of them again
+  * (MLB loads PS4/ffmpeg.prx although the eboot already needs it) returns a module ID, as the
+  * console does for a loaded module; any other module is refused. */
++static const char *const linked_modules[]={
++    "/app0/PS4/ffmpeg.prx","/app0/sce_module/libc.prx","/app0/sce_module/libSceFios2.prx",
++};
++static atomic_uint module_refs[sizeof(linked_modules)/sizeof(*linked_modules)];
++static const unsigned char *linked_image;
++static const RuntimeModuleExport *linked_exports;
++static size_t linked_export_count;
++
++void runtime_module_exports(const void *image, const RuntimeModuleExport *exports, size_t count) {
++    linked_image=image;
++    linked_exports=exports;
++    linked_export_count=count;
++}
+ static ABI int32_t load_start_module(const char *path, uint64_t argc, const void *argv, uint32_t flags, const void *option, int32_t *result) {
+     (void)argc; (void)argv; (void)flags; (void)option;
+-    static const char *const linked[]={"/app0/PS4/ffmpeg.prx","/app0/sce_module/libc.prx","/app0/sce_module/libSceFios2.prx"};
+-    for (size_t i=0;path && i<sizeof(linked)/sizeof(*linked);++i)
+-        if (!strcmp(path,linked[i])) {
++    for (size_t i=0;path && i<sizeof(linked_modules)/sizeof(*linked_modules);++i)
++        if (!strcmp(path,linked_modules[i])) {
++            if (runtime_show20_enabled()) {
++                size_t j=0;
++                while (j<linked_export_count && linked_exports[j].handle!=i+0x10) ++j;
++                if (j==linked_export_count) return ERR(2);
++                atomic_fetch_add(&module_refs[i],1);
++            }
+             printf("Runtime: sceKernelLoadStartModule(%s): already linked\n",path);
+             if (result) *result=0;
+             return 0x10+(int32_t)i;
+@@ -77,6 +98,69 @@ static ABI int32_t load_start_module(const char *path, uint64_t argc, const void
+     return ERR(2);
+ }
+ 
++/* Guest exports use the salted SHA-1 NID of the symbol name. */
++static int symbol_nid(const char *name, char nid[12]) {
++    static const unsigned char salt[]={0x51,0x8d,0x64,0xa6,0x35,0xde,0xd8,0xc1,0xe6,0xb0,0x39,0xb1,0xc3,0xe5,0x52,0x30};
++    static const char base64[]="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-";
++    unsigned char input[512], digest[20];
++    size_t n=strnlen(name,sizeof(input)-sizeof(salt));
++    if (n==sizeof(input)-sizeof(salt)) return 0;
++    memcpy(input,name,n);
++    memcpy(input+n,salt,sizeof(salt));
++#ifdef _WIN32
++    BCRYPT_ALG_HANDLE sha1;
++    if (BCryptOpenAlgorithmProvider(&sha1,BCRYPT_SHA1_ALGORITHM,NULL,0)<0) return 0;
++    NTSTATUS status=BCryptHash(sha1,NULL,0,input,(ULONG)(n+sizeof(salt)),digest,sizeof(digest));
++    BCryptCloseAlgorithmProvider(sha1,0);
++    if (status<0) return 0;
++#else
++    struct AVSHA *sha1=av_sha_alloc();
++    if (!sha1) return 0;
++    av_sha_init(sha1,160);
++    av_sha_update(sha1,input,n+sizeof(salt));
++    av_sha_final(sha1,digest);
++    av_free(sha1);
++#endif
++    uint64_t bits=0;
++    for (unsigned i=0;i<8;++i) bits|=(uint64_t)digest[i]<<(8*i);
++    for (unsigned i=0;i<10;++i) nid[i]=base64[(bits>>(58-6*i))&63];
++    nid[10]=base64[(bits&15)<<2];
++    nid[11]=0;
++    return 1;
++}
++static ABI int32_t module_dlsym(int handle, const char *name, void **out) {
++    SHOW20_ONCE("sceKernelDlsym");
++    if (!name || !*name || !out) return ERR(22);
++    *out=NULL;
++    unsigned index=(unsigned)handle-0x10;
++    if (index>=sizeof(module_refs)/sizeof(*module_refs) || !atomic_load(&module_refs[index])) return ERR(3);
++    char nid[12];
++    if (!symbol_nid(name,nid)) return ERR(22);
++    for (size_t i=0;i<linked_export_count;++i) {
++        const RuntimeModuleExport *e=&linked_exports[i];
++        if (e->handle==(unsigned)handle && (!strcmp(e->nid,nid) || !strcmp(e->nid,name))) {
++            *out=(void *)(linked_image+e->offset);
++            return 0;
++        }
++    }
++    printf("Runtime: sceKernelDlsym(%#x, %s): no linked export\n",handle,name);
++    return ERR(3);
++}
++static ABI int32_t stop_unload_module(int handle, uint64_t argc, const void *argv, uint32_t flags,
++                                      const void *option, int32_t *result) {
++    SHOW20_ONCE("sceKernelStopUnloadModule");
++    if (argc || argv || flags || option) return ERR(22);
++    unsigned index=(unsigned)handle-0x10;
++    if (index>=sizeof(module_refs)/sizeof(*module_refs)) return ERR(3);
++    unsigned refs=atomic_load(&module_refs[index]);
++    do {
++        if (!refs) return ERR(3);
++    } while (!atomic_compare_exchange_weak(&module_refs[index],&refs,refs-1));
++    /* Prelinked imports still point into this image. Drop the explicit load reference. */
++    if (result) *result=0;
++    return 0;
++}
++
+ /* ------------------------------------------------------------- libSceJson2 ---- */
+ /* sce::Json objects live in guest memory with the SDK's sizes: Value is 16 bytes, String 8.
+  * A Value holds a marker and a pointer to a host node; every node embeds its own Value face,
+@@ -281,6 +365,57 @@ static ABI const char *json_string_cstr(const JString *s) { return s && s->text
+ static ABI int json_string_empty(const JString *s) { return !s || !s->text || !*s->text; }
+ static ABI int32_t json_string_compare(const JString *s, const char *text) { return strcmp(json_string_cstr(s),text ? text : ""); }
+ 
++static void json_stop(const char *operation) {
++    fprintf(stderr,"STOP: invalid sce::Json::%s arguments or allocation failure\n",operation);
++    exit(21);
++}
++static ABI int json_get_boolean(const JValue *v) {
++    SHOW20_ONCE("sce::Json::Value::getBoolean");
++    JNode *n=jnode(v);
++    return n && n->type==J_BOOL && n->boolean;
++}
++static ABI int64_t json_get_integer(const JValue *v) {
++    SHOW20_ONCE("sce::Json::Value::getInteger");
++    JNode *n=jnode(v);
++    return n && n->type==J_INT ? n->integer : 0;
++}
++static ABI uint64_t json_get_uinteger(const JValue *v) {
++    SHOW20_ONCE("sce::Json::Value::getUInteger");
++    JNode *n=jnode(v);
++    return n && (n->type==J_UINT || (n->type==J_INT && n->integer>=0)) ? (uint64_t)n->integer : 0;
++}
++static ABI JValue *json_refer_value(JValue *v, const JString *key) {
++    SHOW20_ONCE("sce::Json::Value::referValue");
++    if (!key) json_stop("Value::referValue");
++    JNode *n=jnode(v);
++    if (!n || n->type!=J_OBJECT) return NULL;
++    const char *text=json_string_cstr(key);
++    for (size_t i=0;i<n->count;++i)
++        if (!strcmp(n->keys[i],text)) return &n->items[i]->face;
++    return NULL;
++}
++static ABI void json_string_ctor(JString *s, const char *text) {
++    SHOW20_ONCE("sce::Json::String::String");
++    if (!s || !text || !(s->text=strdup(text))) json_stop("String::String");
++}
++static ABI JString *json_string_substr(JString *out, const JString *s, uint64_t offset, uint64_t count) {
++    SHOW20_ONCE("sce::Json::String::substr");
++    if (!out || !s) json_stop("String::substr");
++    const char *text=json_string_cstr(s);
++    size_t length=strlen(text);
++    if (offset>length) offset=length;
++    size_t remaining=length-(size_t)offset;
++    size_t size=count<remaining ? (size_t)count : remaining;
++    if (!(out->text=malloc(size+1))) json_stop("String::substr");
++    memcpy(out->text,text+offset,size);
++    out->text[size]=0;
++    return out;
++}
++static ABI int json_string_eq(const JString *s, const char *text) {
++    SHOW20_ONCE("sce::Json::String::operator==");
++    return text && !strcmp(json_string_cstr(s),text);
++}
++
+ /* ---------------------------------------------------------- libSceAudio3d ---- */
+ #define AUDIO3D_INVALID_PORT ((int32_t)0x80EA0002)
+ #define AUDIO3D_INVALID_PARAMETER ((int32_t)0x80EA0004)
+@@ -705,8 +840,16 @@ static const RuntimeExport exports[]={
+     {"sceKernelInternalMemoryGetModuleSegmentInfo",module_segment_info},
+     {"sceKernelGetSanitizerMallocReplaceExternal",null_pointer}, {"sceKernelGetSanitizerNewReplaceExternal",null_pointer},
+     {"sceKernelIsAddressSanitizerEnabled",ok_zero}, {"sceKernelIsNeoMode",is_neo_mode},
++    {"sceKernelDlsym",module_dlsym}, {"sceKernelStopUnloadModule",stop_unload_module},
+     {"sceKernelLoadStartModule",load_start_module}, {"sceKernelSleep",kernel_sleep},
+     /* libSceJson2 */
++    {"_ZN3sce4Json5Value10referValueERKNS0_6StringE",json_refer_value},
++    {"_ZN3sce4Json6StringC1EPKc",json_string_ctor},
++    {"_ZNK3sce4Json5Value10getBooleanEv",json_get_boolean},
++    {"_ZNK3sce4Json5Value10getIntegerEv",json_get_integer},
++    {"_ZNK3sce4Json5Value11getUIntegerEv",json_get_uinteger},
++    {"_ZNK3sce4Json6String6substrEmm",json_string_substr},
++    {"_ZNK3sce4Json6StringeqEPKc",json_string_eq},
+     {"_ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE",json_initialize},
+     {"_ZN3sce4Json11InitializerC1Ev",json_initializer_ctor}, {"_ZN3sce4Json11InitializerD1Ev",json_initializer_dtor},
+     {"_ZN3sce4Json12MemAllocator11notifyErrorEimPv",json_allocator_error},
+diff --git a/src/runtime_rwlock.c b/src/runtime_rwlock.c
+index 0b20590..763a697 100644
+--- a/src/runtime_rwlock.c
++++ b/src/runtime_rwlock.c
+@@ -19,6 +19,11 @@ typedef struct Rwlock {
+     unsigned inflight;
+     struct Rwlock *next;
+ } Rwlock;
++typedef struct Rwattr {
++    int type;
++    struct Rwattr *next;
++} Rwattr;
++static Rwattr *attributes;
+ typedef struct { int64_t seconds, nanoseconds; } GuestTime;
+ static pthread_mutex_t registry_lock = PTHREAD_MUTEX_INITIALIZER;
+ static Rwlock *registry;
+@@ -50,11 +55,51 @@ static int create_locked(Rwlock **out) {
+     if (e) { free(r); return e; }
+     r->next=registry; registry=r; *out=r; ++created; return 0;
+ }
+-static ABI int32_t rw_init(Rwlock **out, void *const *attr, const char *name) {
++static Rwattr **find_attr_locked(Rwattr *handle) {
++    Rwattr **link=&attributes;
++    while (*link && *link!=handle) link=&(*link)->next;
++    return link;
++}
++static ABI int32_t rwattr_init(Rwattr **out) {
++    SHOW20_ONCE("scePthreadRwlockattrInit");
++    if (!out) return error(EINVAL);
++    Rwattr *attr=calloc(1,sizeof(*attr));
++    if (!attr) return error(ENOMEM);
++    pthread_mutex_lock(&registry_lock);
++    attr->next=attributes; attributes=attr; *out=attr;
++    pthread_mutex_unlock(&registry_lock);
++    return 0;
++}
++static ABI int32_t rwattr_destroy(Rwattr **handle) {
++    SHOW20_ONCE("scePthreadRwlockattrDestroy");
++    if (!handle) return error(EINVAL);
++    pthread_mutex_lock(&registry_lock);
++    Rwattr **link=find_attr_locked(*handle);
++    Rwattr *attr=*link;
++    if (attr) { *link=attr->next; *handle=NULL; }
++    pthread_mutex_unlock(&registry_lock);
++    if (!attr) return error(EINVAL);
++    free(attr);
++    return 0;
++}
++static ABI int32_t rwattr_settype(Rwattr *const *handle, int type) {
++    SHOW20_ONCE("scePthreadRwlockattrSettype");
++    if (!handle || type<0 || type>2) return error(EINVAL);
++    pthread_mutex_lock(&registry_lock);
++    Rwattr *attr=*find_attr_locked(*handle);
++    if (attr) attr->type=type;
++    pthread_mutex_unlock(&registry_lock);
++    return attr ? 0 : error(EINVAL);
++}
++static ABI int32_t rw_init(Rwlock **out, Rwattr *const *attr, const char *name) {
++    SHOW20_ONCE("scePthreadRwlockInit");
+     (void)name;
+-    if (!out || (attr && !*attr)) return error(EINVAL);
+-    if (attr) { fputs("STOP: non-default PS4 rwlock attributes are not implemented\n",stderr); exit(21); }
++    if (!out) return error(EINVAL);
+     pthread_mutex_lock(&registry_lock);
++    if (attr && !*find_attr_locked(*attr)) {
++        pthread_mutex_unlock(&registry_lock); return error(EINVAL);
++    }
++    /* All three private lock kinds use the same ownership checks. */
+     /* POSIX allows uninitialized storage, so never read *out during init. */
+     int e=create_locked(out);
+     pthread_mutex_unlock(&registry_lock); return error(e);
+@@ -108,13 +153,14 @@ static int32_t acquire(Rwlock **handle, enum Operation op, const GuestTime *time
+     prune_locked(r,h);
+     pthread_mutex_unlock(&registry_lock); return error(e);
+ }
+-static ABI int32_t rw_read(Rwlock **r) { return acquire(r,READ,NULL); }
+-static ABI int32_t rw_write(Rwlock **r) { return acquire(r,WRITE,NULL); }
++static ABI int32_t rw_read(Rwlock **r) { SHOW20_ONCE("scePthreadRwlockRdlock"); return acquire(r,READ,NULL); }
++static ABI int32_t rw_write(Rwlock **r) { SHOW20_ONCE("scePthreadRwlockWrlock"); return acquire(r,WRITE,NULL); }
+ static ABI int32_t rw_tryread(Rwlock **r) { return acquire(r,TRY_READ,NULL); }
+ static ABI int32_t rw_trywrite(Rwlock **r) { return acquire(r,TRY_WRITE,NULL); }
+ static ABI int32_t rw_timedread(Rwlock **r,const GuestTime *t) { return acquire(r,TIMED_READ,t); }
+ static ABI int32_t rw_timedwrite(Rwlock **r,const GuestTime *t) { return acquire(r,TIMED_WRITE,t); }
+ static ABI int32_t rw_unlock(Rwlock **handle) {
++    SHOW20_ONCE("scePthreadRwlockUnlock");
+     if (!handle) return error(EINVAL);
+     pthread_mutex_lock(&registry_lock);
+     Rwlock *r=find_locked(*handle);
+@@ -128,6 +174,7 @@ static ABI int32_t rw_unlock(Rwlock **handle) {
+     pthread_mutex_unlock(&registry_lock); return error(e);
+ }
+ static ABI int32_t rw_destroy(Rwlock **handle) {
++    SHOW20_ONCE("scePthreadRwlockDestroy");
+     if (!handle) return error(EINVAL);
+     pthread_mutex_lock(&registry_lock);
+     if (!*handle) { pthread_mutex_unlock(&registry_lock); return 0; }
+@@ -167,6 +214,9 @@ static const RuntimeExport posix_exports[]={
+ uintptr_t runtime_rwlock_resolve(const char *name) {
+     uintptr_t posix_function=RUNTIME_LOOKUP(posix_exports,name);
+     if (posix_function) return posix_function;
++    if (!strcmp(name,"yOfGg-I1ZII#p#J")) return (uintptr_t)rwattr_init;
++    if (!strcmp(name,"i2ifZ3fS2fo#p#J")) return (uintptr_t)rwattr_destroy;
++    if (!strcmp(name,"h-OifiouBd8#p#J")) return (uintptr_t)rwattr_settype;
+     if (!strcmp(name,"6ULAa0fq4jA#p#J")) return (uintptr_t)rw_init;
+     if (!strcmp(name,"BB+kb08Tl9A#p#J")) return (uintptr_t)rw_destroy;
+     if (!strcmp(name,"Ox9i0c7L5w0#p#J")) return (uintptr_t)rw_read;
+diff --git a/src/runtime_show20.c b/src/runtime_show20.c
+new file mode 100644
+index 0000000..c0e34ba
+--- /dev/null
++++ b/src/runtime_show20.c
+@@ -0,0 +1,530 @@
++/* System services for MLB The Show 20. Local setup and teardown work; there
++ * are no PSN sessions, network transfers, or console capture and export UI. */
++#define _GNU_SOURCE
++#include "runtime.h"
++#include <limits.h>
++#include <pthread.h>
++#include <stdlib.h>
++#include <string.h>
++#include <strings.h>
++#include <time.h>
++
++#define CODE(value) ((int32_t)UINT32_C(value))
++#define LOG() SHOW20_ONCE(__func__)
++
++static int enabled;
++void runtime_show20_configure(const char *serial) { enabled=serial && !strcmp(serial,"CUSA17357"); }
++int runtime_show20_enabled(void) { return enabled; }
++
++enum Kind {
++    HTTP, TEMPLATE, CONNECTION, REQUEST, EPOLL,
++    WEB, USER, HANDLE, WEB_REQUEST, FILTER, CALLBACK, PRESENCE,
++};
++typedef struct Object {
++    struct Object *next;
++    int id, parent, related;
++    enum Kind kind;
++} Object;
++/* IDs are never reused, including epoll tokens passed through a guest pointer. */
++static pthread_mutex_t objects_lock=PTHREAD_MUTEX_INITIALIZER;
++static Object *objects;
++static int next_id=1;
++static Object *find(int64_t id) {
++    for (Object *o=objects;o;o=o->next) if (o->id==id) return o;
++    return NULL;
++}
++static Object *get(int64_t id, enum Kind kind) {
++    Object *o=find(id);
++    return o && o->kind==kind ? o : NULL;
++}
++static int add(enum Kind kind, int parent, int related, int32_t oom) {
++    Object *o=next_id<INT_MAX ? malloc(sizeof(*o)) : NULL;
++    if (!o) return oom;
++    *o=(Object){objects,next_id++,parent,related,kind};
++    objects=o;
++    return o->id;
++}
++static void remove_object(int id) {
++    /* Delete children and registrations tied to this object before deleting it. */
++    for (;;) {
++        Object *child=objects;
++        while (child && child->parent!=id &&
++               !(child->kind==CALLBACK && child->related==id)) child=child->next;
++        if (!child) break;
++        remove_object(child->id);
++    }
++    Object **link=&objects;
++    while ((*link)->id!=id) link=&(*link)->next;
++    Object *o=*link;
++    *link=o->next;
++    free(o);
++}
++static int32_t make(enum Kind kind, int parent, enum Kind required, int32_t invalid, int32_t oom) {
++    pthread_mutex_lock(&objects_lock);
++    int32_t result=get(parent,required) ? add(kind,parent,0,oom) : invalid;
++    pthread_mutex_unlock(&objects_lock);
++    return result;
++}
++static int32_t erase(int64_t id, enum Kind kind, int parent, int32_t invalid) {
++    pthread_mutex_lock(&objects_lock);
++    Object *o=get(id,kind);
++    int32_t result=invalid;
++    if (o && (!parent || o->parent==parent)) { remove_object(o->id); result=0; }
++    pthread_mutex_unlock(&objects_lock);
++    return result;
++}
++static int32_t check(int64_t id, enum Kind kind, int32_t yes, int32_t no) {
++    pthread_mutex_lock(&objects_lock);
++    int32_t result=get(id,kind) ? yes : no;
++    pthread_mutex_unlock(&objects_lock);
++    return result;
++}
++
++#define HTTP_ID CODE(0x80431100)
++#define HTTP_VALUE CODE(0x804311FE)
++#define HTTP_OOM CODE(0x80431022)
++#define HTTP_NETWORK CODE(0x80431063)
++
++static int http_url(const char *url) {
++    if (!url) return 0;
++    const char *host=!strncmp(url,"https://",8) ? url+8 :
++                     !strncmp(url,"http://",7) ? url+7 : NULL;
++    return host && *host && *host!='/' && *host!='?' && *host!='#';
++}
++static ABI int32_t sceHttpInit(int net_pool, int ssl, uint64_t size) {
++    LOG();
++    if (net_pool<0 || ssl<0 || !size) return CODE(0x80020016);
++    pthread_mutex_lock(&objects_lock);
++    int32_t result=add(HTTP,0,0,HTTP_OOM);
++    pthread_mutex_unlock(&objects_lock);
++    return result;
++}
++static ABI int32_t sceHttpTerm(int id) {
++    LOG();
++    return erase(id,HTTP,0,HTTP_ID);
++}
++static ABI int32_t sceHttpCreateTemplate(int http, const char *agent, int version, int proxy) {
++    LOG();
++    (void)agent;
++    if (proxy!=0 && proxy!=1) return HTTP_VALUE;
++    if (version<1 || version>2) return CODE(0x8043106A);
++    return make(TEMPLATE,http,HTTP,HTTP_ID,HTTP_OOM);
++}
++static ABI int32_t sceHttpCreateConnectionWithURL(int tmpl, const char *url, int keep_alive) {
++    LOG();
++    if (keep_alive!=0 && keep_alive!=1) return HTTP_VALUE;
++    if (!http_url(url)) return CODE(0x80433060);
++    return make(CONNECTION,tmpl,TEMPLATE,HTTP_ID,HTTP_OOM);
++}
++static ABI int32_t sceHttpCreateRequestWithURL(int conn, int method, const char *url, uint64_t size) {
++    LOG();
++    (void)size;
++    if (method<0 || method>7) return CODE(0x8043106B);
++    if (!http_url(url)) return CODE(0x80433060);
++    return make(REQUEST,conn,CONNECTION,HTTP_ID,HTTP_OOM);
++}
++static ABI int32_t sceHttpDeleteTemplate(int id) { LOG(); return erase(id,TEMPLATE,0,HTTP_ID); }
++static ABI int32_t sceHttpDeleteConnection(int id) { LOG(); return erase(id,CONNECTION,0,HTTP_ID); }
++static ABI int32_t sceHttpDeleteRequest(int id) { LOG(); return erase(id,REQUEST,0,HTTP_ID); }
++
++static ABI int32_t sceHttpCreateEpoll(int ctx, void **out) {
++    LOG();
++    if (!out) return HTTP_VALUE;
++    int32_t id=make(EPOLL,ctx,HTTP,HTTP_ID,HTTP_OOM);
++    if (id<0) return id;
++    *out=(void *)(uintptr_t)id;
++    return 0;
++}
++static ABI int32_t sceHttpDestroyEpoll(int ctx, void *epoll) {
++    LOG();
++    if (ctx<=0) return HTTP_ID;
++    return erase((uintptr_t)epoll,EPOLL,ctx,HTTP_ID);
++}
++static Object *http_config(int id) {
++    Object *o=find(id);
++    return o && o->kind>=TEMPLATE && o->kind<=REQUEST ? o : NULL;
++}
++static int32_t http_configure(int id) {
++    pthread_mutex_lock(&objects_lock);
++    int32_t result=http_config(id) ? 0 : HTTP_ID;
++    pthread_mutex_unlock(&objects_lock);
++    return result;
++}
++static ABI int32_t sceHttpSetEpoll(int id, void *epoll, void *arg) {
++    LOG();
++    (void)arg;
++    pthread_mutex_lock(&objects_lock);
++    Object *o=http_config(id), *e=get((uintptr_t)epoll,EPOLL);
++    Object *root=o;
++    while (root && root->parent) root=find(root->parent);
++    int32_t result=HTTP_ID;
++    if (root && e && root->id==e->parent) { o->related=e->id; result=0; }
++    pthread_mutex_unlock(&objects_lock);
++    return result;
++}
++static ABI int32_t sceHttpUnsetEpoll(int id) {
++    LOG();
++    pthread_mutex_lock(&objects_lock);
++    Object *o=http_config(id);
++    int32_t result=HTTP_ID;
++    if (o) { o->related=0; result=0; }
++    pthread_mutex_unlock(&objects_lock);
++    return result;
++}
++static ABI int32_t sceHttpWaitRequest(void *epoll, void *events, int count, int timeout_ms) {
++    LOG();
++    if (!events || count<=0 || timeout_ms< -1) return HTTP_VALUE;
++    int32_t result=check((uintptr_t)epoll,EPOLL,0,HTTP_ID);
++    /* Sends fail synchronously, so there are no pending completion events. */
++    if (!result && timeout_ms>0) {
++        struct timespec delay={timeout_ms/1000,(timeout_ms%1000)*1000000L};
++        nanosleep(&delay,NULL);
++    }
++    return result;
++}
++static ABI int32_t sceHttpSetNonblock(int id, int enable) {
++    LOG();
++    return enable==0 || enable==1 ? http_configure(id) : HTTP_VALUE;
++}
++static ABI int32_t sceHttpSetCookieEnabled(int id, int enable) {
++    LOG();
++    return enable==0 || enable==1 ? http_configure(id) : HTTP_VALUE;
++}
++static ABI int32_t sceHttpSetCookieRecvCallback(int id, GuestCallback cb, void *arg) {
++    LOG();
++    (void)cb; (void)arg;
++    return http_configure(id);
++}
++static ABI int32_t sceHttpsSetSslCallback(int id, GuestCallback cb, void *arg) {
++    LOG();
++    (void)cb; (void)arg;
++    return http_configure(id);
++}
++static ABI int32_t sceHttpAddRequestHeader(int id, const char *field, const char *value, int mode) {
++    LOG();
++    if (!field || !*field || !value || strpbrk(field,":\r\n") || strpbrk(value,"\r\n") ||
++        (mode!=0 && mode!=1)) return HTTP_VALUE;
++    return http_configure(id);
++}
++static ABI int32_t sceHttpSetRequestContentLength(int id, uint64_t size) {
++    LOG();
++    (void)size;
++    return check(id,REQUEST,0,HTTP_ID);
++}
++static ABI int32_t sceHttpCookieFlush(int id) { LOG(); return check(id,HTTP,0,HTTP_ID); }
++typedef struct {
++    uint64_t current_size;
++    uint32_t current_count;
++    uint64_t max_size;
++    uint32_t max_count, removed_count;
++    int32_t reserved;
++} CookieStats;
++_Static_assert(sizeof(CookieStats)==40,"PS4 HTTP cookie stats layout");
++static ABI int32_t sceHttpGetCookieStats(int id, CookieStats *out) {
++    LOG();
++    if (!out) return HTTP_VALUE;
++    int32_t result=check(id,HTTP,0,HTTP_ID);
++    if (!result) memset(out,0,sizeof(*out));
++    return result;
++}
++static ABI int32_t sceHttpGetCookie(int id, const char *url, char *cookie, uint64_t *size,
++                                   uint64_t capacity, int secure) {
++    LOG();
++    if (!http_url(url) || !size || (!cookie && capacity) || (secure!=0 && secure!=1)) return HTTP_VALUE;
++    int32_t result=check(id,HTTP,0,HTTP_ID);
++    if (result) return result;
++    *size=1;
++    if (cookie && capacity) *cookie=0;
++    return 0;
++}
++static ABI int32_t sceHttpSendRequest(int id, const void *data, uint64_t size) {
++    LOG();
++    if (!data && size) return HTTP_VALUE;
++    return check(id,REQUEST,HTTP_NETWORK,HTTP_ID);
++}
++static ABI int32_t sceHttpReadData(int id, void *buf, uint64_t size) {
++    LOG();
++    return !buf && size ? HTTP_VALUE : check(id,REQUEST,HTTP_NETWORK,HTTP_ID);
++}
++static ABI int32_t sceHttpGetAllResponseHeaders(int id, char **headers, uint64_t *size) {
++    LOG();
++    return headers && size ? check(id,REQUEST,HTTP_NETWORK,HTTP_ID) : HTTP_VALUE;
++}
++static ABI int32_t sceHttpGetResponseContentLength(int id, int *kind, uint64_t *size) {
++    LOG();
++    return kind && size ? check(id,REQUEST,HTTP_NETWORK,HTTP_ID) : HTTP_VALUE;
++}
++static ABI int32_t sceHttpGetStatusCode(int id, int *status) {
++    LOG();
++    return status ? check(id,REQUEST,HTTP_NETWORK,HTTP_ID) : HTTP_VALUE;
++}
++static ABI int32_t sceHttpParseResponseHeader(const char *headers, uint64_t count, const char *field,
++                                             const char **value, uint64_t *size) {
++    LOG();
++    if (!headers) return CODE(0x80432060);
++    if (!field || !*field || !value || !size) return CODE(0x804321FE);
++    size_t field_len=strlen(field);
++    const char *end=headers+count;
++    for (const char *line=headers;line<end;) {
++        const char *next=memchr(line,'\n',end-line);
++        if (!next) next=end;
++        if ((size_t)(next-line)>field_len && line[field_len]==':' &&
++            !strncasecmp(line,field,field_len)) {
++            const char *first=line+field_len+1, *last=next;
++            while (first<last && (*first==' ' || *first=='\t')) ++first;
++            while (next<end && next+1<end && (next[1]==' ' || next[1]=='\t')) {
++                next=memchr(next+1,'\n',end-next-1);
++                if (!next) next=end;
++                last=next;
++            }
++            if (last>first && last[-1]=='\r') --last;
++            *value=first;
++            *size=last-first;
++            return 0;
++        }
++        line=next<end ? next+1 : end;
++    }
++    return CODE(0x80432025);
++}
++
++/* Web API objects exist before sign-in. Network operations fail synchronously. */
++#define WEB_OOM CODE(0x80552901)
++#define WEB_VALUE CODE(0x80552902)
++#define WEB_LIB CODE(0x80552904)
++#define WEB_USER CODE(0x80552905)
++#define WEB_REQ CODE(0x80552906)
++#define WEB_OFFLINE CODE(0x80552907)
++#define WEB_FILTER CODE(0x8055290B)
++#define WEB_CALLBACK CODE(0x8055290C)
++#define WEB_HANDLE CODE(0x8055290D)
++static ABI int32_t sceNpWebApiInitialize(int http, uint64_t size) {
++    LOG();
++    if (!size) return WEB_VALUE;
++    return make(WEB,http,HTTP,WEB_VALUE,WEB_OOM);
++}
++static ABI int32_t sceNpWebApiTerminate(int ctx) { LOG(); return erase(ctx,WEB,0,WEB_LIB); }
++static ABI int32_t sceNpWebApiCreateContextA(int ctx, int user) {
++    LOG();
++    return user==1 ? make(USER,ctx,WEB,WEB_LIB,WEB_OOM) : WEB_VALUE;
++}
++static ABI int32_t sceNpWebApiDeleteContext(int id) { LOG(); return erase(id,USER,0,WEB_USER); }
++static ABI int32_t sceNpWebApiCreateHandle(int ctx) { LOG(); return make(HANDLE,ctx,WEB,WEB_LIB,WEB_OOM); }
++static ABI int32_t sceNpWebApiDeleteHandle(int ctx, int handle) {
++    LOG();
++    return ctx>0 ? erase(handle,HANDLE,ctx,WEB_HANDLE) : WEB_LIB;
++}
++typedef struct { uint64_t length; const char *type; } WebContent;
++static ABI int32_t sceNpWebApiCreateRequest(int user, const char *group, const char *path,
++                                           int method, const WebContent *content, int64_t *out) {
++    LOG();
++    if (!group || !path || !out || method<0 || method>3) return WEB_VALUE;
++    if (content && content->length && !content->type) return CODE(0x80552908);
++    int32_t id=make(WEB_REQUEST,user,USER,WEB_USER,WEB_OOM);
++    if (id<0) return id;
++    *out=id;
++    return 0;
++}
++static ABI int32_t sceNpWebApiDeleteRequest(int64_t id) { LOG(); return erase(id,WEB_REQUEST,0,WEB_REQ); }
++static ABI int32_t sceNpWebApiSetRequestTimeout(int64_t id, uint32_t timeout) {
++    LOG();
++    (void)timeout;
++    return check(id,WEB_REQUEST,0,WEB_REQ);
++}
++static ABI int32_t sceNpWebApiSendRequest2(int64_t id, const void *data, uint64_t size, void *response) {
++    LOG();
++    (void)response;
++    return !data && size ? WEB_VALUE : check(id,WEB_REQUEST,WEB_OFFLINE,WEB_REQ);
++}
++static ABI int32_t sceNpWebApiReadData(int64_t id, void *out, uint64_t size) {
++    LOG();
++    return out && size ? check(id,WEB_REQUEST,WEB_OFFLINE,WEB_REQ) : WEB_VALUE;
++}
++static ABI void sceNpWebApiCheckTimeout(void) { LOG(); }
++static ABI int32_t sceNpWebApiCreateExtdPushEventFilter(int ctx, int handle, const char *service,
++                                                       int label, const void *params, uint64_t count) {
++    LOG();
++    if ((service && label==-1) || !params || !count) return WEB_VALUE;
++    pthread_mutex_lock(&objects_lock);
++    Object *h=get(handle,HANDLE);
++    int32_t result=h && h->parent==ctx ? add(FILTER,handle,0,WEB_OOM) : WEB_HANDLE;
++    pthread_mutex_unlock(&objects_lock);
++    return result;
++}
++static ABI int32_t sceNpWebApiDeleteExtdPushEventFilter(int ctx, int filter) {
++    LOG();
++    pthread_mutex_lock(&objects_lock);
++    Object *f=get(filter,FILTER), *handle=f ? get(f->parent,HANDLE) : NULL;
++    int32_t result=WEB_FILTER;
++    if (handle && handle->parent==ctx) { remove_object(filter); result=0; }
++    pthread_mutex_unlock(&objects_lock);
++    return result;
++}
++static ABI int32_t sceNpWebApiRegisterExtdPushEventCallbackA(int user, int filter, GuestCallback cb, void *arg) {
++    LOG();
++    (void)arg;
++    if (!cb) return WEB_VALUE;
++    pthread_mutex_lock(&objects_lock);
++    Object *u=get(user,USER), *f=get(filter,FILTER), *h=f ? get(f->parent,HANDLE) : NULL;
++    int32_t result=!u ? WEB_USER : h && h->parent==u->parent ? add(CALLBACK,user,filter,WEB_OOM) : WEB_FILTER;
++    pthread_mutex_unlock(&objects_lock);
++    return result;
++}
++static ABI int32_t sceNpWebApiUnregisterExtdPushEventCallback(int user, int callback) {
++    LOG();
++    return user>0 ? erase(callback,CALLBACK,user,WEB_CALLBACK) : WEB_USER;
++}
++
++/* A local callback registration has a handle but produces no events. */
++static ABI int32_t sceNpRegisterGamePresenceCallbackA(GuestCallback cb, void *arg) {
++    LOG();
++    (void)arg;
++    if (!cb) return CODE(0x80550003);
++    pthread_mutex_lock(&objects_lock);
++    int32_t result=add(PRESENCE,0,0,CODE(0x8055001D));
++    pthread_mutex_unlock(&objects_lock);
++    return result;
++}
++static ABI int32_t sceNpUnregisterGamePresenceCallbackA(int id) {
++    LOG();
++    return erase(id,PRESENCE,0,CODE(0x80550009));
++}
++static ABI int32_t sceNpAuthGetAuthorizationCodeA(int req, const void *param, void *code, int32_t *issuer) {
++    LOG();
++    if (req<=0 || !param || !code || !issuer) return CODE(0x80550301);
++    return CODE(0x80550006);
++}
++static int signaling_initialized;
++static ABI int32_t sceNpSignalingInitialize(int64_t size, int priority, int mask, int64_t stack) {
++    LOG();
++    (void)mask;
++    if (size<0 || priority<0 || stack<0) return CODE(0x80552715);
++    return __atomic_exchange_n(&signaling_initialized,1,__ATOMIC_RELAXED) ? CODE(0x80552702) : 0;
++}
++static ABI int32_t sceNpSignalingTerminate(void) {
++    LOG();
++    return __atomic_exchange_n(&signaling_initialized,0,__ATOMIC_RELAXED) ? 0 : CODE(0x80552701);
++}
++
++#define VIDEO_UNSUPPORTED CODE(0x80A80008)
++#define VIDEO_INVALID CODE(0x80A80003)
++#define VIDEO_STATE CODE(0x80A80006)
++static ABI int32_t sceVideoRecordingQueryMemSize2(const void *param) {
++    LOG();
++    return param ? VIDEO_UNSUPPORTED : VIDEO_INVALID;
++}
++static ABI int32_t sceVideoRecordingOpen2(const void *callbacks, const void *param, void *memory, uint64_t size) {
++    LOG();
++    return callbacks && param && memory && size ? VIDEO_UNSUPPORTED : VIDEO_INVALID;
++}
++static ABI int32_t sceVideoRecordingStart(void) { LOG(); return VIDEO_STATE; }
++static ABI int32_t sceVideoRecordingStop(void) { LOG(); return 0; }
++static ABI int32_t sceVideoRecordingGetStatus(void) { LOG(); return VIDEO_STATE; }
++static ABI int32_t sceVideoRecordingClose(int discard) { LOG(); return discard==0 || discard==1 ? VIDEO_STATE : VIDEO_INVALID; }
++
++#define EXPORT_UNAVAILABLE CODE(0x809D3FFF)
++#define EXPORT_NOINIT CODE(0x809D3004)
++#define EXPORT_INVALID CODE(0x809D3016)
++typedef struct {
++    GuestCallback allocate, release;
++    void *userdata;
++    uint64_t size, reserved[2];
++} ContentExportInit;
++static int export_initialized;
++static ABI int32_t sceContentExportInit2(const ContentExportInit *param) {
++    LOG();
++    if (!param || !param->allocate || !param->release || param->reserved[0] || param->reserved[1] ||
++        (param->size && param->size<0x100)) return EXPORT_INVALID;
++    return __atomic_exchange_n(&export_initialized,1,__ATOMIC_RELAXED) ? CODE(0x809D3005) : 0;
++}
++static ABI int32_t sceContentExportTerm(void) {
++    LOG();
++    return __atomic_exchange_n(&export_initialized,0,__ATOMIC_RELAXED) ? 0 : EXPORT_NOINIT;
++}
++static ABI int32_t sceContentExportStart(void) {
++    LOG();
++    return __atomic_load_n(&export_initialized,__ATOMIC_RELAXED) ? EXPORT_UNAVAILABLE : EXPORT_NOINIT;
++}
++static ABI int32_t sceContentExportFromFile(int id, const char *path, const void *param, char *out, uint64_t capacity) {
++    LOG();
++    if (id<0 || !path || !param || !out || !capacity) return EXPORT_INVALID;
++    return __atomic_load_n(&export_initialized,__ATOMIC_RELAXED) ? EXPORT_UNAVAILABLE : EXPORT_NOINIT;
++}
++static ABI int32_t sceContentExportFinish(int id) {
++    LOG();
++    if (id<0) return EXPORT_INVALID;
++    return __atomic_load_n(&export_initialized,__ATOMIC_RELAXED) ? EXPORT_UNAVAILABLE : EXPORT_NOINIT;
++}
++
++#define DIALOG_UNAVAILABLE CODE(0x80B8000F)
++#define DIALOG_NOT_INITIALIZED CODE(0x80B80003)
++#define DIALOG_ALREADY_INITIALIZED CODE(0x80B80004)
++#define DIALOG_INVALID CODE(0x80B8000A)
++#define DIALOG_NOT_RUNNING CODE(0x80B8000B)
++static int dialog_initialized;
++static ABI int32_t sceGameCustomDataDialogInitialize(void) {
++    LOG();
++    return __atomic_exchange_n(&dialog_initialized,1,__ATOMIC_RELAXED) ? DIALOG_ALREADY_INITIALIZED : 0;
++}
++static ABI int32_t sceGameCustomDataDialogTerminate(void) {
++    LOG();
++    return __atomic_exchange_n(&dialog_initialized,0,__ATOMIC_RELAXED) ? 0 : DIALOG_NOT_INITIALIZED;
++}
++static ABI int32_t sceGameCustomDataDialogOpenA(const void *param) {
++    LOG();
++    if (!param) return DIALOG_INVALID;
++    return __atomic_load_n(&dialog_initialized,__ATOMIC_RELAXED) ? DIALOG_UNAVAILABLE : DIALOG_NOT_INITIALIZED;
++}
++static ABI int32_t sceGameCustomDataDialogClose(void) {
++    LOG();
++    return __atomic_load_n(&dialog_initialized,__ATOMIC_RELAXED) ? DIALOG_NOT_RUNNING : DIALOG_NOT_INITIALIZED;
++}
++static ABI int32_t sceGameCustomDataDialogUpdateStatus(void) {
++    LOG();
++    return __atomic_load_n(&dialog_initialized,__ATOMIC_RELAXED);
++}
++static ABI int32_t sceGameLiveStreamingLaunchLiveViewerA(void) { LOG(); return DIALOG_UNAVAILABLE; }
++static ABI int32_t sceSystemServiceLaunchEventDetails(void) { LOG(); return CODE(0x80A10004); }
++static ABI int32_t sceSystemServiceLaunchTournamentList(void) { LOG(); return CODE(0x80A10004); }
++typedef struct {
++    int32_t user;
++    const void *title, *directory, *fingerprint;
++    uint8_t reserved[32];
++} TransferMount;
++_Static_assert(sizeof(TransferMount)==64,"PS4 save transfer mount layout");
++static ABI int32_t sceSaveDataTransferringMount(const TransferMount *mount, void *out) {
++    LOG();
++    if (!mount || !out || !mount->title || !mount->directory) return CODE(0x809F0000);
++    if (mount->user!=1) return CODE(0x809F0011);
++    return CODE(0x809F0008);
++}
++
++#define EXPORT(name) {#name,name}
++static const RuntimeExport exports[]={
++    EXPORT(sceHttpInit), EXPORT(sceHttpTerm), EXPORT(sceHttpCreateTemplate),
++    EXPORT(sceHttpDeleteTemplate), EXPORT(sceHttpCreateConnectionWithURL),
++    EXPORT(sceHttpDeleteConnection), EXPORT(sceHttpCreateRequestWithURL),
++    EXPORT(sceHttpDeleteRequest), EXPORT(sceHttpCreateEpoll), EXPORT(sceHttpDestroyEpoll),
++    EXPORT(sceHttpSetEpoll), EXPORT(sceHttpUnsetEpoll), EXPORT(sceHttpWaitRequest),
++    EXPORT(sceHttpSetNonblock), EXPORT(sceHttpSetCookieEnabled), EXPORT(sceHttpSetCookieRecvCallback),
++    EXPORT(sceHttpsSetSslCallback), EXPORT(sceHttpAddRequestHeader), EXPORT(sceHttpSetRequestContentLength),
++    EXPORT(sceHttpCookieFlush), EXPORT(sceHttpGetCookieStats), EXPORT(sceHttpGetCookie),
++    EXPORT(sceHttpSendRequest), EXPORT(sceHttpReadData), EXPORT(sceHttpGetAllResponseHeaders),
++    EXPORT(sceHttpGetResponseContentLength), EXPORT(sceHttpGetStatusCode), EXPORT(sceHttpParseResponseHeader),
++    EXPORT(sceNpWebApiInitialize), EXPORT(sceNpWebApiTerminate), EXPORT(sceNpWebApiCreateContextA),
++    EXPORT(sceNpWebApiDeleteContext), EXPORT(sceNpWebApiCreateHandle), EXPORT(sceNpWebApiDeleteHandle),
++    EXPORT(sceNpWebApiCreateRequest), EXPORT(sceNpWebApiDeleteRequest), EXPORT(sceNpWebApiSetRequestTimeout),
++    EXPORT(sceNpWebApiSendRequest2), EXPORT(sceNpWebApiReadData), EXPORT(sceNpWebApiCheckTimeout),
++    EXPORT(sceNpWebApiCreateExtdPushEventFilter), EXPORT(sceNpWebApiDeleteExtdPushEventFilter),
++    EXPORT(sceNpWebApiRegisterExtdPushEventCallbackA), EXPORT(sceNpWebApiUnregisterExtdPushEventCallback),
++    EXPORT(sceNpRegisterGamePresenceCallbackA), EXPORT(sceNpUnregisterGamePresenceCallbackA),
++    EXPORT(sceNpAuthGetAuthorizationCodeA), EXPORT(sceNpSignalingInitialize), EXPORT(sceNpSignalingTerminate),
++    EXPORT(sceVideoRecordingQueryMemSize2), EXPORT(sceVideoRecordingOpen2), EXPORT(sceVideoRecordingStart),
++    EXPORT(sceVideoRecordingGetStatus), EXPORT(sceVideoRecordingClose), EXPORT(sceVideoRecordingStop),
++    EXPORT(sceContentExportInit2), EXPORT(sceContentExportTerm), EXPORT(sceContentExportStart),
++    EXPORT(sceContentExportFromFile), EXPORT(sceContentExportFinish),
++    EXPORT(sceGameCustomDataDialogInitialize), EXPORT(sceGameCustomDataDialogTerminate),
++    EXPORT(sceGameCustomDataDialogOpenA), EXPORT(sceGameCustomDataDialogClose), EXPORT(sceGameCustomDataDialogUpdateStatus),
++    EXPORT(sceGameLiveStreamingLaunchLiveViewerA), EXPORT(sceSystemServiceLaunchEventDetails),
++    EXPORT(sceSystemServiceLaunchTournamentList), EXPORT(sceSaveDataTransferringMount),
++};
++uintptr_t runtime_show20_resolve(const char *name) { return enabled ? RUNTIME_LOOKUP(exports,name) : 0; }
+diff --git a/src/runtime_thread.c b/src/runtime_thread.c
+index fce28a1..5b06f61 100644
+--- a/src/runtime_thread.c
++++ b/src/runtime_thread.c
+@@ -441,6 +441,10 @@ static ABI int32_t thread_rename(GuestThread *t,const char *name) {
+     return 0;
+ }
+ static ABI int32_t thread_equal(GuestThread *a,GuestThread *b) { return a==b; }
++static ABI int32_t sce_thread_equal(GuestThread *a,GuestThread *b) {
++    SHOW20_ONCE("scePthreadEqual");
++    return thread_equal(a,b);
++}
+ 
+ /* POSIX (libScePosix) variants return positive errno values. */
+ static int32_t posix(int32_t r) { return r ? (int32_t)((uint32_t)r&0xffff) : 0; }
+@@ -519,7 +523,7 @@ uintptr_t runtime_thread_resolve(const char *name) {
+         {"4qGrR6eoP9Y#p#J",thread_detach}, {"3kg7rT0NQIs#p#J",thread_exit},
+         {"T72hz6ffq08#p#J",thread_yield}, {"1tKyG7RlMJo#p#J",thread_get_prio},
+         {"W0Hpm2X0uPE#p#J",thread_set_prio}, {"bt3CTBKmGyI#p#J",thread_set_affinity}, {"rcrVFJsQWRY#p#J",thread_get_affinity},
+-        {"GBUY7ywdULE#p#J",thread_rename}, {"3PtV6p3QNX4#p#J",thread_equal},
++        {"GBUY7ywdULE#p#J",thread_rename}, {"3PtV6p3QNX4#p#J",sce_thread_equal},
+         {"wtkt-teR1so#I#J",posix_attr_init}, {"zHchY8ft5pk#I#J",posix_attr_destroy},
+         {"E+tyo3lp5Lw#I#J",posix_attr_set_detach}, {"2Q0z6rnBrTE#I#J",posix_attr_set_stack},
+         {"euKRgm0Vn2M#I#J",posix_attr_set_param}, {"OxhIB8LB-PQ#I#J",posix_create},
+-- 
+2.50.1.windows.1
+
