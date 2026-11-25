@@ -1,7 +1,7 @@
 From c6cbc9a25a74b5ef8505486ad396a587144d2df5 Mon Sep 17 00:00:00 2001
 From: ChronoRixun <174843372+ChronoRixun@users.noreply.github.com>
 Date: Wed, 25 Nov 2026 05:25:02 -0600
-Subject: [PATCH 3/3] Show 20: stop texture streaming from stalling the GPU
+Subject: [PATCH 3/5] Show 20: stop texture streaming from stalling the GPU
  thread
 
 MLB The Show 20 streams textures through sceKernelMemoryPoolBatch. Each

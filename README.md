@@ -13,8 +13,8 @@ and the port notes. No game files are included.
 | Area | State |
 |---|---|
 | Boot, menus, presentation | Works: title screen, main menu, team/stadium/starter selection, lineup and pitcher intros |
-| Exhibition game | Plays; batting runs at about 15-23 FPS, menus and most other scenes 40-60 FPS |
-| Player equipment textures | **Known bug**: cleats, gloves and catcher gear change between designs from frame to frame |
+| Exhibition game | Plays; batting about 36 FPS, presentation and most other scenes 40-60 FPS |
+| Player textures | Steady; the finest texture detail is capped at 512 pixels (see docs/NOTES.md) |
 | Franchise, March to October, Road to the Show, Home Run Derby | Not tested yet |
 | Diamond Dynasty and online modes | Not available (a later phase) |
 

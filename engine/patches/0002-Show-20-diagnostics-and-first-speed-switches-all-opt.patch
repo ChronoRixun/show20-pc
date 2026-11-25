@@ -1,7 +1,7 @@
 From 6918bcd5cdabad15db4f5397c0d6c5e8897be9e0 Mon Sep 17 00:00:00 2001
 From: ChronoRixun <174843372+ChronoRixun@users.noreply.github.com>
 Date: Wed, 25 Nov 2026 04:16:40 -0600
-Subject: [PATCH 2/3] Show 20 diagnostics and first speed switches (all opt-in)
+Subject: [PATCH 2/5] Show 20 diagnostics and first speed switches (all opt-in)
 
 - IT_GET_LOD_STATS: warn once; BB_SHOW20_LOD_STATS=1 answers it with
   feedback banks (BB_SHOW20_LOD_STATS_TRACE=1 logs the packets).

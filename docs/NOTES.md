@@ -28,20 +28,25 @@ named the problem directly.
    thread needs for every buffer range check. The lock was held about 70% of the time at bat.
    The search now sorts once and sweeps, and each batch entry locks separately. Batting went
    from about 5 FPS to 15-23 FPS.
-5. **Opt-in switches and diagnostics** (off unless set):
+5. **Texture LOD statistics.** Show 20's texture streamer keeps or drops the mips of each
+   texture according to GPU LOD statistics (the PM4 GET_LOD_STATS packet: per counter bank,
+   the finest mip sampled and a hit count). With no answer every texture asked for its finest
+   mip, the texture pool was over budget on every pass, and the top mips of player textures
+   were dropped and reloaded on a cycle of about three frames: cleats, gloves and catcher gear
+   switched between designs, and about 390 pool commits and decommits per second rebuilt
+   textures. The runtime now answers with the mips bound in the frame, capped at 512 pixels on
+   the longer side (1024 and above brought the churn back). Batting went from about 23 to
+   36 FPS. `BB_SHOW20_LOD_STATS=0` turns it off, `BB_SHOW20_LOD_MAX_DIM=<px>` changes the cap.
+6. **Opt-in switches and diagnostics** (off unless set):
    `BB_SHOW20_COMPUTE_PIPE=1` (compute packets do not drain the draw pipeline),
-   `BB_SHOW20_CLAMP_CACHE=1` (cached buffer range checks), `BB_SHOW20_LOD_STATS=1`
-   (answers the GPU's texture LOD statistics packet), `BB_CLAMP_STATS=1`,
+   `BB_SHOW20_CLAMP_CACHE=1` (cached buffer range checks), `BB_CLAMP_STATS=1`,
    `BB_SHOW20_DISPATCH_STATS=1`, `BB_TEXTURE_TRACE_TRIGGER`, `BB_TSHARP_TRACE_PS`.
 
 ## Known problems
 
-- **Equipment textures change between frames.** The batter's cleats show three different
-  designs in consecutive frames; the catcher's gear and glove switch colours. The texture
-  descriptors of every batter draw are identical on every frame and the cached images are not
-  re-uploaded, so the cause is in how GPU-composed equipment textures reach the sampled image.
-  Under investigation.
-- **Batting frame rate** is 15-23 FPS. The remaining cost is mostly in recording about 2,300
+- **Texture detail** is capped at 512 pixels per texture; close-ups can look softer than on a
+  PS4. Reporting the mips the GPU really samples would lift the cap.
+- **Batting frame rate** is about 36 FPS. Much of the remaining cost is recording about 2,300
   to 2,750 mesh-deformation compute dispatches per frame.
 - After about 17 minutes of play one session lost the GPU device again (a read of an invalid
   GPU address). Not reproduced yet.

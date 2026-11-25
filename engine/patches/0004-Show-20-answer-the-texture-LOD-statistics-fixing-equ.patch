@@ -1,0 +1,333 @@
+From d5549d32c5d22a9086279f1ff69acdffabca1e7d Mon Sep 17 00:00:00 2001
+From: ChronoRixun <174843372+ChronoRixun@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 07:41:33 -0600
+Subject: [PATCH 5/5] Show 20: answer the texture LOD statistics, fixing
+ equipment flicker
+
+Show 20's texture streamer decides which mips of each texture to keep from
+GPU LOD statistics (PM4 GET_LOD_STATS, per-bank finest mip and hit count).
+Without an answer every tracked texture asked for its finest mip, the pool
+was over budget on every pass, and the top mips of player textures were
+decommitted and recommitted on a cycle of about three frames: cleats, gloves
+and catcher gear switched between designs, and ~390 pool commits and
+decommits per second re-created textures. The runtime now answers the packet
+for Show 20 with the mips bound in the frame, capped at 512 pixels on the
+longer side (1024 and above brought the churn back). At bat the pool is
+steady and batting runs at about 36-37 FPS (was 23).
+
+- BB_SHOW20_LOD_STATS=0 turns the answer off; BB_SHOW20_LOD_MAX_DIM=<px>
+  (0 = no cap), BB_SHOW20_LOD_FLOOR=<n>, BB_SHOW20_LOD_HOLD=1 bound it.
+- Texture descriptor trace: several shaders, LOD and image state per row.
+- Texture trace lists up to 64 images per cause and flip.
+Only CUSA17357 is affected.
+---
+ .../renderer_vulkan/vk_rasterizer.cpp         | 152 ++++++++++++++++--
+ .../texture_cache/texture_cache.cpp           |  25 ++-
+ .../video_core/texture_cache/texture_cache.h  |  15 ++
+ 3 files changed, 181 insertions(+), 11 deletions(-)
+
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index c22905b..f890eeb 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -1698,13 +1698,31 @@ void AppendVSharpSample(std::string& row, const char* label, std::span<const u8>
+ 
+ void Rasterizer::TraceTextureSharps(const GraphicsPipeline* pipeline, bool indexed,
+                                    u32 index_offset, VAddr indirect_args) {
+-    static const u64 wanted = [] {
++    // BB_TSHARP_TRACE_PS=<hash>[,<hash>...]: the pixel shaders traced. Commas, semicolons and
++    // white space separate the hashes: a list joined from a text file with CR LF line ends
++    // ("hash\r,hash\r,...") used to stop after its first hash, and only that shader was traced.
++    static const std::vector<u64> wanted_list = [] {
++        std::vector<u64> list;
+         const char* env = std::getenv("BB_TSHARP_TRACE_PS");
+-        return env ? u64(std::strtoull(env, nullptr, 16)) : u64{0};
++        for (const char* p = env; p && *p;) {
++            if (*p == ',' || *p == ';' || *p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
++                ++p;
++                continue;
++            }
++            char* end;
++            const u64 value = std::strtoull(p, &end, 16);
++            if (end == p) {
++                break;
++            }
++            list.push_back(value);
++            p = end;
++        }
++        return list;
+     }();
+-    if (!wanted) {
++    if (wanted_list.empty()) {
+         return;
+     }
++    const u64 wanted = wanted_list.front();
+     static const bool trace_buffers = [] {
+         const char* env = std::getenv("BB_TSHARP_TRACE_BUFFERS");
+         return env && std::strcmp(env, "1") == 0;
+@@ -1739,16 +1757,18 @@ void Rasterizer::TraceTextureSharps(const GraphicsPipeline* pipeline, bool index
+         if (!remaining && trigger && std::remove(trigger) == 0) {
+             const char* env = std::getenv("BB_TSHARP_TRACE_FRAMES");
+             remaining = u32(std::clamp(env ? std::strtol(env, nullptr, 10) : 6L, 1L, 60L));
+-            fmt::print("TSHARP armed ps={:016x} first_frame={} frames={} "
++            fmt::print("TSHARP armed ps={:016x} shaders={} first_frame={} frames={} "
+                        "boundary_display={:#x} boundary_ps={:016x}\n",
+-                       wanted, frame, remaining, color, ps ? ps->pgm_hash : 0);
++                       wanted, wanted_list.size(), frame, remaining, color,
++                       ps ? ps->pgm_hash : 0);
+             std::fflush(stdout);
+         }
+         if (!trace_buffers) {
+             return;
+         }
+     }
+-    if (!remaining || !ps || ps->pgm_hash != wanted) {
++    if (!remaining || !ps ||
++        std::find(wanted_list.begin(), wanted_list.end(), ps->pgm_hash) == wanted_list.end()) {
+         return;
+     }
+     ++draw;
+@@ -1771,11 +1791,11 @@ void Rasterizer::TraceTextureSharps(const GraphicsPipeline* pipeline, bool index
+     const VAddr depth = regs.depth_buffer.DepthValid() ? regs.depth_buffer.DepthAddress() : 0;
+     const auto ud = ps->UserData();
+     const auto flat = ps->FlatUserData();
+-    const auto sources = TSharpSources(wanted, flat.size());
++    const auto sources = TSharpSources(ps->pgm_hash, flat.size());
+     const auto* prepared = FindPreparedStage(*ps);
+     fmt::print("TSHARP draw frame={} draw={} vs={:016x} ps={:016x} color={:#x} depth={:#x} "
+                "ib={:#x} args={:#x} indices={} instances={} reg_index_offset={} prep={} flat={}\n",
+-               frame, draw, vs ? vs->pgm_hash : 0, wanted, color, depth, ib, indirect_args,
++               frame, draw, vs ? vs->pgm_hash : 0, ps->pgm_hash, color, depth, ib, indirect_args,
+                indirect_args ? 0 : regs.num_indices, regs.num_instances.NumInstances(),
+                u32(regs.index_offset), prepared != nullptr, flat.size());
+ 
+@@ -1928,6 +1948,57 @@ void Rasterizer::TraceTextureSharps(const GraphicsPipeline* pipeline, bool index
+                 }
+             }
+         }
++        // The fields MLB The Show 20's texture streaming works with (which mips the view may
++        // use, and the statistics bank the descriptor reports to), the cached image at that
++        // address, and a look at the guest bytes of the first mips: "u" not mapped, "z" all
++        // zero, else a hash of the first and of the last 4 KiB of the mip.
++        row += fmt::format(" lod=min{:.2f}/base{}/last{} cnt={} bank={} warn={:.2f}",
++                           double(u32(bound.min_lod)) / 256.0, u32(bound.base_level),
++                           u32(bound.last_level), u32(bound.lod_hw_cnt_en),
++                           u32(bound.counter_bank_id), double(u32(bound.min_lod_warn)) / 256.0);
++        if (const VAddr address = bound.Address(); address != 0 && !image.is_r128) {
++            const VideoCore::ImageInfo info{bound, image};
++            const auto cached = texture_cache.DescribeImageAt(address);
++            if (cached.exact) {
++                row += fmt::format(" img=uid{}/{}x{}/mips{}/flags{:#x}/age{}", cached.uid,
++                                   cached.width, cached.height, cached.levels, cached.flags,
++                                   cached.age);
++            } else if (cached.uid) {
++                row += fmt::format(" img=none over=uid{}@{:#x}/{}x{}/mips{}", cached.uid,
++                                   cached.address, cached.width, cached.height, cached.levels);
++            } else {
++                row += " img=none";
++            }
++            static thread_local std::array<u8, 4096> head, tail;
++            const u32 mips = std::min<u32>(info.resources.levels, 4);
++            for (u32 m = 0; m < mips; ++m) {
++                const auto& mip = info.mips_layout[m];
++                if (mip.size == 0 || !IsMapped(address + mip.offset, mip.size)) {
++                    row += fmt::format(" g{}=u", m);
++                    continue;
++                }
++                const size_t bytes = std::min<size_t>(mip.size, head.size());
++                const size_t got_head =
++                    memory->TryReadBacking(address + mip.offset, head.data(), bytes);
++                const size_t got_tail = memory->TryReadBacking(
++                    address + mip.offset + mip.size - bytes, tail.data(), bytes);
++                if (got_head != bytes || got_tail != bytes) {
++                    row += fmt::format(" g{}=u", m);
++                    continue;
++                }
++                const auto zero = [bytes](const std::array<u8, 4096>& data) {
++                    return std::all_of(data.begin(), data.begin() + bytes,
++                                       [](u8 value) { return value == 0; });
++                };
++                if (zero(head) && zero(tail)) {
++                    row += fmt::format(" g{}=z", m);
++                } else {
++                    row += fmt::format(" g{}={:08x}/{:08x}", m,
++                                       u32(XXH3_64bits(head.data(), bytes)),
++                                       u32(XXH3_64bits(tail.data(), bytes)));
++                }
++            }
++        }
+         fmt::print("{}\n", row);
+     }
+ }
+@@ -4227,8 +4298,11 @@ static void RejectTexture(VAddr address, const VideoCore::ImageInfo& info, const
+ namespace {
+ bool Show20LodStatsEnabled() {
+     static const bool enabled = [] {
++        // On by default for Show 20: without an answer its texture streamer evicts and reloads
++        // the top mips of player textures every frame (equipment flicker, pool churn).
++        // BB_SHOW20_LOD_STATS=0 turns it off.
+         const char* env = std::getenv("BB_SHOW20_LOD_STATS");
+-        return Show23Gfx::g_show20 && env && env[0] == '1';
++        return Show23Gfx::g_show20 && !(env && env[0] == '0');
+     }();
+     return enabled;
+ }
+@@ -4256,11 +4330,13 @@ bool Rasterizer::WriteShow20LodStats(VAddr address, u32 size_field) {
+     // as use of the finest mip in that view. Mip 15 leaves an unused Show 20 bank out of the
+     // streamer's request loop.
+     std::array<u64, 256> result{};
++    std::array<u32, 16> by_mip{};
+     u32 used = 0;
+     for (size_t i = 0; i < result.size(); ++i) {
+         const auto& bank = show20_lod_stats[i];
+         result[i] = (u64(bank.finest_mip) << 56) | bank.count;
+         used += bank.count != 0;
++        by_mip[bank.count != 0 ? bank.finest_mip & 15 : 15] += bank.count != 0;
+     }
+     static_assert(sizeof(result) == BankBytes);
+     if (!memory->TryWriteBacking(std::bit_cast<void*>(address + result_offset),
+@@ -4274,6 +4350,15 @@ bool Rasterizer::WriteShow20LodStats(VAddr address, u32 size_field) {
+         std::printf("Show 20 LOD feedback: bank=%#x used=%u at %#llx\n", result_offset, used,
+                     static_cast<unsigned long long>(address));
+     }
++    // Every 512th reply (40 lines at most): how many banks were bound and the mips reported
++    // for them, so a run at bat shows what the streamer was told.
++    static u32 replies = 0, summaries = 0;
++    if (++replies % 512 == 0 && summaries < 40) {
++        ++summaries;
++        std::printf("Show 20 LOD feedback: reply %u used=%u mips 0:%u 1:%u 2:%u 3:%u 4:%u 5+:%u\n",
++                    replies, used, by_mip[0], by_mip[1], by_mip[2], by_mip[3], by_mip[4],
++                    used - by_mip[0] - by_mip[1] - by_mip[2] - by_mip[3] - by_mip[4]);
++    }
+     return true;
+ }
+ 
+@@ -4288,8 +4373,55 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
+             }
+             const auto sharp = prepared ? prepared->image_sharps[i] : desc.GetSharp(stage);
+             if (sharp.lod_hw_cnt_en && sharp.Address()) {
++                // BB_SHOW20_LOD_WANT_FINEST=1: report every bound bank as wanting mip 0
++                // (the finest detail), instead of the finest mip already in the view.
++                static const bool want_finest = [] {
++                    const char* env = std::getenv("BB_SHOW20_LOD_WANT_FINEST");
++                    return env && env[0] == '1';
++                }();
++                // The game's streamer (reader at 0x16de20 of the eboot) keeps the mips from
++                // the reported one down and asks for those not loaded; the mips above it age
++                // out. A reply of mip 0 for every bound texture asks for more than its pool
++                // holds, and it then swaps the top mips of each texture out and in every few
++                // frames. Until the mip the GPU really sampled is measured, bounds on the
++                // reply:
++                //   BB_SHOW20_LOD_FLOOR=<n>     no bank reports a finer mip than n
++                //   BB_SHOW20_LOD_MAX_DIM=<px>  nor a mip larger than px on its longer side
++                //   BB_SHOW20_LOD_HOLD=1        nor a mip finer than the descriptor's minimum
++                //                               LOD (the streamer raises it when it drops a
++                //                               mip, at 0x16e1a9): what is loaded stays, nothing
++                //                               finer is asked for
++                static const u32 lod_floor = [] {
++                    const char* env = std::getenv("BB_SHOW20_LOD_FLOOR");
++                    return env ? u32(std::clamp(std::strtol(env, nullptr, 10), 0L, 14L)) : 0u;
++                }();
++                static const u32 lod_max_dim = [] {
++                    // 512 by default: the largest cap that keeps Show 20's texture pool steady at
++                    // bat (1024 and 2048 brought the evict/reload churn back). 0 = no cap.
++                    const char* env = std::getenv("BB_SHOW20_LOD_MAX_DIM");
++                    return env ? u32(std::clamp(std::strtol(env, nullptr, 10), 0L, 16384L)) : 512u;
++                }();
++                static const bool lod_hold = [] {
++                    const char* env = std::getenv("BB_SHOW20_LOD_HOLD");
++                    return env && env[0] == '1';
++                }();
++                u32 mip = want_finest ? 0u : u32(sharp.base_level);
++                if (lod_hold) {
++                    mip = std::max(mip, u32(sharp.min_lod) >> 8);
++                }
++                if (lod_max_dim) {
++                    const u32 dim = std::max(u32(sharp.width), u32(sharp.height)) + 1;
++                    while (mip < 14 && (dim >> mip) > lod_max_dim) {
++                        ++mip;
++                    }
++                }
++                mip = std::max(mip, lod_floor);
++                // A mip past the end of the chain reads as "texture not used".
++                mip = std::min(mip, std::max(u32(sharp.last_level), u32(sharp.base_level)));
+                 auto& bank = show20_lod_stats[sharp.counter_bank_id];
+-                bank.finest_mip = std::min(bank.finest_mip, u8(sharp.base_level));
++                bank.finest_mip = want_finest && !lod_floor && !lod_max_dim && !lod_hold
++                                      ? u8(0)
++                                      : std::min(bank.finest_mip, u8(mip));
+                 bank.count = std::min(bank.count + 1, 0xffffffu);
+             }
+         }
+diff --git a/gpu/shadps4/video_core/texture_cache/texture_cache.cpp b/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
+index ba3d904..e26c896 100644
+--- a/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
++++ b/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
+@@ -38,7 +38,7 @@ static constexpr u64 NumFramesBeforeRemoval = 32;
+ 
+ struct TextureCache::CacheTrace {
+     static constexpr u32 FrameLimit = 8;
+-    static constexpr size_t SamplesPerReason = 2;
++    static constexpr size_t SamplesPerReason = 64; // distinct images listed per cause and flip
+ 
+     struct Layout {
+         VAddr address{};
+@@ -1175,6 +1175,29 @@ ImageId TextureCache::FindImageFromRange(VAddr address, size_t size, bool ensure
+     return {};
+ }
+ 
++TextureCache::ImageAtAddress TextureCache::DescribeImageAt(VAddr address) {
++    std::scoped_lock lock{mutex};
++    ImageAtAddress result{};
++    ForEachImageInRegion(address, 1, [&](ImageId, Image& image) {
++        const bool exact = image.info.guest_address == address;
++        const u64 age = scheduler.CurrentTick() - image.tick_accessed_last;
++        if (result.uid != 0 && (result.exact != exact ? result.exact : result.age <= age)) {
++            return;
++        }
++        result = ImageAtAddress{
++            .exact = exact,
++            .uid = image.image_uid,
++            .address = image.info.guest_address,
++            .width = image.info.size.width,
++            .height = image.info.size.height,
++            .levels = image.info.resources.levels,
++            .flags = u32(image.flags) & ~u32(ImageFlagBits::Picked),
++            .age = age,
++        };
++    });
++    return result;
++}
++
+ ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc, ViewMemo* memo,
+                                      bool refresh) {
+     Image& image = slot_images[image_id];
+diff --git a/gpu/shadps4/video_core/texture_cache/texture_cache.h b/gpu/shadps4/video_core/texture_cache/texture_cache.h
+index 97a3aa6..4874402 100644
+--- a/gpu/shadps4/video_core/texture_cache/texture_cache.h
++++ b/gpu/shadps4/video_core/texture_cache/texture_cache.h
+@@ -117,6 +117,21 @@ public:
+         return registry_generation.load(std::memory_order_acquire);
+     }
+ 
++    /// bbport diagnosis (the T# trace, BB_TSHARP_TRACE_PS): the registered image that starts
++    /// at an address (exact), or else one that covers it; uid 0 when there is none. Of several
++    /// the one used last. Nothing is created or refreshed.
++    struct ImageAtAddress {
++        bool exact{};
++        u64 uid{};
++        VAddr address{};
++        u32 width{};
++        u32 height{};
++        u32 levels{};
++        u32 flags{};
++        u64 age{}; ///< scheduler ticks since the image was last used
++    };
++    [[nodiscard]] ImageAtAddress DescribeImageAt(VAddr address);
++
+     /// bbport: ends the trace interval at a guest display flip, if tracing is armed.
+     void TraceFlip(VAddr display_address);
+ 
+-- 
+2.50.1.windows.1
+
