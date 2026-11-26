@@ -1,0 +1,144 @@
+import json
+import unittest
+import uuid
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from unittest.mock import patch
+
+from dd import DDRequestError, TEAM_ID, LocalProfile
+from protocol import ACCOUNT_ID
+from server import LocalSession
+from test_cpu import catalogue, game_data
+
+
+class PackShopTests(unittest.TestCase):
+    def setUp(self):
+        self.folder = Path(__file__).resolve().parent / f".shop-test-{uuid.uuid4().hex}"
+        self.folder.mkdir()
+        self.path = self.folder / "player.json"
+        self.addCleanup(self.folder.rmdir)
+        self.addCleanup(self.path.unlink, missing_ok=True)
+        self.catalog = catalogue()
+        for index, (attrs, _) in enumerate(self.catalog.values()):
+            attrs["rarity_id"] = str(index % 5)
+        self.log = []
+
+    def open(self, *, collection="all", stubs=1000):
+        self.profile = LocalProfile(self.path, starting_stubs=stubs, starting_tickets=0,
+                                    collection=collection, catalog=self.catalog)
+        self.session = LocalSession(None, 10200, profile=self.profile, log=self.log.append)
+
+    def dispatch(self, route, *, blob=None, **params):
+        xml = self.session.service_reply(route, json.dumps(params), {} if blob is None else {"game_data": blob}, None)
+        self.assertIsNotNone(xml, route)
+        doc = ET.fromstring(xml)
+        self.assertEqual(doc.findtext("status/id"), "0", route)
+        return doc.find("response")
+
+    def shelf(self):
+        return self.dispatch("show_shop_product.view", filter="PACKS").findall("products/product")
+
+    def buy(self, product):
+        return self.dispatch("show_shop_product.buy", product_id=int(product.get("id")), quantity=1).find("purchase")
+
+    def packs(self, route="inventory.view_packs"):
+        return self.dispatch(route).findall("items/item")
+
+    def test_low_wallet_keeps_offer_and_leaves_save_intact(self):
+        self.open(stubs=199)
+        product = self.shelf()[0]
+        self.assertEqual(product.get("cost"), "200")
+        snapshot = self.path.read_bytes()
+        with self.assertRaisesRegex(DDRequestError, "Not enough Stubs"):
+            self.buy(product)
+        self.assertEqual(self.path.read_bytes(), snapshot)
+        self.assertEqual(self.packs(), [])
+        self.assertEqual(self.shelf()[0].get("id"), product.get("id"))
+
+    def test_offer_replays_across_restart_and_shelf_refresh(self):
+        self.open()
+        products = self.shelf()
+        self.assertEqual([row.get("texture_name") for row in products], ["PACK_THESHOW", "PACK_BALLINHABIT"])
+        product = products[0]
+        bought = self.buy(product)
+        self.assertEqual(bought.get("item_type_id"), "4")
+        self.open()
+        self.assertEqual(self.buy(product).attrib, bought.attrib)
+        owned, = self.packs()
+        self.assertEqual(owned.get("quantity"), "1")
+        self.assertEqual(owned.get("type_id"), "4")
+        self.assertNotEqual(owned.get("id"), product.get("id"))
+        pending = self.dispatch("inventory.check_pending_items")
+        self.assertEqual(pending.find("items/item").get("id"), owned.get("id"))
+        self.assertEqual(pending.find("final_result").attrib, {
+            "winning_index": "-1", "last_index": "0", "has_more": "false",
+        })
+        self.dispatch("show_shop_product.purchase_complete", purchase_uuid=bought.get("uuid"))
+        self.dispatch("show_shop_product.purchase_complete", purchase_uuid=bought.get("uuid"))
+        refreshed = self.shelf()[0]
+        self.assertNotEqual(refreshed.get("id"), product.get("id"))
+        self.assertEqual(self.buy(product).attrib, bought.attrib)
+        self.assertEqual(self.profile.wallet["stubs"], 800)
+        self.assertNotEqual(self.buy(refreshed).get("uuid"), bought.get("uuid"))
+        self.assertEqual(self.profile.wallet["stubs"], 600)
+        self.assertEqual(len({item.get("id") for item in self.packs()}), 2)
+
+    def test_open_replay_keeps_duplicate_quantities_and_wallet(self):
+        self.open()
+        _, premium = self.shelf()
+        self.buy(premium)
+        pack_id = self.packs()[0].get("id")
+        first = self.dispatch("inventory.open_pack", item_id=pack_id)
+        reveal = first.findall("items/item")
+        self.assertEqual(len({item.get("id") for item in reveal}), 4)
+        self.assertIn(reveal[-1].get("rarity_id"), ("3", "4"))
+        for item in reveal:
+            self.assertEqual((item.get("quantity"), item.get("is_new"), item.get("quick_sell_value")),
+                             ("2", "0", "0"))
+        self.open()
+        saved = self.path.read_bytes()
+        self.assertEqual(ET.tostring(self.dispatch("inventory.open_pack", item_id=pack_id)), ET.tostring(first))
+        self.assertEqual(self.path.read_bytes(), saved)
+        self.assertEqual(self.profile.wallet["stubs"], 500)
+        self.assertEqual(self.packs(), [])
+        self.assertEqual(self.packs("inventory.check_pending_items"), [])
+        owned = self.dispatch("inventory.view")
+        for item in reveal:
+            self.assertEqual(owned.find(f"items/item[@id='{item.get('id')}']").get("quantity"), "2")
+
+    def test_fresh_can_earn_first_pack_and_add_new_cards(self):
+        self.open(collection="fresh", stubs=0)
+        self.assertFalse(self.profile.data["inventory"])
+        self.dispatch("arena_team.create", name="Home Club")
+        starter = set(self.profile.data["inventory"])
+        self.assertEqual(len(starter), 27)
+        self.assertEqual(len(self.profile.data["squad"]["bench"]), 5)
+        roster = self.dispatch("arena_team.view", player_id=ACCOUNT_ID).find("arena_players")
+        self.assertEqual(len(roster), 26)
+        self.dispatch("game_player.create_game_and_join_server_cpu")
+        self.dispatch("arena_squad.get_loading_screen", home_team_id=TEAM_ID, away_team_id=1)
+        self.dispatch("mlb_game.create", blob=game_data(str(uuid.uuid4()), innings=1))
+        self.assertEqual(self.profile.wallet["stubs"], 200)
+        self.buy(self.shelf()[0])
+        pack = self.packs()[0].get("id")
+        with patch("shop.RANDOM.choice", side_effect=lambda items: next(
+                (item for item in items if item not in starter), items[0])):
+            reveal = self.dispatch("inventory.open_pack", item_id=pack).findall("items/item")
+        newly_owned = {item.get("id") for item in reveal if item.get("is_new") == "1"}
+        self.assertTrue(newly_owned)
+        self.open(collection="fresh")
+        collection = {item.get("id") for item in self.dispatch("inventory.view_collection").findall("items/item")}
+        self.assertEqual(collection, starter | newly_owned)
+        self.assertEqual(self.profile.wallet["stubs"], 0)
+
+    def test_market_and_paid_checkout_remain_disabled(self):
+        self.open()
+        self.assertEqual(self.dispatch("show_shop_product.view_psn").findall("products/product"), [])
+        self.assertEqual(self.dispatch("show_shop_product.view", filter="STUBS").findall("products/product"), [])
+        self.assertEqual(self.dispatch("marketplace.view").findall("items/item"), [])
+        before = self.path.read_bytes()
+        for route in ("show_shop_product.redeem", "marketplace.submit_order", "marketplace.cancel_order",
+                      "inventory.quick_sell"):
+            with self.subTest(route=route), self.assertRaises(DDRequestError):
+                self.dispatch(route)
+        self.assertEqual(self.path.read_bytes(), before)

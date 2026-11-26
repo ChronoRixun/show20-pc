@@ -620,8 +620,8 @@ COLLECTION_ROUTES = {"collection.view_groups", "collection.view_collections", "c
 CONTENT_ACTIONS = {
     "arena_squad.creation_pick_a_card", "arena_squad.delete", "arena_squad.dupe",
     "arena_tutorial.debug.advance", "arena_tutorial.debug.complete", "arena_tutorial.debug.reset",
-    "collection.advance", "inventory.quick_sell", "marketplace.submit_order", "mission.advance",
-    "mission.discard", "mlb_master.debug_operation", "show_shop_product.redeem_all",
+    "collection.advance", "mission.advance",
+    "mission.discard", "mlb_master.debug_operation",
     "singles_mission.reset_mission",
 }
 DD_ROUTES = frozenset(ENTRY_LISTS) | TEAM_WRITES | LINEUP_READS | SQUAD_WRITES | COLLECTION_ROUTES | CONTENT_ACTIONS | {

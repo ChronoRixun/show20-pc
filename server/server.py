@@ -24,6 +24,7 @@ from protocol import (
     frame, parse_request, parse_session_key, public_offer, service_answer, string, ticket,
 )
 from rosters import prepare_rosters
+from shop import SHOP_ROUTES, PackShop
 
 
 DEFAULT_KEYS = Path(__file__).resolve().parent / "keys"
@@ -188,6 +189,7 @@ class LocalSession:
         self.rosters = {} if rosters is None else rosters
         self.profile = profile
         self.cpu = CpuGames(profile, log, uniform=uniform, innings=innings) if profile is not None else None
+        self.shop = PackShop(profile, log) if profile is not None else None
         self.counter = itertools.count(1)
         self.valid_ticket = None
         self.expiry = None
@@ -206,7 +208,7 @@ class LocalSession:
 
     def service_reply(self, name, params, blobs, roster):
         if self.profile is not None:
-            if name in DD_ROUTES or name in CPU_ROUTES:
+            if name in DD_ROUTES or name in CPU_ROUTES or name in SHOP_ROUTES:
                 try:
                     query = json.loads(params) if params else {}
                 except (ValueError, RecursionError):
@@ -215,8 +217,12 @@ class LocalSession:
                     if name in TEAM_WRITES or name in SQUAD_WRITES:
                         raise DDRequestError("Invalid team or squad settings.")
                     query = {}
-                inner = (self.cpu.reply(name, query, blobs) if name in CPU_ROUTES
-                         else entry_reply(self.profile, name, query, blobs))
+                if name in SHOP_ROUTES:
+                    inner = self.shop.reply(name, query)
+                elif name in CPU_ROUTES:
+                    inner = self.cpu.reply(name, query, blobs)
+                else:
+                    inner = entry_reply(self.profile, name, query, blobs)
                 return envelope(inner) if inner is not None else None
             stubs = self.profile.wallet["stubs"]
             tickets = self.profile.wallet["tickets"]
