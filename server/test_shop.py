@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from dd import DDRequestError, TEAM_ID, LocalProfile
 from protocol import ACCOUNT_ID
+from shop import OFFER_BASE, instance_id
 from server import LocalSession
 from test_cpu import catalogue, game_data
 
@@ -58,7 +59,7 @@ class PackShopTests(unittest.TestCase):
     def test_offer_replays_across_restart_and_shelf_refresh(self):
         self.open()
         products = self.shelf()
-        self.assertEqual([row.get("texture_name") for row in products], ["PACK_THESHOW", "PACK_BALLINHABIT"])
+        self.assertEqual([row.get("texture_name") for row in products[:2]], ["PACK_THESHOW", "PACK_BALLINHABIT"])
         product = products[0]
         bought = self.buy(product)
         self.assertEqual(bought.get("item_type_id"), "4")
@@ -85,7 +86,7 @@ class PackShopTests(unittest.TestCase):
 
     def test_open_replay_keeps_duplicate_quantities_and_wallet(self):
         self.open()
-        _, premium = self.shelf()
+        premium = self.shelf()[1]
         self.buy(premium)
         pack_id = self.packs()[0].get("id")
         first = self.dispatch("inventory.open_pack", item_id=pack_id)
@@ -142,3 +143,117 @@ class PackShopTests(unittest.TestCase):
             with self.subTest(route=route), self.assertRaises(DDRequestError):
                 self.dispatch(route)
         self.assertEqual(self.path.read_bytes(), before)
+
+    def product(self, name):
+        return next(row for row in self.shelf() if row.get("name") == name)
+
+    def test_bundle_bulk_and_rotating_offer_keep_every_purchase(self):
+        self.open(stubs=100_000)
+        bundle = self.product("The Show 5-Pack Box")
+        key = int(bundle.get("id"))
+        price = int(bundle.get("cost"))
+        self.assertEqual((bundle.get("purchase_limit"), bundle.get("time_remaining")), ("0", "0"))
+        first = self.dispatch("show_shop_product.buy", product_id=key, quantity=2).find("purchase")
+        self.assertEqual(len(self.packs()), 10)
+        self.open()
+        self.assertEqual(self.dispatch("show_shop_product.buy", product_id=key, quantity=2).find("purchase").attrib,
+                         first.attrib)
+        self.assertEqual(self.profile.wallet["stubs"], 100_000 - 2 * price)
+        with self.assertRaisesRegex(DDRequestError, "different quantity"):
+            self.dispatch("show_shop_product.buy", product_id=key, quantity=1)
+        self.buy(self.product("The Show 5-Pack Box"))
+        self.assertEqual(len(self.packs()), 15)
+        self.assertEqual(self.profile.wallet["stubs"], 100_000 - 3 * price)
+
+    def test_team_pack_keeps_club_and_copies_above_999(self):
+        self.open()
+        state = dict(self.profile.data, inventory={key: 999 for key in self.catalog})
+        self.profile.save(state)
+        self.buy(self.product("Baltimore Orioles Team Pack"))
+        cards = self.dispatch("inventory.open_pack", item_id=self.packs()[0].get("id")).findall("items/item")
+        self.assertEqual(len(cards), 4)
+        self.assertTrue(all(card.get("team_id") == "0" and card.get("quantity") == "1000" for card in cards))
+
+    def test_choice_candidates_and_receipt_survive_two_restarts(self):
+        players = (("Luis Robert", 99), ("Nolan Ryan", 99), ("Rogers Hornsby", 99),
+                   ("Kenny Lofton", 98), ("Eric Gagne", 98), ("Jorge Posada", 96))
+        for index, (name, rating) in enumerate(players, 3000):
+            card = next(iter(self.catalog.values()))[0]
+            first, last = name.split()
+            self.catalog[str(index)] = (dict(card, id=str(index), roster_player_id=str(index), name=name,
+                                             first_name=first, last_name=last, series="Awards",
+                                             rarity_id="4", rank=str(rating)), False)
+        self.open(stubs=50_000)
+        product = self.product("Beach Ball Choice Pack")
+        self.assertEqual(product.get("item_type_id"), "6")
+        receipt = self.buy(product)
+        self.assertEqual(receipt.get("item_type_id"), "6")
+        owned = self.packs()[0]
+        key = owned.get("id")
+        self.assertEqual((owned.get("type_id"), owned.get("item_draft_pack_id")), ("6", key))
+        before = dict(self.profile.data["inventory"])
+        first = self.dispatch("inventory.draft_pack_open", item_id=key)
+        cards = first.findall("draft/picks_current/item")
+        self.assertEqual(len(cards), 3)
+        self.assertTrue(all(card.get("rank") == "99" for card in cards)
+                        or all(96 <= int(card.get("rank")) <= 98 for card in cards))
+        self.assertEqual(self.profile.data["inventory"], before)
+        self.open()
+        self.assertEqual(ET.tostring(self.dispatch("inventory.draft_pack_open", item_id=key)), ET.tostring(first))
+        selected = cards[0].get("id")
+        params = dict(item_draft_pack_id=key, current_round=0, item_pick_ids=selected)
+        with self.assertRaises(DDRequestError):
+            self.dispatch("inventory.draft_pack_submit_picks", **dict(params, item_pick_ids="1"))
+        done = self.dispatch("inventory.draft_pack_submit_picks", **params)
+        self.assertEqual(done.find("draft").get("picks_total"), "0")
+        self.assertEqual(done.find("draft/picks_previous/item").get("id"), selected)
+        self.assertEqual(self.profile.data["inventory"], dict(before, **{selected: 2}))
+        self.open()
+        self.assertEqual(ET.tostring(self.dispatch("inventory.draft_pack_submit_picks", **params)), ET.tostring(done))
+        self.assertEqual(self.packs(), [])
+        self.assertEqual(self.profile.wallet["stubs"], 10_000)
+
+    def test_original_unopened_pack_survives_catalogue_expansion(self):
+        self.open()
+        offer_id = str(OFFER_BASE + 1)
+        state = dict(self.profile.data, shop={"offers": {offer_id: {
+            "receipt": str(uuid.uuid4()),
+            "pack": {"name": "Legacy Show Pack", "texture": "PACK_THESHOW", "cost": 200,
+                     "draws": [[50, 32, 12, 5, 1]] * 4},
+        }}})
+        self.profile.save(state)
+        self.open()
+        self.assertEqual(self.packs()[0].get("id"), instance_id(offer_id))
+        self.assertEqual(len(self.dispatch("inventory.open_pack", item_id=instance_id(offer_id))
+                             .findall("items/item")), 4)
+
+    def test_multiple_picks_are_distinct_and_replay_in_any_order(self):
+        for index in range(3):
+            item = str(4000 + index)
+            card = next(iter(self.catalog.values()))[0]
+            self.catalog[item] = (dict(card, id=item, roster_player_id=item, rarity_id="4", rank="91",
+                                       series="Topps Now"), False)
+        self.open(stubs=2000)
+        self.buy(self.product("Topps Now Launch Choice Pack"))
+        key = self.packs()[0].get("id")
+        opened = self.dispatch("inventory.draft_pack_open", item_id=key).find("draft")
+        self.assertEqual(opened.get("picks_total"), "2")
+        ids = [row.get("id") for row in opened.findall("picks_current/item")]
+        query = dict(item_draft_pack_id=key, current_round=0)
+        with self.assertRaises(DDRequestError):
+            self.dispatch("inventory.draft_pack_submit_picks", **query, item_pick_ids=f"{ids[0]},{ids[0]}")
+        first = self.dispatch("inventory.draft_pack_submit_picks", **query, item_pick_ids=",".join(ids[:2]))
+        again = self.dispatch("inventory.draft_pack_submit_picks", **query, item_pick_ids=",".join(ids[1::-1]))
+        self.assertEqual(ET.tostring(first), ET.tostring(again))
+        self.assertEqual(len(first.findall("draft/picks_previous/item")), 2)
+
+    def test_headliners_remain_available_after_five_purchases(self):
+        self.open(stubs=10_000)
+        paid = set()
+        for _ in range(6):
+            product = self.product("Headliners Set 2")
+            self.assertEqual(product.get("purchase_limit"), "0")
+            paid.add(self.buy(product).get("uuid"))
+        self.assertEqual(len(paid), 6)
+        self.assertEqual(len(self.packs()), 6)
+        self.assertEqual(self.profile.wallet["stubs"], 10_000 - 6 * 900)

@@ -1,4 +1,4 @@
-"""Build the local Show 20 catalogue from the base roster and archived item pages."""
+"""Build a local Show 20 catalogue from its roster and archived item pages."""
 
 import argparse
 import csv
@@ -14,6 +14,7 @@ from pathlib import Path
 
 
 CATALOGUE = Path(__file__).resolve().parent / "catalogue-local.json"
+CATALOGUE_108 = CATALOGUE.with_name("catalogue-108.json")
 DISC_ITEM_OFFSET = 1_000_000
 POSITIONS = ("P", "C", "1B", "2B", "3B", "SS", "LF", "CF", "RF", "DH")
 PITCH_ROLES = ("SP", "RP", "CP")
@@ -105,19 +106,27 @@ def descriptor(data, name):
     return fields, pos
 
 
-def art_index(game):
-    base = game / "PS4/UI/ART"
-    shots = {file.stem.upper(): file.stem for file in (base / "ACTIONSHOTS").glob("*.TX4")}
-    mugs = {file.stem.upper(): file.stem for file in (base / "MUGS").glob("*/*.TX4")}
+def game_file(game, update, relative):
+    if update is not None and (update / relative).is_file():
+        return update / relative
+    return game / relative
+
+
+def art_index(game, update=None):
+    layers = (game, update) if update is not None else (game,)
+    shots = {file.stem.upper(): file.stem for layer in layers
+             for file in (layer / "PS4/UI/ART/ACTIONSHOTS").glob("*.TX4")}
+    mugs = {file.stem.upper(): file.stem for layer in layers
+            for file in (layer / "PS4/UI/ART/MUGS").glob("*/*.TX4")}
     aliases = {}
-    path = game / "PS4/CHARACTERS/ASSETNAMES.CSV"
+    path = game_file(game, update, "PS4/CHARACTERS/ASSETNAMES.CSV")
     if path.is_file():
         with path.open(encoding="latin-1", newline="") as stream:
             for row in csv.DictReader(line for line in stream if not line.startswith("#")):
                 if row.get("player_id", "").isdigit() and row.get("assetname"):
                     aliases[int(row["player_id"])] = row["assetname"]
     suffixes = {}
-    tune = game / "PS4/CHARACTERS/MASTERFILES/PLAYERTUNE.BIN"
+    tune = game_file(game, update, "PS4/CHARACTERS/MASTERFILES/PLAYERTUNE.BIN")
     if tune.is_file():
         for player_id, suffix in struct.iter_unpack("<72xHcx", tune.read_bytes()):
             if suffix != b"0" and suffix.isalnum():
@@ -138,8 +147,8 @@ def pack_ratings(card, pitch=NO_PITCHES):
     card["hitting_durability"] = card["fielding_durability"] = card["durability"]
 
 
-def disc_cards(game):
-    p, t, _ = roster_sections(game / "FRONTEND/STATS/ROSTER.DAT")
+def disc_cards(game, update=None):
+    p, t, _ = roster_sections(game_file(game, update, "FRONTEND/STATS/ROSTER.DAT"))
     profiles, end = table(p, "PLR_PROFS", 300)
     looks, end = table(p, "D_PLAYER_APP", 235, end)
     ratings, end = table(p, "PLR_ATT", 36, end)
@@ -153,8 +162,9 @@ def disc_cards(game):
     if size != 235:
         raise ValueError("unexpected LE26 appearance width")
     appearance_names = "|".join(field[0] for field in fields)
-    shots, mugs, aliases, suffixes = art_index(game)
-    collection_art = {file.stem for file in (game / "PS4/LIVECONTENT").glob("COLLECT_*.TX4")}
+    shots, mugs, aliases, suffixes = art_index(game, update)
+    layers = (game, update) if update is not None else (game,)
+    collection_art = {file.stem for layer in layers for file in (layer / "PS4/LIVECONTENT").glob("COLLECT_*.TX4")}
     cards = {}
     primary = {}
     pitcher_rows = iter(pitches)
@@ -417,8 +427,8 @@ def pick_squad(cards, *, stock_club=False):
     return groups if all(len(groups[group]) == size for group, size in GROUP_SIZES.items()) else None
 
 
-def build_catalogue(game, archive=None):
-    base = disc_cards(game)
+def build_catalogue(game, archive=None, *, update=None):
+    base = disc_cards(game, update)
     cards = base + (official_cards(base, archive) if archive else [])
     squad = pick_squad(card for card in base if card["series"] == "Live")
     starter = {int(item) for slots in squad.values() for item, _ in slots} if squad else set()
@@ -428,6 +438,8 @@ def build_catalogue(game, archive=None):
             mlb_clubs[card["roster_player_id"]][card["team_id"]] = card["team_name"]
     for card in cards:
         card["starter"] = card["id"] in starter
+        if update is not None:
+            card["_source"]["game_version"] = "1.08"
         clubs = mlb_clubs[card["roster_player_id"]]
         if (card["team_id"] >= 30 and len(clubs) == 1
                 and "team_id" not in card["_source"].get("official_fields", ())):
@@ -439,10 +451,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--game", type=Path, required=True)
     parser.add_argument("--archive", type=Path)
-    parser.add_argument("--out", type=Path, default=CATALOGUE)
+    parser.add_argument("--update", type=Path, help="extracted 1.08 layer above the base game")
+    parser.add_argument("--out", type=Path)
     args = parser.parse_args()
-    cards = build_catalogue(args.game, args.archive)
-    with args.out.open("w", encoding="utf-8", newline="\n") as stream:
+    if args.update is not None and not (args.update / "FRONTEND/STATS/ROSTER.DAT").is_file():
+        parser.error("--update must contain FRONTEND/STATS/ROSTER.DAT")
+    cards = build_catalogue(args.game, args.archive, update=args.update)
+    output = args.out or (CATALOGUE_108 if args.update is not None else CATALOGUE)
+    with output.open("w", encoding="utf-8", newline="\n") as stream:
         json.dump(cards, stream, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
         stream.write("\n")
     archived = sum("official_page" in card["_source"] for card in cards)

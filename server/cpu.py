@@ -14,6 +14,7 @@ from dd import (
     DDRequestError, NO_DH_GROUP_SIZES, TEAM_ID, average_rating, bounded_int, card_team, face, request_number,
     response, team_response,
 )
+from progression import WALLET_LIMIT
 from protocol import ACCOUNT_ID, PROFILE, Reader, WireError
 
 
@@ -25,7 +26,6 @@ ABBREVIATIONS = ("BAL", "BOS", "NYY", "TB", "TOR", "CWS", "CLE", "DET", "KC", "M
                  "ARI", "COL", "LAD", "SD", "SF")
 STUBS_PER_GAME = 200
 XP_PER_GAME = 500
-XP_PER_LEVEL = 1000
 BOSTON_CLUB = 1
 BOSTON_UNIFORMS = (0, 8)
 SHORT_GAME_OPTIONS = {
@@ -44,7 +44,7 @@ SHORT_GAME_OPTIONS = {
 }
 CPU_ROUTES = {
     "arena_team.view_cpu_teams", "arena_team.view", "arena_team.view_by_team", "game_player.create_game_and_join_server_cpu",
-    "arena_squad.get_loading_screen", "game_option.view", "mission.view_client", "player.set_player_settings",
+    "arena_squad.get_loading_screen", "game_option.view", "player.set_player_settings",
     "mlb_game.create", "arena_game.summary", "arena_game.details", "mlb_game.view",
     "mlb_game.view_details", "mlb_game.view_post_game", "mlb_game.view_post_game2",
 }
@@ -62,7 +62,15 @@ def report_id(value):
     return key if key != "0" * 32 else None
 
 
-def decode_result(blob):
+def report_sub_mode(blob):
+    reader = Reader(blob)
+    for _ in range(3):
+        reader.string()
+    reader.u32()
+    return reader.u32()
+
+
+def decode_result(blob, *, version="1.00"):
     """Read the Show 20 report through the line-score log, leaving the stat tail opaque."""
     if not 0 < len(blob) <= 0x96000:
         raise WireError("invalid game_data length")
@@ -76,11 +84,15 @@ def decode_result(blob):
     players = {side: reader.u32() for side in SIDES}
     clubs = {side: reader.u32() for side in SIDES}
     arena, league, _, ai, complete, ranked = reader.take(6)
+    if version not in ("1.00", "1.08"):
+        raise WireError("unsupported Show 20 result version")
+    update_word = reader.u32() if version == "1.08" else None
     innings, _ = reader.u32(), reader.u32()
-    totals = {}
+    totals, mission_stats = {}, {}
     for side in SIDES:
         words = struct.unpack("<35I", reader.take(35 * 4))
         totals[side] = {"hits": words[0], "runs": words[7], "errors": words[17]}
+        mission_stats[side] = {"hits": words[0], "home_runs": words[3], "strikeouts": words[27]}
     if reader.take(1) != b"\x1a":
         raise WireError("invalid game_data counter marker")
     reader.take(26 * 4)
@@ -88,9 +100,12 @@ def decode_result(blob):
     key = report_id(raw_id)
     if key is None:
         raise WireError("invalid game UUID")
-    return dict(uuid=raw_id, key=key, game_type=game_type, outcome=outcome, mode=mode, sub_mode=sub_mode, team=team,
-                stadium=stadium, players=players, clubs=clubs, arena=arena, league=league, ai=ai, complete=complete,
-                ranked=ranked, innings=innings, totals=totals, game_log=game_log)
+    result = dict(uuid=raw_id, key=key, game_type=game_type, outcome=outcome, mode=mode, sub_mode=sub_mode, team=team,
+                  stadium=stadium, players=players, clubs=clubs, arena=arena, league=league, ai=ai, complete=complete,
+                  ranked=ranked, innings=innings, totals=totals, mission_stats=mission_stats, game_log=game_log)
+    if update_word is not None:
+        result["update_word"] = update_word
+    return result
 
 
 def inning_runs(game_log, totals):
@@ -104,6 +119,13 @@ def inning_runs(game_log, totals):
         if sum(score[side].values()) != totals[side]["runs"]:
             score[side].clear()
     return score
+
+
+def match_outcome(result, mine, rival):
+    home, away = (result["totals"][side]["runs"] for side in SIDES)
+    finished = (result["outcome"] == "FINISHED" and result["complete"] == 1
+                and result["innings"] > 0 and home != away)
+    return finished, result["totals"][mine]["runs"] > result["totals"][rival]["runs"]
 
 
 def arena_roster(groups):
@@ -145,9 +167,11 @@ def arena_roster(groups):
 
 
 class CpuGames:
-    def __init__(self, profile, log, *, uniform="boston", innings=None):
+    def __init__(self, profile, log, progression, *, uniform="boston", innings=None, version="1.00"):
         self.profile = profile
+        self.version = version
         self.log = log
+        self.progression = progression
         self.uniform = uniform
         self.innings = innings
         stock = defaultdict(list)
@@ -217,12 +241,16 @@ class CpuGames:
         return team_response(team, has_dh, roster=roster, wins=wins, losses=losses)
 
     @staticmethod
+    def allocate_id(cpu):
+        game_id = cpu.get("next_id", 1)
+        cpu["next_id"] = game_id + 1
+        return game_id
+
+    @staticmethod
     def pending(state):
         cpu = state.setdefault("cpu", {})
         if not cpu.get("pending"):
-            game_id = cpu.get("next_id", 1)
-            cpu["pending"] = {"id": game_id}
-            cpu["next_id"] = game_id + 1
+            cpu["pending"] = {"id": CpuGames.allocate_id(cpu)}
         return cpu["pending"]
 
     def create(self, params):
@@ -236,7 +264,7 @@ class CpuGames:
         self.log(f"[show20] cpu_setup id={pending['id']}")
         return response(ET.Element("game", id=str(pending["id"])))
 
-    def loading(self, params):
+    def loading(self, params, *, save=True):
         teams = {side: request_number(params, f"{side}_team_id", -1, TEAM_ID) for side in SIDES}
         if list(teams.values()).count(TEAM_ID) != 1:
             raise DDRequestError("The loading request must name the local Diamond Dynasty team.")
@@ -257,11 +285,12 @@ class CpuGames:
                     attrs = face(card, bat_hand=card.get("bat_hand", 0), throw_hand=card.get("throw_hand", 0),
                                  is_live_set=int(card.get("series") == "Live"))
                     ET.SubElement(cards, "player", attrs)
-        state = copy.deepcopy(self.profile.data)
-        game = self.pending(state)
-        game["teams"] = teams
-        self.profile.save(state)
-        self.log(f"[show20] cpu_loading id={game['id']} home={teams['home']} away={teams['away']} cards={len(cards)}")
+        if save:
+            state = copy.deepcopy(self.profile.data)
+            game = self.pending(state)
+            game["teams"] = teams
+            self.profile.save(state)
+            self.log(f"[show20] cpu_loading id={game['id']} home={teams['home']} away={teams['away']} cards={len(cards)}")
         uniforms = ET.Element("uniforms")
         for side in SIDES:
             is_local = teams[side] == TEAM_ID
@@ -277,7 +306,7 @@ class CpuGames:
         if not blob:
             raise DDRequestError("The CPU result has no game_data.")
         try:
-            result = decode_result(blob)
+            result = decode_result(blob, version=self.version)
         except WireError as error:
             raise DDRequestError(f"Invalid Show 20 game_data: {error}.") from error
         key = result.pop("key")
@@ -285,9 +314,28 @@ class CpuGames:
         if key in current.get("games", {}):
             self.log(f"[show20] cpu_result uuid={key} replay=1 stubs=0 xp=0")
             return response()
+        update = f" version=1.08 update_word={result['update_word']:#010x}" if "update_word" in result else ""
         self.log(f"[show20] cpu_upload uuid={key} bytes={len(blob)} mode={result['mode']} "
                  f"sub_mode={result['sub_mode']} arena={result['arena']} ai={result['ai']} "
-                 f"innings={result['innings']} complete={result['complete']}")
+                 f"innings={result['innings']} complete={result['complete']}{update}")
+        mine, rival, club = self.matchup(result)
+        teams = {mine: TEAM_ID, rival: club}
+        pending = current.get("pending") or {}
+        if pending.get("teams", teams) != teams:
+            raise DDRequestError("The result does not match the selected CPU matchup.")
+
+        state = copy.deepcopy(self.profile.data)
+        game = self.pending(state)
+        record = self.record_match(state, result, mine, rival, club, game["id"])
+        cpu = state["cpu"]
+        cpu.setdefault("games", {})[key] = record
+        cpu["last"] = key
+        cpu["pending"] = None
+        self.profile.save(state)
+        self.log_match(key, record)
+        return response()
+
+    def matchup(self, result):
         if (result["game_type"], result["mode"], result["arena"], result["ai"], result["ranked"], result["team"]) != (
                 "ARENA", 6, 1, 1, 0, TEAM_ID):
             raise DDRequestError("The result is outside local Diamond Dynasty Play vs CPU.")
@@ -299,40 +347,38 @@ class CpuGames:
         club = result["clubs"][rival]
         if club not in self.clubs:
             raise DDRequestError("The CPU club in the result is unavailable.")
-        teams = {mine: TEAM_ID, rival: club}
-        pending = current.get("pending") or {}
-        if pending.get("teams", teams) != teams:
-            raise DDRequestError("The result does not match the selected CPU matchup.")
-        totals = result["totals"]
-        finished = (result["outcome"] == "FINISHED" and result["complete"] == 1 and result["innings"] > 0
-                    and totals["home"]["runs"] != totals["away"]["runs"])
-        won = totals[mine]["runs"] > totals[rival]["runs"]
+        return mine, rival, club
+
+    def record_match(self, state, result, mine, rival, club, game_id, *, bonus=0):
+        finished, won = match_outcome(result, mine, rival)
         opponent, _ = self.opponent(club)
         identities = {mine: dict(self.profile.data["team"], owner_id=ACCOUNT_ID, owner_name=PROFILE),
                       rival: dict(opponent, owner_id=0, owner_name="CPU")}
-
-        state = copy.deepcopy(self.profile.data)
-        game = self.pending(state)
-        cpu = state["cpu"]
-        xp = min(XP_PER_GAME, 0x7fffffff - cpu.get("xp", 0)) if finished else 0
-        stubs = min(STUBS_PER_GAME, 2**24 - state["wallet"]["stubs"]) if finished else 0
-        state["wallet"]["stubs"] += stubs
-        cpu["xp"] = cpu.get("xp", 0) + xp
+        cpu = state.setdefault("cpu", {})
+        cpu.setdefault("xp", 0)
+        prior_stubs = state["wallet"]["stubs"]
+        xp, mission_rows, receipts = 0, [], []
+        if finished:
+            state["wallet"]["stubs"] = min(prior_stubs + STUBS_PER_GAME + bonus, WALLET_LIMIT)
+            xp, mission_rows, receipts = self.progression.settle(state, result["mission_stats"][mine], won, XP_PER_GAME)
+        stubs = state["wallet"]["stubs"] - prior_stubs
         cpu["wins"] = cpu.get("wins", 0) + int(finished and won)
         cpu["losses"] = cpu.get("losses", 0) + int(finished and not won)
-        result.update(id=game["id"], mine=mine, teams=identities, stubs=stubs, xp=xp, finished=finished,
-                      wins=cpu["wins"], losses=cpu["losses"], created_at=int(time.time()),
-                      line=inning_runs(result["game_log"], totals))
-        cpu.setdefault("games", {})[key] = result
-        cpu["last"] = key
-        cpu["pending"] = None
-        self.profile.save(state)
-        self.log(f"[show20] cpu_result uuid={key} id={result['id']} sub_mode={result['sub_mode']} "
-                 f"home={totals['home']['runs']} away={totals['away']['runs']} finished={int(finished)} "
-                 f"replay=0 stubs={stubs} xp={xp}")
-        return response()
+        return dict(result, id=game_id, mine=mine, teams=identities, stubs=stubs, xp=xp, finished=finished,
+                    wins=cpu["wins"], losses=cpu["losses"], created_at=int(time.time()),
+                    line=inning_runs(result["game_log"], result["totals"]), mission_progress=mission_rows,
+                    tier_rewards=receipts)
 
-    def result_reply(self, name, params):
+    def log_match(self, key, result):
+        totals = result["totals"]
+        self.log(f"[show20] cpu_result uuid={key} id={result['id']} sub_mode={result['sub_mode']} "
+                 f"home={totals['home']['runs']} away={totals['away']['runs']} finished={int(result['finished'])} "
+                 f"replay=0 stubs={result['stubs']} xp={result['xp']}")
+        if result["finished"]:
+            self.progression.log_result(key, result["mission_progress"], result["tier_rewards"],
+                                        self.profile.data["cpu"]["xp"])
+
+    def result_reply(self, name, params, *, resolve_reused_uuid=False):
         cpu = self.profile.data.get("cpu", {})
         history = cpu.get("games", {})
         if name == "mlb_game.view":
@@ -343,7 +389,12 @@ class CpuGames:
                 games.append(game)
             return response(games)
         if "uuid" in params:
-            record = history.get(report_id(params["uuid"]))
+            key = report_id(params["uuid"])
+            if resolve_reused_uuid and key:
+                record = max((row for row in history.values() if report_id(row["uuid"]) == key),
+                             key=lambda row: row["id"], default=None)
+            else:
+                record = history.get(key)
         elif "id" in params or "game_id" in params:
             index = str(params.get("id", params.get("game_id")))
             record = next((row for row in history.values() if str(row["id"]) == index), None)
@@ -352,8 +403,7 @@ class CpuGames:
         if name in ("mlb_game.view_post_game", "mlb_game.view_post_game2"):
             post = ET.Element("post_game", xp_earned=str(record["xp"] if record else 0),
                               stubs_earned=str(record["stubs"] if record else 0), earned_tickets="0")
-            node(post, "rewards")
-            node(post, "missions")
+            self.progression.postgame(post, record)
             return response(post)
         if record is None:
             return response()
@@ -381,8 +431,6 @@ class CpuGames:
             return response(options)
         if name == "player.set_player_settings":
             return response()
-        if name == "mission.view_client":
-            return response(ET.Element("missions"))
         if name == "mlb_game.create":
             return self.upload(blobs.get("game_data", b""))
         return self.result_reply(name, params)
@@ -433,7 +481,7 @@ def summary(record, tag):
     root.attrib.update(winning_team=teams[winner]["name"] if winner else "No decision",
                        home_won=str(int(winner == "home")), sub_mode=str(record["sub_mode"]),
                        is_ai_game="true", is_winning_team="true" if finished and winner == record["mine"] else "false",
-                       game_type="Play vs. CPU", created_at=date, display_index="0",
+                       game_type=record.get("game_label", "Play vs. CPU"), created_at=date, display_index="0",
                        wins=str(record["wins"]), losses=str(record["losses"]), tickets_earned="0",
                        cum_wins=str(record["wins"]), stubs_earned=str(record["stubs"]), xp_earned=str(record["xp"]))
     # Compiled summary paths keyed by 0xec726f5d, 0x8d706872 and 0xbe161c74.

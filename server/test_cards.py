@@ -81,6 +81,29 @@ class CatalogueTests(unittest.TestCase):
         self.assertEqual(pitcher["_source"]["actionshot_asset"], "STARTER_CASEYL")
         self.assertEqual(pitcher["has_actionshot"], "true")
 
+    def test_update_catalogue_uses_its_roster_and_inherits_base_art(self):
+        base_art = self.folder / "PS4/UI/ART/ACTIONSHOTS/CATCHER_CASEY.TX4"
+        base_art.parent.mkdir(parents=True)
+        base_art.touch()
+        update = self.folder / "update"
+        relative_roster = "FRONTEND/STATS/ROSTER.DAT"
+        updated_roster = update / relative_roster
+        updated_roster.parent.mkdir(parents=True)
+        base_roster = (self.folder / relative_roster).read_bytes()
+        updated_roster.write_bytes(base_roster.replace(
+            player(44, "Casey", "Starter", 0, 1, 0), player(78, "Casey", "Starter", 0, 1, 0)))
+        cover = update / "PS4/UI/ART/ACTIONSHOTS/STARTER_CASEY.TX4"
+        cover.parent.mkdir(parents=True)
+        cover.touch()
+
+        base = build_catalogue(self.folder)
+        patched = build_catalogue(self.folder, update=update)
+        self.assertEqual([r["roster_player_id"] for r in base], [44, 54])
+        self.assertEqual([r["roster_player_id"] for r in patched], [78, 54])
+        self.assertEqual([r["actionshot_handle"] for r in patched], ["STARTER_CASEY", "CATCHER_CASEY"])
+        self.assertTrue(all(row["_source"]["game_version"] == "1.08" for row in patched))
+        self.assertEqual((self.folder / relative_roster).read_bytes(), base_roster)
+
     def test_market_metadata_merges_with_verified_item_bytes(self):
         archive = self.folder / "archive"
         item = "b652a8c99c09481e897c8425e649ebda"

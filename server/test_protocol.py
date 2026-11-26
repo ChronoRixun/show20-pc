@@ -351,6 +351,17 @@ class LocalSessionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(list(items), [])
             r.finish()
 
+        route = "singles_mission.score_post"
+        request = struct.pack("<I", 46) + string(route) + no_args
+        with patch.object(session, "service_reply", return_value="<cached/>") as service:
+            for _ in range(2):
+                await send(client, "olServiceRequest", request)
+                r = Reader(await recv(client, "olServiceResponse"))
+                self.assertEqual((r.u32(), r.string(), r.string()), (46, route, "<cached/>"))
+                r.finish()
+            service.assert_called_once()
+        self.assertTrue(any("moment_transport_replay id=46" in line for line in transcript))
+
 
 if __name__ == "__main__":
     unittest.main()

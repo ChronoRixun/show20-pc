@@ -1,4 +1,4 @@
-"""Local roster bundles from the installed Show 20 base game."""
+"""Local roster bundles from the selected Show 20 version."""
 
 import hashlib
 import io
@@ -17,8 +17,15 @@ SOURCES = {
 }
 
 
-def roster_bundle(kind, data):
-    source, version, content_id = SOURCES[kind]
+def roster_source(kind, game_version):
+    source, section_version, content_id = SOURCES[kind]
+    if game_version == "1.08" and kind == "LIVE_ROSTERS":
+        source = "ROSTER_LIVE.DAT"
+    return source, section_version, content_id
+
+
+def roster_bundle(kind, data, *, game_version="1.00"):
+    source, version, content_id = roster_source(kind, game_version)
     if len(data) < 12:
         raise ValueError(f"{source} has invalid roster section lengths")
     first, second, third = struct.unpack_from("<III", data)
@@ -45,11 +52,12 @@ def roster_bundle(kind, data):
     return filename, payload, response
 
 
-def prepare_rosters(source_dir, cache_dir):
+def prepare_rosters(source_dir, cache_dir, *, version="1.00"):
     cache_dir.mkdir(parents=True, exist_ok=True)
     replies = {}
-    for kind, (source, _, _) in SOURCES.items():
-        filename, payload, response = roster_bundle(kind, (source_dir / source).read_bytes())
+    for kind in SOURCES:
+        source, _, _ = roster_source(kind, version)
+        filename, payload, response = roster_bundle(kind, (source_dir / source).read_bytes(), game_version=version)
         target = cache_dir / filename
         if not target.is_file() or target.read_bytes() != payload:
             part = cache_dir / f"{filename}.{os.getpid()}.part"

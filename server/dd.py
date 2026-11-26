@@ -112,7 +112,7 @@ class LocalProfile:
                 raise ValueError("invalid local balance")
             bounded_int(amount, 2**24)
         for item, quantity in inventory.items():
-            if item != str(bounded_int(item, minimum=1)) or type(quantity) is not int or not 1 <= quantity <= 999:
+            if item != str(bounded_int(item, minimum=1)) or type(quantity) is not int or quantity < 1:
                 raise ValueError("invalid inventory quantity or item ID")
         xml_text(state.get("squad_name"), 64)
         squad = state.get("squad")
@@ -413,12 +413,13 @@ def lineup_response(profile):
     return response(lineup)
 
 
-def home_panels(profile):
+def home_panels(profile, program=None):
     roster = ET.Element("roster")
     active = list(profile.lineup_cards("starters"))[:1] + sorted(profile.lineup_cards("lineup"), key=lambda row: row[1])
     for order, (card, position, _) in enumerate(active, 1):
         ET.SubElement(roster, "position", squad_face(card, position, order))
-    return response(roster, ET.Element("missions", refresh_time="0"))
+    missions = ET.Element("missions", refresh_time="0")
+    return response(roster, missions, program) if program is not None else response(roster, missions)
 
 
 def rarity_response(profile):
@@ -601,8 +602,6 @@ ENTRY_LISTS = {
     "player_profile.survey_says": "",
     # Supplying this child selects the path that copies all twelve float outputs.
     "playnow_settings.view": "",
-    "program.list": '<active_program id="0" name_short="" texture_name=""/><programs display_mode="list"/>',
-    "program.view": "",
     "singles_mission.view_missions_by_ids": "<SinglesMissionSet/>",
     "singles_mission.view_progress": "<SinglesMissionProgress/>",
     "textures.screen": "",

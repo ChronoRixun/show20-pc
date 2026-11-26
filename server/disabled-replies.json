@@ -1,0 +1,182 @@
+{
+  "arena_team.create": [
+    394,
+    "b91e7a57a062eb15fafe65c790d6ba1a03e28efc3f1fc838c083140b9a9f91f9"
+  ],
+  "arena_team.check_arena_state": [
+    917,
+    "9e905fe75122fe3bf4d159b589efa31e3b11ed24b9c13cf76fea2710917d3fa8"
+  ],
+  "arena_home.panels": [
+    10132,
+    "4d1ffbf2d6c35182ffc4cbecc3a5fe6a8173b8e7e67e5601393f910e614ae31f"
+  ],
+  "arena_squad.view_lineup": [
+    26221,
+    "e9c930d28ae9cb635f036b5e547dbc6594a573f7574e97468e2cbc1684bef414"
+  ],
+  "inventory.view_collection": [
+    16660,
+    "16563e5d7d0c81c162c98e2a2d3479483b4c958bc52efc4eeb5815f689fb3cfb"
+  ],
+  "show_shop_product.view": [
+    35425,
+    "333f6fcb602587ff703155874036d44eb7fc598f6fa9970ff1294683feb24841"
+  ],
+  "paid Shelf": [
+    138,
+    "bbf7ca9859e9934e76050bfbfbad9b2d783cd74f5dda68a0411a224e351a40b9"
+  ],
+  "unopened before buy": [
+    135,
+    "8ae7ad97b9a1f3cdb183b6e9eb8085197d8c97995bf08ed322274f6d85b0dff4"
+  ],
+  "show_shop_product.buy": [
+    199,
+    "fe1157791334466761491ce8e2cd26b286288e8642359cfbb4d341693ee18480"
+  ],
+  "show_shop_product.purchase_complete": [
+    117,
+    "843723262549dfd7d13e3d74fc9c1530fde1ab00f9ba860df59917c87b9c2cd8"
+  ],
+  "unopened after buy": [
+    474,
+    "712dd26714da16009d655d7c2b51e26a8c39aa7e9d20e07f08d3dbac4900da5f"
+  ],
+  "inventory.check_pending_items": [
+    541,
+    "e69978658e0f13d10550069e92b657d01854df3a4473f017c18850dd4abadb81"
+  ],
+  "inventory.open_pack": [
+    5241,
+    "ce8dd6711df96281df5768d5f0ac16b9f25553973e702bfc81bdc28c9c92a9e4"
+  ],
+  "universal_profile.update_currency": [
+    291,
+    "9d9c5b2dbaec30bd52e45eb0653766e9de60731a9eb8167b6f6abaec09f99a32"
+  ],
+  "program.list": [
+    1234,
+    "466dbd43c6fa53e0a73cd641cbeb51de8a8e040d5d4ee6f2ec8fda8b2b9e728a"
+  ],
+  "XP reward path": [
+    2465,
+    "239cda0f9ee00517b0e89d38706e73969ceb93e5951533b7b4c57f01d5357810"
+  ],
+  "First Inning": [
+    4399,
+    "9a093c33ca85b4fa1353933d695f4491ec21e05f254ae338f4f98b346e147027"
+  ],
+  "mission.view_slots": [
+    1766,
+    "640bcfbe9d7fdcb81b0fe953aaa293dc21aed721e7ab521539f40d7812980075"
+  ],
+  "singles_mission.get_checksum": [
+    211,
+    "b68fbd8bf4c801ad00c689f7594ebdb3315727cc4232ab539d4c67e278546b8f"
+  ],
+  "singles_mission.get_groups_list": [
+    162,
+    "75fb49751e04e3c0121dc433f766795130dde6d9ff1c905b1355f3612b965bcd"
+  ],
+  "singles_mission.view_groups": [
+    400,
+    "cb059ed478d8e73e6b647c69474619a1604f48cbb28ca6b185cd387718928a93"
+  ],
+  "singles_mission.view_sets": [
+    458,
+    "9373be521d9b7717b268db879543325e0243bdc28930d022e949598aec7b35d2"
+  ],
+  "singles_mission.view_missions": [
+    14344,
+    "8cdede79b71fc40596a8defa34cb919895afb065fa665da404da762e6c80b053"
+  ],
+  "singles_mission.view_situations": [
+    2031,
+    "16af07a9ac5d9e37828f6c76fbf4eeff67cefd3f8051626aadc762d6072d87e0"
+  ],
+  "singles_mission.view_missions_by_ids": [
+    3010,
+    "e37ff05a07b329c8d439d4682623c81667e83b89f505964f6130be201bc69a6b"
+  ],
+  "singles_mission.view_teams": [
+    11484,
+    "5152964cfab3f844af834e16c79060deb9d23a52b95abc9a310e5380685697ed"
+  ],
+  "singles_mission.score_post": [
+    554,
+    "2d91ccb48db44610adff9a2caad6e8c34d898d6a506b34f376dbf1a0ee41e126"
+  ],
+  "singles_mission.view_progress": [
+    325,
+    "0f05998ced389660ca6572a014c4fb2ae50666c3ebb82f9141aff20ecb9481f2"
+  ],
+  "arena_team.view": [
+    11784,
+    "235e9239934214b81a5d64ce52d6e0649d2987fc4cda1ce8594e28aefb694e23"
+  ],
+  "arena_team.view_by_team": [
+    11408,
+    "f9410e61e27001da8513249ab5929c7d559d9d2e5f9d1513d88c167fc302ea87"
+  ],
+  "game_player.create_game_and_join_server_cpu": [
+    141,
+    "d14af09e85986573bcad7e93c9f2fdf35626a17f861b1660472cb46737626032"
+  ],
+  "CPU options": [
+    409,
+    "528c42ef42468fed1c753bedfe630ad9ddaf7c3994d2fdb9c1e29c2e3b91de5e"
+  ],
+  "Conquest options disabled": [
+    117,
+    "843723262549dfd7d13e3d74fc9c1530fde1ab00f9ba860df59917c87b9c2cd8"
+  ],
+  "arena_squad.get_loading_screen": [
+    10232,
+    "0e8b49146f023c6b08aa021e45341ef38f825030814a0fd1e77202ff260d316a"
+  ],
+  "mlb_game.create": [
+    117,
+    "843723262549dfd7d13e3d74fc9c1530fde1ab00f9ba860df59917c87b9c2cd8"
+  ],
+  "arena_game.summary": [
+    2411,
+    "ce548c6e42549bd6a787fd6fa07cc5cb88d6009e218eb74f6cd4c3ad5dcf26e1"
+  ],
+  "mlb_game.view_post_game": [
+    1854,
+    "42da0d7d7fe1b2f74026f466ad00bb70aa5e52c0cc82771206b182585611b2cb"
+  ],
+  "universal_profile.update": [
+    310,
+    "66cf5931487165f683728a3248702f374fdcfa00ce705f1669c5398da180efbc"
+  ],
+  "arena_quests.view_challenges": null,
+  "mission.view_groups": [
+    144,
+    "009c9d2625025d2e5dd6586e60f77c0c90d49067ebefbbaaea56edfaf36093a2"
+  ],
+  "mission.view_group": [
+    138,
+    "9bc063ceb7af3a91ec6c63cbd1fbd43e5e6bed86e7364a376a270f100cc2f5fd"
+  ],
+  "mission.view_exchange": [
+    141,
+    "a818a3d970f5f3a0be8967d71f751fdb159bb4066aea2d502f3c6cd6a4b96c81"
+  ],
+  "Exchange disabled next page": [
+    141,
+    "a818a3d970f5f3a0be8967d71f751fdb159bb4066aea2d502f3c6cd6a4b96c81"
+  ],
+  "mission.advance": [
+    165,
+    "c29fd154ce5627b739643a39a419f6cb1d2f8a022bd165818c52f717d4c89c93"
+  ],
+  "raids.enter": null,
+  "raids.get_progress": null,
+  "raids.join_team": null,
+  "raids.create_team": null,
+  "raids.pay_entry_fees": null,
+  "raids.get_picks": null,
+  "raids.start_node": null
+}

@@ -1,0 +1,294 @@
+"""Diamond Dynasty CPU missions, program views, and automatic tier rewards."""
+
+import xml.etree.ElementTree as ET
+from collections import namedtuple
+
+from dd import face, home_panels, response
+from shop import PACK_TYPE, PRODUCTS, grant_pack
+
+
+XP_PATH = 10029
+FIRST_INNING = 10101
+MISSION_GROUP = 10000
+XP_PER_LEVEL = 500
+XP_LIMIT = 0x7fffffff
+WALLET_LIMIT = 2**24
+
+Mission = namedtuple("Mission", "id key name target xp")
+MISSIONS = (
+    Mission(50001, "hits", "Get Hits", 20, 500),
+    Mission(50002, "home_runs", "Hit Home Runs", 3, 1000),
+    Mission(50003, "strikeouts", "Strike Out Batters", 6, 500),
+    Mission(50004, "wins", "Win Games", 3, 1000),
+)
+
+Tier = namedtuple("Tier", "threshold kind value")
+TIERS = {
+    XP_PATH: (Tier(1500, "stubs", 250), Tier(2000, "pack", 0), Tier(2500, "card", "1003011")),
+    FIRST_INNING: (Tier(100, "pack", 0), Tier(150, "card", "1001085"),
+                   Tier(200, "pack", 1), Tier(300, "card", "486221200")),
+}
+TITLES = {
+    XP_PATH: ("XP Reward Path", "Earn XP in Diamond Dynasty Play vs. CPU.", "ANN_XPREWARDPATH"),
+    FIRST_INNING: ("1st Inning Program", "Finish CPU games and complete missions to earn Program Stars.", "PRO_1STINN"),
+}
+PROGRESSION_ROUTES = {
+    "arena_home.panels", "program.list", "program.view", "mission.view_client",
+    "mission.view_slots", "mission.view_group", "mission.view_groups",
+}
+
+
+def attrs(**fields):
+    return {key: str(value) for key, value in fields.items()}
+
+
+def node(parent, tag, **fields):
+    return ET.SubElement(parent, tag, attrs(**fields))
+
+
+def profile_xp_fields(xp):
+    step, progress = divmod(xp, XP_PER_LEVEL)
+    return attrs(xp=xp, client_xp=xp, level=min(100, 1 + step), prestige=0,
+                 level_prog=100 if step >= 99 else progress * 100 // XP_PER_LEVEL,
+                 cur_level_xp=min(99, step) * XP_PER_LEVEL,
+                 next_level_xp=min(100, 1 + step) * XP_PER_LEVEL)
+
+
+def tier_key(program_id, tier):
+    return f"{program_id}:{tier.threshold}"
+
+
+def mission_description(mission):
+    return f"{mission.name} in Play vs. CPU. Every {mission.target} earns {mission.xp} XP."
+
+
+def mission_row(parent, mission, units, cycles=0):
+    row = node(parent, "mission", id=mission.id, mission_slot_id=mission.id,
+               name=mission.name, description=mission_description(mission),
+               current_progress=units, max_progress=mission.target, progress_current=units, progress_max=mission.target,
+               cycles_completed=cycles, is_complete=int(cycles > 0), type_tab=0, timed_tab=0, submode=0,
+               criteria_id=0, sub_mode=3)
+    reward = node(row, "reward")
+    node(node(reward, "extras"), "extra", amount=mission.xp * max(1, cycles), type_index=1, label="XP")
+    return row
+
+
+class Progression:
+    def __init__(self, profile, shop, log, *, art_108=False):
+        self.profile = profile
+        self.shop = shop
+        self.log = log
+        self.art_108 = art_108
+
+    def prize(self, tier):
+        if tier.kind == "card" and tier.value not in self.profile.catalog:
+            return "stubs", 250
+        if tier.kind == "pack" and not self.shop.available(PRODUCTS[tier.value]):
+            return "stubs", 250
+        return tier.kind, tier.value
+
+    def reward_attrs(self, kind, value, *, quantity=1, pack_instance=0):
+        if kind == "card":
+            card = self.profile.catalog[value][0]
+            name = card.get("name") or " ".join((card.get("first_name", ""), card.get("last_name", ""))).strip()
+            return face(card, name=name, type_id=0, quantity=quantity, no_sell=1)
+        if kind == "pack":
+            pack = PRODUCTS[value]
+            return attrs(id=pack_instance, item_id=pack_instance, type_id=PACK_TYPE, quantity=quantity, no_sell=1,
+                         name=pack["name"], texture_name=self.shop.pack_texture(pack), rank=0, rarity_id=0, odds_valid=0,
+                         anim_index=0, item_draft_pack_id=0)
+        return attrs(id=0, item_id=0, type_id=-1, quantity=0, name="Stubs", texture_name="", rank=0, rarity_id=0)
+
+    def settle(self, state, stats, won, base_xp):
+        """Update an uncommitted CPU result transaction and return its award receipt."""
+        progression = state.setdefault("progression", {})
+        units = progression.setdefault("missions", {})
+        mission_xp = 0
+        mission_rows = []
+        completed = 0
+        for mission in MISSIONS:
+            credited = int(won) if mission.key == "wins" else stats[mission.key]
+            previous = units.get(mission.key, 0)
+            units[mission.key] = previous + credited
+            cycles, remainder = divmod(units[mission.key], mission.target)
+            new_cycles = cycles - previous // mission.target
+            completed += new_cycles
+            mission_xp += new_cycles * mission.xp
+            mission_rows.append({"id": mission.id, "progress": remainder, "cycles": new_cycles})
+
+        xp, receipts = self.award_progress(state, base_xp + mission_xp, stars=10 + 15 * completed)
+        return xp, mission_rows, receipts
+
+    def award_progress(self, state, xp, *, stars=0):
+        """Credit XP and First Inning stars inside the caller's profile transaction."""
+        cpu = state.setdefault("cpu", {})
+        xp_before = cpu.get("xp", 0)
+        xp = min(xp, XP_LIMIT - xp_before)
+        cpu["xp"] = xp_before + xp
+        progression = state.setdefault("progression", {})
+        progression["stars"] = min(TIERS[FIRST_INNING][-1].threshold,
+                                   progression.get("stars", 0) + stars)
+        receipts = []
+        claims = progression.setdefault("claimed", [])
+        for program_id, points in ((XP_PATH, cpu["xp"]), (FIRST_INNING, progression["stars"])):
+            for tier in TIERS[program_id]:
+                key = tier_key(program_id, tier)
+                if points >= tier.threshold and key not in claims:
+                    receipts.append(self.grant(state, program_id, tier))
+                    claims.append(key)
+        return xp, receipts
+
+    def grant(self, state, program_id, tier):
+        kind, value = self.prize(tier)
+        receipt = {"program": program_id, "threshold": tier.threshold, "kind": kind, "value": value, "amount": 1}
+        if kind == "stubs":
+            wallet = state["wallet"]
+            receipt["amount"] = min(value, WALLET_LIMIT - wallet["stubs"])
+            wallet["stubs"] += receipt["amount"]
+        elif kind == "pack":
+            receipt["item"] = grant_pack(state, PRODUCTS[value])
+        else:
+            inventory = state["inventory"]
+            inventory[value] = inventory.get(value, 0) + 1
+        return receipt
+
+    def log_result(self, key, rows, receipts, xp):
+        progress = " ".join(f"{m.key}={row['progress']}/{m.target}:{row['cycles']}"
+                            for m, row in zip(MISSIONS, rows))
+        self.log(f"[show20] mission_progress uuid={key} xp_total={xp} {progress}")
+        self.log_tiers(key, receipts)
+
+    def log_tiers(self, key, receipts):
+        for reward in receipts:
+            name = "xp_tier" if reward["program"] == XP_PATH else "program_tier"
+            item = reward.get("item", reward["value"] if reward["kind"] == "card" else "-")
+            self.log(f"[show20] {name} uuid={key} program={reward['program']} threshold={reward['threshold']} "
+                     f"reward={reward['kind']} amount={reward['amount']} item={item}")
+
+    def postgame(self, post, record):
+        rewards = node(post, "rewards")
+        missions = node(post, "missions")
+        if record is None:
+            return
+        for earned in record.get("tier_rewards", ()):
+            kind, value, amount = (earned[key] for key in ("kind", "value", "amount"))
+            if amount and (kind == "pack" or kind == "card" and value in self.profile.catalog):
+                fields = self.reward_attrs(kind, value, quantity=amount, pack_instance=earned.get("item", 0))
+                fields["source_name"] = TITLES[earned["program"]][0]
+                ET.SubElement(rewards, "reward", fields)
+        for mission, data in zip(MISSIONS, record.get("mission_progress", ())):
+            mission_row(missions, mission, data["progress"], data["cycles"])
+
+    @property
+    def state(self):
+        return self.profile.data.get("progression", {})
+
+    def points(self, program_id):
+        if program_id == XP_PATH:
+            return self.profile.data.get("cpu", {}).get("xp", 0)
+        return self.state.get("stars", 0)
+
+    def program_fields(self, program_id):
+        name, desc, texture = TITLES[program_id]
+        tile = "COLLECT_1STINNING" if self.art_108 and program_id == FIRST_INNING else texture
+        points = self.points(program_id)
+        maximum = TIERS[program_id][-1].threshold
+        return attrs(id=program_id, name=name, name_short=name, subtitle=desc, description=desc,
+                     texture_name=tile, texture_name_bkg=texture, current_stage=0, remaining_time=0,
+                     tickets_earned=min(points, maximum), max_program_tickets=maximum,
+                     total_program_tickets=maximum, percent_complete=100 * min(points, maximum) // maximum,
+                     is_complete=int(points >= maximum), ui_type=0, is_xp=int(program_id == XP_PATH),
+                     is_prestige=0, has_unlimited_reward="False", just_completed_program="False")
+
+    def program_view(self, program_id, moment_goals=()):
+        program = ET.Element("program", self.program_fields(program_id))
+        points = self.points(program_id)
+        maximum = TIERS[program_id][-1].threshold
+        stage = node(node(program, "stages"), "stage", stage=0, is_unlocked=1, name=program.get("name"))
+        if program_id == XP_PATH:
+            program.set("xp_earned", str(points))
+            program.set("level_prog", profile_xp_fields(points)["level_prog"])
+            goals = node(stage, "goals", id=1, type=10, is_group=0, is_complete=int(points >= maximum), type_tab=0,
+                         name="Earn XP", description="Finish games and complete missions.", tickets=0, mode_name="")
+            goal = node(goals, "goal", id=1, type=10, name="Earn XP", description=goals.get("description"),
+                        progress_current=min(points, maximum), progress_max=maximum, is_complete=int(points >= maximum),
+                        tickets=0, type_tab=0, stat="XP", mission_criteria_id=0, preview_count=0)
+            node(goal, "items")
+        else:
+            self.program_goals(stage)
+            if moment_goals:
+                group = node(stage, "goals", id=3, type=1, is_group=1, name="Moments",
+                             description="Play the linked Moment to earn Program Stars.",
+                             mode_name="Moments", is_complete=0, type_tab=0, tickets=0)
+                for fields in moment_goals:
+                    goal = node(group, "goal", type=1, type_tab=0, is_complete=int(fields["progress_current"] > 0),
+                                mission_criteria_id=0, preview_count=0, mode_name="Moments", **fields)
+                    node(goal, "items")
+
+        rewards = node(program, "rewards")
+        claims = self.state.get("claimed", ())
+        for index, tier in enumerate(TIERS[program_id], 1):
+            kind, value = self.prize(tier)
+            unlocked = int(tier_key(program_id, tier) in claims)
+            item_attrs = self.reward_attrs(kind, value)
+            level = 1 + tier.threshold // XP_PER_LEVEL if program_id == XP_PATH else index
+            row = node(rewards, "reward", id=item_attrs["id"], level=level, name=item_attrs["name"],
+                       type_id=item_attrs["type_id"], tickets_required=tier.threshold, cur_val=min(points, maximum),
+                       is_claimed=unlocked, status_index=unlocked, display_index=int(kind == "stubs"),
+                       label_index=2 if kind == "stubs" else 1, start_of_stage=0, is_featured=0, no_sell=1)
+            node(ET.SubElement(row, "item", item_attrs), "item_exclusives")
+            node(node(row, "extras"), "extra", amount=value if kind == "stubs" else 0,
+                 type_index=0, label="Stubs")
+        return response(program)
+
+    def program_goals(self, stage):
+        group = node(stage, "goals", id=2, type=2, name="Play vs. CPU Missions",
+                     description="Repeat these missions to earn XP and Program Stars.", mode_name="Play vs. CPU",
+                     is_group=1, is_complete=0, tickets=0, type_tab=0)
+        units = self.state.get("missions", {})
+        for mission in MISSIONS:
+            goal = node(group, "goal", id=mission.id, type=2, name=mission.name, description=mission_description(mission),
+                        mode_name="Play vs. CPU", tickets=15, type_tab=0, is_complete=0, mission_criteria_id=0,
+                        progress_current=units.get(mission.key, 0) % mission.target, progress_max=mission.target,
+                        preview_count=0, stat=mission.key.replace("_", " ").title())
+            node(goal, "items")
+
+    def reply(self, name, query, moment_goals=()):
+        if name == "arena_home.panels":
+            return home_panels(self.profile, ET.Element("program", self.program_fields(FIRST_INNING)))
+        if name == "program.list":
+            group = str(query.get("program_group_id", 10000))
+            available = group in ("10000", "10001", "10005")
+            active = (self.program_fields(FIRST_INNING) if available else
+                      attrs(id=0, name_short="", texture_name=""))
+            programs = ET.Element("programs", display_mode="list")
+            if available:
+                ET.SubElement(programs, "program", active)
+            self.log(f"[show20] program_list group={group!r} count={len(programs)}")
+            return response(ET.Element("active_program", active), programs)
+        if name == "program.view":
+            requested = str(query.get("program_id", 0))
+            if requested in ("0", str(FIRST_INNING)):
+                program_id = FIRST_INNING
+            elif requested == str(XP_PATH):
+                program_id = XP_PATH
+            else:
+                return response()
+            event = "xp_path" if program_id == XP_PATH else "program_view"
+            unit = "xp" if program_id == XP_PATH else "stars"
+            self.log(f"[show20] {event} program={program_id} {unit}={self.points(program_id)} "
+                     f"tiers={len(TIERS[program_id])}")
+            return self.program_view(program_id, moment_goals)
+        if name == "mission.view_groups":
+            groups = ET.Element("mission_groups")
+            if query.get("mission_group_category", "") in ("", "mission"):
+                node(groups, "mission_group", id=MISSION_GROUP, name="Play vs. CPU Missions",
+                     description="Repeatable Diamond Dynasty stat missions.")
+            return response(groups)
+        missions = ET.Element("missions")
+        if self.profile.data["team"] is not None and (
+                name != "mission.view_group" or str(query.get("mission_group_id", MISSION_GROUP)) == str(MISSION_GROUP)):
+            units = self.state.get("missions", {})
+            for mission in MISSIONS:
+                mission_row(missions, mission, units.get(mission.key, 0) % mission.target)
+        return response(missions)

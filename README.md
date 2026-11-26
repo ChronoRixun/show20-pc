@@ -16,7 +16,7 @@ and the port notes. No game files are included.
 | Exhibition game | Plays; batting about 36 FPS, presentation and most other scenes 40-60 FPS |
 | Player textures | Steady; the finest texture detail is capped at 512 pixels (see docs/NOTES.md) |
 | Franchise, March to October, Road to the Show, Home Run Derby | Not tested yet |
-| Diamond Dynasty | Experimental: local server; team creation, hub, cards (built from your game files), collections, player cards, squad editing and games vs CPU (Stubs and XP paid once per finished game) work; packs (buy for Stubs, open, reveal) work; programs not yet |
+| Diamond Dynasty | Experimental: local server; team creation, hub, cards (built from your game files), collections, player cards, squad editing and games vs CPU (Stubs and XP paid once per finished game) work; the Show Shop (every pack type, no purchase limits), the XP path, missions, the First Inning program and five repeatable Moments are in testing; Conquest, Exchanges and Showdown are opt-in previews |
 | Other online modes | Not available |
 
 Tested on one PC (Windows 11, NVIDIA RTX 5070).
@@ -65,9 +65,12 @@ It answers sign-in, rosters (from your game folder), the wallet, team creation, 
 card collection (every card, built on first start from your game folder), squad editing and
 games against the CPU (a finished game pays 200 Stubs and 500 XP once; a quit pays nothing).
 Your team wears Boston's kits for now: the game's custom-uniform builder does not render
-correctly yet (`--uniform custom` on the server tries it). The Show Shop sells player packs for
-Stubs (prices and odds are stand-ins); duplicates are kept. Programs and the other DD content
-are being added.
+correctly yet (`--uniform custom` on the server tries it). The Show Shop sells every pack type the
+live game offered, with no purchase limits (prices and odds are stand-ins); duplicates are kept.
+The XP Reward Path, missions, the First Inning program and five repeatable Moments are in
+testing. Conquest, Exchanges and the Showdown entry screen are previews, off unless the server is
+started with `--enable conquest,exchanges,showdown`. The server can also serve the 1.08 update
+(`--version 1.08`, with its own profile); the engine runs either version.
 
 Requirements: Python 3, the `openssl` command (it comes with Git for Windows), and the one
 server dependency, installed into `server/.deps` from its official release with pinned hashes:

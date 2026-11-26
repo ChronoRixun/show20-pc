@@ -14,20 +14,27 @@ from protocol import ACCOUNT_ID, string
 from server import LocalSession
 
 
-def game_data(game_uuid, *, outcome="FINISHED", complete=1, local=ACCOUNT_ID, club=1, runs=4, ai=1, innings=9):
+def game_data(game_uuid, *, outcome="FINISHED", complete=1, local=ACCOUNT_ID, club=1, runs=4, ai=1, innings=9,
+              hits=9, home_runs=0, strikeouts=0, local_away=False, sub_mode=3, update_word=None):
     """Show 20 wire order at 0x148bfd0, with a short line-score log."""
     home = [0] * 35
-    home[0], home[7], home[17] = 9, runs, 1
+    home[0], home[3], home[7], home[17], home[27] = hits, home_runs, runs, 1, strikeouts
     away = [0] * 35
     away[0], away[7], away[17] = 5, 2, 0
     log = ("^c1^Inning 1:^c0^^n^Birds batting. ^n^Runs: 2 Hits: 5 Walks: 0 Errors: 1 Pitches: 13^n^"
-           f"Home Club batting. ^n^Runs: {runs} Hits: 9 Walks: 0 Errors: 0 Pitches: 17^n^")
+           f"Home Club batting. ^n^Runs: {runs} Hits: {hits} Walks: 0 Errors: 0 Pitches: 17^n^")
     for inning in range(2, innings + 1):
         log += (f"^c1^Inning {inning}:^c0^^n^Birds batting. ^n^Runs: 0 Hits: 0 Walks: 0 Errors: 0 Pitches: 9^n^"
                 "Home Club batting. ^n^Runs: 0 Hits: 0 Walks: 0 Errors: 0 Pitches: 9^n^")
-    return (string("ARENA") + string(outcome) + string(game_uuid) + struct.pack("<III", 6, 3, TEAM_ID)
-            + string("") + struct.pack("<I16sIIIII6BII", 3, bytes(16), 0, local, 0, TEAM_ID, club,
-                                      1, 0, 1, ai, complete, 0, innings, 0)
+    players, clubs = (local, 0), (TEAM_ID, club)
+    if local_away:
+        home, away = away, home
+        players, clubs = players[::-1], clubs[::-1]
+    return (string("ARENA") + string(outcome) + string(game_uuid) + struct.pack("<III", 6, sub_mode, TEAM_ID)
+            + string("") + struct.pack("<I16sIIIII6B", 3, bytes(16), 0, *players, *clubs,
+                                      1, 0, 1, ai, complete, 0)
+            + (struct.pack("<I", update_word) if update_word is not None else b"")
+            + struct.pack("<II", innings, 0)
             + struct.pack("<70I", *home, *away) + b"\x1a" + bytes(26 * 4) + string(log))
 
 

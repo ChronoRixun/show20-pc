@@ -1,0 +1,1128 @@
+From 8091a57b46c77d00cf66a24bfc64c30fc692f26d Mon Sep 17 00:00:00 2001
+From: ChronoRixun <174843372+ChronoRixun@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 15:11:28 -0600
+Subject: [PATCH 8/8] Show 20: run 1.00 or 1.08, and an opt-in 1.08 art overlay
+
+SHOW20_VERSION=1.08 layers the update over the base like a console patch; local-mode hooks and the trust record are picked per verified executable, and 1.08's cube-probe shader hash shares the existing fold. BB_SHOW20_OVERLAY_DIR lets 1.08 portraits, action shots and live-content art replace base files while running 1.00.
+---
+ gpu/bbgpu.h                                  |   5 +-
+ gpu/bbnet/show20_local.cpp                   | 221 +++++++++++--------
+ gpu/shadps4/shader_recompiler/runtime_info.h |   4 +-
+ gpu/shim/core/show20.h                       |   1 -
+ run.py                                       |  64 +++++-
+ scripts/content_profile.py                   |   9 +-
+ scripts/link_modules.py                      |  20 +-
+ scripts/prepare.py                           |  33 ++-
+ scripts/trophies.py                          |  24 +-
+ src/probe.c                                  |  35 ++-
+ src/runtime.h                                |   2 +
+ src/runtime_file.c                           | 147 +++++++++++-
+ 12 files changed, 417 insertions(+), 148 deletions(-)
+
+diff --git a/gpu/bbgpu.h b/gpu/bbgpu.h
+index d313aa3..efe857c 100644
+--- a/gpu/bbgpu.h
++++ b/gpu/bbgpu.h
+@@ -56,8 +56,9 @@ void show23_local_login_seen(void);
+ void show23_local_verify(const char *app0, const char *boot_file, const char *serial, const char *app_ver);
+ void show23_local_install_trust(unsigned char *image, uint64_t bytes_from_record);
+ int show20_local_requested(void);
+-int show20_local_configure(const char *app0, const char *boot_file, const char *serial,
+-                           const char *version, int has_patches);
++int show20_local_configure(const char *eboot, const char *boot_file, const char *serial,
++                          const char *version, int has_patches, int has_update);
++uint64_t show20_local_trust_offset(void);
+ int show20_local_install(unsigned char *image, uint64_t mapped_size, uint64_t record_available);
+ int show20_local_breakpoint(void *context, const void *address);
+ void show20_local_flush_trace(void);
+diff --git a/gpu/bbnet/show20_local.cpp b/gpu/bbnet/show20_local.cpp
+index 5a56dce..e419d0d 100644
+--- a/gpu/bbnet/show20_local.cpp
++++ b/gpu/bbnet/show20_local.cpp
+@@ -21,9 +21,24 @@
+ #include "core/emulator_settings.h"
+ 
+ namespace {
+-constexpr u64 MainSize = 32345058;
+-constexpr std::string_view MainHash =
+-    "ee76d99e1840575e262127ece75eba82e09ad375ee67256821c2c71bfaf8d38d";
++struct Build {
++    std::string_view version;
++    u64 size;
++    std::string_view hash;
++    u32 trust;
++    u32 stock_uniform;
++    u32 online_state;
++    u32 match_sides;
++};
++constexpr Build Base{
++    "01.00", 32345058, "ee76d99e1840575e262127ece75eba82e09ad375ee67256821c2c71bfaf8d38d",
++    0x1b83ff0, 0x157b400, 0xcb8b078, 0xcb8b178,
++};
++constexpr Build Update{
++    "01.08", 32496978, "2dfbe80789c15948b0369ea17e6cdbf55999c93fbe444dfb7dbac80163733aca",
++    0x1ba6670, 0x1591160, 0xcb8b448, 0xcb8b548,
++};
++const Build* current_build = &Base;
+ constexpr std::string_view RecordHash =
+     "b888929720f05bc15e30917ec5cb16ef73a19546955d8f53d97130ea2bbfa3c0";
+ constexpr size_t RecordSize = 452;
+@@ -59,37 +74,62 @@ int Refuse(const char* reason) {
+     return -1;
+ }
+ 
+-#ifdef _WIN32
+ enum class SiteKind { Trace, TeamUniform, MatchTeamUniform, FieldUniform };
+ struct Site {
+-    u32 va;
++    u32 base_va;
++    u32 update_va;
+     unsigned length;
+     std::array<u8, 8> instruction;
+     const char* label;
+     SiteKind kind = SiteKind::Trace;
++
++    u32 Address() const { return current_build == &Update ? update_va : base_va; }
+ };
+ constexpr Site sites[] = {
+-    {0x821c61, 4, {0x41, 0x88, 0x45, 0x20}, "maintenance_decoded"},
+-    {0x19430e9, 3, {0x48, 0x89, 0xdf}, "key_signature"},
+-    {0x1943212, 3, {0x4c, 0x89, 0xf7}, "protected_mode"},
+-    {0x13eeadc, 2, {0x84, 0xc0}, "login_queued"},
+-    {0x1922a20, 3, {0x48, 0x89, 0xf0}, "login_serialize"},
+-    {0x1922df0, 3, {0x8b, 0x4e, 0x0c}, "login_result_read"},
+-    {0x13ee886, 4, {0x48, 0x83, 0xf8, 0x1e}, "expiry_delta_seconds"},
+-    {0x13ee890, 8, {0x41, 0xc7, 0x46, 0x44, 5, 0, 0, 0}, "auth_state"},
+-    {0x13ee9cd, 8, {0x41, 0xc7, 0x46, 0x44, 4, 0, 0, 0}, "auth_state"},
+-    {0x13f39fc, 3, {0x4c, 0x89, 0xe7}, "query_send"},
+-    {0x13f3758, 7, {0x49, 0x8b, 0xbe, 0xf8, 1, 0, 0}, "answer_dispatch"},
+-    {0x1402586, 3, {0x48, 0x89, 0xdf}, "register_send"},
+-    {0x1417d74, 3, {0x48, 0x8b, 0x07}, "service_xml_accepted"},
+-    {0x1385c3b, 2, {0x31, 0xd2}, "team_uniform", SiteKind::TeamUniform},
+-    {0x9db391, 3, {0x48, 0x89, 0xde}, "match_team_uniform", SiteKind::MatchTeamUniform},
+-    {0x157b581, 3, {0x49, 0x8b, 0x3f}, "field_uniform", SiteKind::FieldUniform},
++    {0x821c61, 0x827764, 4, {0x41, 0x88, 0x45, 0x20}, "maintenance_decoded"},
++    {0x19430e9, 0x195c039, 3, {0x48, 0x89, 0xdf}, "key_signature"},
++    {0x1943212, 0x195c162, 3, {0x4c, 0x89, 0xf7}, "protected_mode"},
++    {0x13eeadc, 0x140199c, 2, {0x84, 0xc0}, "login_queued"},
++    {0x1922a20, 0x193b330, 3, {0x48, 0x89, 0xf0}, "login_serialize"},
++    {0x1922df0, 0x193b700, 3, {0x8b, 0x4e, 0x0c}, "login_result_read"},
++    {0x13ee886, 0x1401746, 4, {0x48, 0x83, 0xf8, 0x1e}, "expiry_delta_seconds"},
++    {0x13ee890, 0x1401750, 8, {0x41, 0xc7, 0x46, 0x44, 5, 0, 0, 0}, "auth_state"},
++    {0x13ee9cd, 0x140188d, 8, {0x41, 0xc7, 0x46, 0x44, 4, 0, 0, 0}, "auth_state"},
++    {0x13f39fc, 0x1406a9c, 3, {0x4c, 0x89, 0xe7}, "query_send"},
++    {0x13f3758, 0x14067f8, 7, {0x49, 0x8b, 0xbe, 0xf8, 1, 0, 0}, "answer_dispatch"},
++    {0x1402586, 0x1415626, 3, {0x48, 0x89, 0xdf}, "register_send"},
++    {0x1417d74, 0x142c684, 3, {0x48, 0x8b, 0x07}, "service_xml_accepted"},
++    {0x1385c3b, 0x139856b, 2, {0x31, 0xd2}, "team_uniform", SiteKind::TeamUniform},
++    {0x9db391, 0x9e1eba, 3, {0x48, 0x89, 0xde}, "match_team_uniform", SiteKind::MatchTeamUniform},
++    {0x157b581, 0x15912e1, 3, {0x49, 0x8b, 0x3f}, "field_uniform", SiteKind::FieldUniform},
+ };
+-constexpr u32 StockUniformEntry = 0x157b400;
+ constexpr std::array<u8, 8> StockUniformSignature{0x49, 0x8b, 0x3f, 0x48, 0x83, 0xec, 0x08, 0x44};
+-constexpr u32 OnlineState = 0xcb8b078;
+-constexpr u32 MatchSides = 0xcb8b178;
++
++bool EnabledSite(const Site& site) {
++    return site.kind != SiteKind::Trace || tracing.load();
++}
++
++int ValidateLocalHooks(const u8* image, u64 mapped_size) {
++    const u32 uniform = current_build->stock_uniform;
++    if (mapped_size < uniform + StockUniformSignature.size() ||
++        std::memcmp(image + uniform, StockUniformSignature.data(), StockUniformSignature.size())) {
++        return Refuse("stock uniform signature differs from the selected image");
++    }
++    for (const auto& site : sites) {
++        if (current_build == &Base && !EnabledSite(site)) {
++            continue;
++        }
++        const auto address = site.Address();
++        if (address >= mapped_size || mapped_size - address < site.length ||
++            std::memcmp(image + address, site.instruction.data(), site.length) != 0) {
++            std::fprintf(stderr, "Show 20 local: signature mismatch at +0x%x\n", address);
++            return -1;
++        }
++    }
++    return 0;
++}
++
++#ifdef _WIN32
+ constexpr u32 LocalDDTeam = 10001;
+ constexpr u32 BostonClub = 1;
+ constexpr std::array<u32, 2> BostonUniforms{0, 8};
+@@ -178,7 +218,7 @@ const char* SelectBostonUniform(CONTEXT& ctx) {
+     if (ctx.R13 != ctx.Rsp + 0x200) {
+         return "unexpected uniform scratch pointer";
+     }
+-    if (!ReadGuest(guest_base + OnlineState, online) || !online ||
++    if (!ReadGuest(guest_base + current_build->online_state, online) || !online ||
+         !ReadGuest(online + 0x1c8, team) || !team) {
+         return "online team unavailable";
+     }
+@@ -191,7 +231,7 @@ const char* SelectBostonUniform(CONTEXT& ctx) {
+     if (!ReadGuest(team + 0xca8, sub_mode) || sub_mode != 3) {
+         return "not in Play vs CPU sub-mode";
+     }
+-    if (!ReadGuest(guest_base + MatchSides, match_sides) || !match_sides ||
++    if (!ReadGuest(guest_base + current_build->match_sides, match_sides) || !match_sides ||
+         !ReadGuest(match_sides + 8, side_state)) {
+         return "match side unavailable";
+     }
+@@ -213,30 +253,12 @@ const char* SelectBostonUniform(CONTEXT& ctx) {
+     std::memcpy(stack + 0x20, &style, sizeof(style));
+     ctx.Rbx = ordinal;
+     ctx.Rdx = BostonClub;
+-    ctx.Rip = guest_base + StockUniformEntry;
++    ctx.Rip = guest_base + current_build->stock_uniform;
+     stock_uniform_loads.fetch_or(1u << kit);
+     return nullptr;
+ }
+ 
+-bool EnabledSite(const Site& site) {
+-    return site.kind != SiteKind::Trace || tracing.load();
+-}
+-
+-int InstallLocalHooks(u8* image, u64 mapped_size) {
+-    if (mapped_size < StockUniformEntry + StockUniformSignature.size() ||
+-        std::memcmp(image + StockUniformEntry, StockUniformSignature.data(), StockUniformSignature.size())) {
+-        return Refuse("stock uniform signature differs from the base image");
+-    }
+-    for (const auto& site : sites) {
+-        if (!EnabledSite(site)) {
+-            continue;
+-        }
+-        if (site.va >= mapped_size || mapped_size - site.va < site.length ||
+-            std::memcmp(image + site.va, site.instruction.data(), site.length) != 0) {
+-            std::fprintf(stderr, "Show 20 local: signature mismatch at +0x%x\n", site.va);
+-            return -1;
+-        }
+-    }
++int InstallLocalHooks(u8* image) {
+     const size_t bytes = std::size(sites) * ThunkSize;
+     auto* code = static_cast<u8*>(VirtualAlloc(nullptr, bytes, MEM_COMMIT | MEM_RESERVE,
+                                                PAGE_READWRITE));
+@@ -251,7 +273,7 @@ int InstallLocalHooks(u8* image, u64 mapped_size) {
+         auto* slot = code + i * ThunkSize;
+         std::memcpy(slot, site.instruction.data(), site.length);
+         std::memcpy(slot + site.length, jump, sizeof(jump));
+-        const auto next = reinterpret_cast<uintptr_t>(image + site.va + site.length);
++        const auto next = reinterpret_cast<uintptr_t>(image + site.Address() + site.length);
+         std::memcpy(slot + site.length + sizeof(jump), &next, sizeof(next));
+     }
+     DWORD old{};
+@@ -264,8 +286,8 @@ int InstallLocalHooks(u8* image, u64 mapped_size) {
+     guest_base = reinterpret_cast<uintptr_t>(image);
+     for (const auto& site : sites) {
+         if (EnabledSite(site)) {
+-            image[site.va] = 0xcc;
+-            FlushInstructionCache(GetCurrentProcess(), image + site.va, 1);
++            image[site.Address()] = 0xcc;
++            FlushInstructionCache(GetCurrentProcess(), image + site.Address(), 1);
+         }
+     }
+     return 0;
+@@ -289,14 +311,40 @@ extern "C" void show20_local_trace(const char* event, int64_t value, int64_t ext
+     Show20::Trace(event, value, extra);
+ }
+ 
+-extern "C" int show20_local_configure(const char* app0, const char* boot_file, const char* serial,
+-                                      const char* version, int has_patches) {
+-    if (!Enabled("BB_SHOW20_LOCAL")) {
++extern "C" int show20_local_configure(const char* eboot, const char* boot_file, const char* serial,
++                                      const char* version, int has_patches, int has_update) {
++    const bool local = Enabled("BB_SHOW20_LOCAL");
++    if (!local && !has_update) {
+         return 0;
+     }
+-    if (!app0 || !boot_file || !serial || std::strcmp(serial, "CUSA17357") ||
+-        !version || std::strcmp(version, "01.00") || Show23::LocalRequested() || has_patches) {
+-        return Refuse("requires CUSA17357 01.00, --app0 and a stock boot configuration");
++    const Build* build = version && version == Base.version ? &Base :
++                         version && version == Update.version ? &Update : nullptr;
++    if (!eboot || !boot_file || !serial || std::strcmp(serial, "CUSA17357") ||
++        !build || Show23::LocalRequested() || has_patches || (has_update && build != &Update)) {
++        return Refuse("requires verified CUSA17357 01.00 or 01.08, --app0 and no executable patches");
++    }
++
++    std::ifstream source(eboot, std::ios::binary | std::ios::ate);
++    if (!source || source.tellg() != static_cast<std::streamoff>(build->size)) {
++        return Refuse("eboot.bin size differs from the selected build");
++    }
++    std::vector<u8> file(build->size);
++    source.seekg(0);
++    if (!source.read(reinterpret_cast<char*>(file.data()), file.size()) ||
++        !DigestMatches(file.data(), file.size(), build->hash)) {
++        return Refuse("eboot.bin SHA-256 differs from the selected build");
++    }
++    std::ifstream record(std::filesystem::path(boot_file).parent_path() / "analysis.json");
++    if (!record) {
++        return Refuse("analysis.json is missing beside the boot image");
++    }
++    const auto analysis = nlohmann::json::parse(record, nullptr, false);
++    if (!analysis.is_object() || analysis.value("source_sha256", std::string{}) != build->hash ||
++        analysis.value("source_bytes", u64{}) != build->size) {
++        return Refuse("boot image preparation record differs from the selected build");
++    }
++    if (!local) {
++        return 0;
+     }
+     u16 port = DefaultPort;
+     if (const char* value = std::getenv("BB_SHOW20_PORT")) {
+@@ -325,49 +373,40 @@ extern "C" int show20_local_configure(const char* app0, const char* boot_file, c
+         return Refuse("trust key must be a 2048-bit RSA public key");
+     }
+ 
+-    const auto eboot = std::filesystem::path(app0) / "eboot.bin";
+-    std::ifstream source(eboot, std::ios::binary | std::ios::ate);
+-    if (!source || source.tellg() != MainSize) {
+-        return Refuse("eboot.bin size is outside the verified base build");
+-    }
+-    std::vector<u8> file(MainSize);
+-    source.seekg(0);
+-    if (!source.read(reinterpret_cast<char*>(file.data()), file.size()) ||
+-        !DigestMatches(file.data(), file.size(), MainHash)) {
+-        return Refuse("eboot.bin SHA-256 differs from the verified base build");
+-    }
+-    std::ifstream record(std::filesystem::path(boot_file).parent_path() / "analysis.json");
+-    if (!record) {
+-        return Refuse("analysis.json is missing beside the boot image");
+-    }
+-    const auto analysis = nlohmann::json::parse(record, nullptr, false);
+-    if (!analysis.is_object() || analysis.value("source_sha256", std::string{}) != MainHash ||
+-        analysis.value("source_bytes", u64{}) != MainSize) {
+-        return Refuse("boot image preparation record differs from the verified base build");
+-    }
++    current_build = build;
+     EmulatorSettings.SetShadNetSessionDisabled(true);
+     tracing.store(Enabled("BB_SHOW20_TRACE"));
+     local_port.store(port);
+-    std::printf("Show 20 local: CUSA17357 01.00 verified, endpoint=127.0.0.1:%u\n", unsigned(port));
++    std::printf("Show 20 local: CUSA17357 %s verified, endpoint=127.0.0.1:%u\n", version, unsigned(port));
+     return 0;
+ }
+ 
++extern "C" u64 show20_local_trust_offset(void) { return current_build->trust; }
++
+ extern "C" int show20_local_install(u8* image, u64 mapped_size, u64 record_available) {
+     if (!Show20::LocalActive()) {
+         return 0;
+     }
+-    if (record_available < RecordSize ||
+-        !DigestMatches(image + Show20::TrustOffset, RecordSize, RecordHash)) {
+-        return Refuse("guest trust record SHA-256 differs from the base image");
++    const u64 trust = show20_local_trust_offset();
++    if (record_available < RecordSize || mapped_size < trust + RecordSize ||
++        !DigestMatches(image + trust, RecordSize, RecordHash)) {
++        return Refuse("guest trust record SHA-256 differs from the selected image");
+     }
+-    std::memcpy(image + Show20::TrustOffset, local_record.data(), local_record.size());
+-    std::puts("Show 20 local: RSA trust record installed");
+ #ifdef _WIN32
+-    if (InstallLocalHooks(image, mapped_size)) {
++    if (ValidateLocalHooks(image, mapped_size)) {
+         return -1;
+     }
+ #else
+-    (void)mapped_size;
++    if (current_build == &Update && ValidateLocalHooks(image, mapped_size)) {
++        return -1;
++    }
++#endif
++    std::memcpy(image + trust, local_record.data(), local_record.size());
++    std::puts("Show 20 local: RSA trust record installed");
++#ifdef _WIN32
++    if (InstallLocalHooks(image)) {
++        return -1;
++    }
+ #endif
+     return 0;
+ }
+@@ -381,7 +420,7 @@ extern "C" int show20_local_breakpoint(void* context, const void* address) {
+     const auto va = reinterpret_cast<uintptr_t>(address) - guest_base;
+     for (unsigned i = 0; i < std::size(sites); ++i) {
+         const auto& site = sites[i];
+-        if (va != site.va || !EnabledSite(site)) {
++        if (va != site.Address() || !EnabledSite(site)) {
+             continue;
+         }
+         if (site.kind == SiteKind::TeamUniform || site.kind == SiteKind::MatchTeamUniform) {
+@@ -411,21 +450,21 @@ extern "C" int show20_local_breakpoint(void* context, const void* address) {
+         if (pos < events.size()) {
+             auto& event = events[pos];
+             event.site = i;
+-            if (va == 0x821c61) {
++            if (site.base_va == 0x821c61) {
+                 u32 epoch{};
+                 const auto* state = reinterpret_cast<const u8*>(ctx.R13);
+                 std::memcpy(&epoch, state + 0x50, sizeof(epoch));
+                 event.value = ctx.Rax & 0xff;
+                 event.extra = epoch;
+-            } else if (va == 0x19430e9) {
++            } else if (site.base_va == 0x19430e9) {
+                 event.value = ctx.R14 & 0xff;
+-            } else if (va == 0x13eeadc) {
++            } else if (site.base_va == 0x13eeadc) {
+                 event.value = (ctx.Rax & 0xff) != 0;
+-            } else if (va == 0x13ee886) {
++            } else if (site.base_va == 0x13ee886) {
+                 event.value = ctx.Rax;
+-            } else if (va == 0x13ee890 || va == 0x13ee9cd) {
++            } else if (site.base_va == 0x13ee890 || site.base_va == 0x13ee9cd) {
+                 event.value = sites[i].instruction[4];
+-            } else if (va == 0x13f3758) {
++            } else if (site.base_va == 0x13f3758) {
+                 const auto* message = reinterpret_cast<const u8*>(ctx.R15);
+                 u32 addr{};
+                 std::memcpy(&addr, message + 0x20, sizeof(addr));
+@@ -465,7 +504,7 @@ extern "C" void show20_local_flush_trace(void) {
+     while (drained < events.size() && events[drained].ready.load(std::memory_order_acquire)) {
+         const auto& event = events[drained++];
+         const auto& site = sites[event.site];
+-        std::printf("Show 20 trace: %s +0x%x value=%llu extra=%llu\n", site.label, site.va,
++        std::printf("Show 20 trace: %s +0x%x value=%llu extra=%llu\n", site.label, site.Address(),
+                     static_cast<unsigned long long>(event.value),
+                     static_cast<unsigned long long>(event.extra));
+     }
+diff --git a/gpu/shadps4/shader_recompiler/runtime_info.h b/gpu/shadps4/shader_recompiler/runtime_info.h
+index c8424bd..355f62d 100644
+--- a/gpu/shadps4/shader_recompiler/runtime_info.h
++++ b/gpu/shadps4/shader_recompiler/runtime_info.h
+@@ -282,9 +282,11 @@ inline constexpr u64 CubeProbeReductionHash = 0xe5a9a36c;
+ // texel, one barrier, one invocation reduces and stores); as one Vulkan workgroup it is 1536
+ // invocations and the device is lost at the first lineup intro.
+ inline constexpr u64 Show20CubeProbeReductionHash = 0xff967f5f548c251full;
++inline constexpr u64 Show20UpdateCubeProbeReductionHash = 0xc896b96f548c251full;
+ 
+ inline constexpr bool IsCubeProbeReduction(u64 hash) {
+-    return hash == CubeProbeReductionHash || hash == Show20CubeProbeReductionHash;
++    return hash == CubeProbeReductionHash || hash == Show20CubeProbeReductionHash ||
++           hash == Show20UpdateCubeProbeReductionHash;
+ }
+ 
+ inline bool FoldCubeProbe(u64 hash, const HwComputeRuntimeInfo& cs) {
+diff --git a/gpu/shim/core/show20.h b/gpu/shim/core/show20.h
+index 3e7a504..4377960 100644
+--- a/gpu/shim/core/show20.h
++++ b/gpu/shim/core/show20.h
+@@ -8,7 +8,6 @@ inline constexpr const char* OnlineId = "Player";
+ inline constexpr const char* AuthCode = "Show20LocalAuthorization";
+ inline constexpr u64 AccountId = 20000001;
+ inline constexpr s32 IssuerId = 256;
+-inline constexpr u64 TrustOffset = 0x1b83ff0;
+ inline constexpr std::string_view SessionHost = "production.mlb20.mlbtheshow.net";
+ 
+ bool LocalActive();
+diff --git a/run.py b/run.py
+index 94277bf..f9eb764 100644
+--- a/run.py
++++ b/run.py
+@@ -5,6 +5,8 @@
+ BB_GAME_DIR   the game folder (CUSA43942: the one with eboot.bin, PS4/ and sce_sys/)
+ BB_EXE        executable name (default eboot.bin)
+ BB_USER_DIR   saves and shader caches (default user/ beside this script)
++SHOW20_VERSION  1.00 or 1.08
++BB_SHOW20_UPDATE_DIR  extracted 1.08 layer above the Show 20 base game
+ Extra arguments go to bb-probe. When the game starts another executable
+ (sceSystemServiceLoadExec), that one is prepared and started in its place.
+ The in-game "Apply and restart" runs this script again through BB_RESTART_COMMAND;
+@@ -88,21 +90,54 @@ def locate(env, name):
+     return folder, name
+ 
+ 
+-def prepare(game, exe, out):
++def select_show20_update(env, game, exe):
++    from prepare import game_file, sfo
++
++    version = env.get('SHOW20_VERSION', '')
++    if version in ('1.00', '01.00'):
++        env.pop('BB_SHOW20_UPDATE_DIR', None)
++        return None
++    if version not in ('', '1.08', '01.08'):
++        raise ValueError('SHOW20_VERSION must be 1.00 or 1.08')
++    root = env.get('BB_SHOW20_UPDATE_DIR')
++    if not root:
++        if version:
++            raise ValueError('SHOW20_VERSION=1.08 requires BB_SHOW20_UPDATE_DIR')
++        return None
++    if game is None or exe != 'eboot.bin':
++        raise ValueError('Show 20 update requires eboot.bin and BB_GAME_DIR set to the 01.00 base game')
++    update = Path(root).resolve()
++    for layer, expected in ((game, '01.00'), (update, '01.08')):
++        metadata = sfo(game_file(layer, 'sce_sys/param.sfo').read_bytes())
++        if (metadata.get('TITLE_ID'), metadata.get('APP_VER')) != ('CUSA17357', expected):
++            raise ValueError(f'Show 20 needs CUSA17357 {expected} in {layer}')
++    env['BB_SHOW20_UPDATE_DIR'] = str(update)
++    return update
++
++
++def prepare(game, exe, out, *, update=None):
+     """boot-linked.bin for one executable, kept until the executable or the scripts change."""
++    from prepare import game_file, game_glob
++
+     out.mkdir(parents=True, exist_ok=True)
+     linked = out / 'boot-linked.bin'
+     # Which executable the files in out/ were made from: another folder (a per-game one) needs a new run.
+-    stamp, source = out / 'source.txt', str(game / exe)
+-    sources = [game / exe, *(PORT / 'scripts').glob('*.py'), *(game / 'sce_module').glob('*.prx'), *(game / 'PS4').glob('*.prx')]
++    executable = game_file(game, exe, update)
++    stamp, source = out / 'source.txt', str(executable)
++    sources = [executable, *(PORT / 'scripts').glob('*.py'),
++               *game_glob(game, 'sce_module/*.prx', update), *game_glob(game, 'PS4/*.prx', update)]
++    layer_args = []
++    if update is not None:
++        layer_args = ['--update', update]
++        sources.append(game_file(game, 'sce_sys/param.sfo', update))
+     if linked.is_file() and all(linked.stat().st_mtime >= s.stat().st_mtime for s in sources):
+         if not stamp.is_file():
+             stamp.write_text(source, encoding='utf-8')
+         if stamp.read_text(encoding='utf-8', errors='replace') == source:
+             return
+     print(f'Preparing {exe} ...')
+-    run_script('prepare.py', game, '--out', out, '--exe', exe)
+-    run_script('link_modules.py', game, '--out', out, '--exe', exe)
++    run_script('prepare.py', game, '--out', out, '--exe', exe, *layer_args)
++    run_script('link_modules.py', game, '--out', out, '--exe', exe, *layer_args)
+     stamp.write_text(source, encoding='utf-8')
+ 
+ 
+@@ -167,7 +202,6 @@ def main():
+     env['PYTHONUTF8'] = '1'
+     env['PYTHONIOENCODING'] = 'utf-8'
+     data = Path(env.get('BB_DATA_DIR', PORT))
+-    out_root = data / 'out'
+     env.setdefault('BB_CONFIG', str(data / 'bbport.ini'))
+     # Keyboard, mouse and controller bindings (the launcher's Controls page).
+     env.setdefault('BB_INPUT_CONFIG', str(data / 'input.ini'))
+@@ -192,7 +226,15 @@ def main():
+ 
+     game_res(env)
+     exe = executable_name(env.get('BB_EXE', ''))
+-    user_dir = Path(env.get('BB_USER_DIR', data / 'user')).resolve()
++    try:
++        update = select_show20_update(env, *locate(env, exe))
++    except (OSError, ValueError) as error:
++        fail(f'Show 20 update: {error}')
++    from prepare import game_file
++
++    out_root = data / ('out-108' if update else 'out')
++    layer_args = ['--update', update] if update else []
++    user_dir = Path(env.get('BB_USER_DIR', data / ('user-108' if update else 'user'))).resolve()
+     user_dir.mkdir(parents=True, exist_ok=True)
+     # GPU caches (shaders, pipelines) beside the saves; read before main(), so set here.
+     env.setdefault('BB_GPU_USER_DIR', str(user_dir))
+@@ -213,11 +255,11 @@ def main():
+         game, file = locate(env, exe)
+         if not game:
+             fail('Set BB_GAME_DIR to the game folder (the one with eboot.bin).')
+-        if not (game / file).is_file():
++        if not game_file(game, file, update).is_file():
+             fail(f'No {file} in {game}.')
+         out = out_root / Path(exe).stem.split('-')[0]
+-        prepare(game, file, out)
+-        run_script('content_profile.py', game, '--out', out, '--sku', env.get('BB_CONTENT_SKU', 'full'))
++        prepare(game, file, out, update=update)
++        run_script('content_profile.py', game, '--out', out, '--sku', env.get('BB_CONTENT_SKU', 'full'), *layer_args)
+         # The trophy set of this game (its texts in the console language, the icons) for the runtime.
+         trophy_dir = out / 'trophy'
+         key = next((k for k, v in EXECUTABLES.items() if v == exe), '')
+@@ -225,7 +267,7 @@ def main():
+             language = env.get('BB_LANGUAGE', '1')
+             run_script('trophies.py', game, '--out', trophy_dir, '--exe', key,
+                        '--lang', language if language.isdigit() else '1',
+-                       *(['--own'] if env.get(f'BB_GAME_DIR_{key.upper()}') else []))
++                       *(['--own'] if env.get(f'BB_GAME_DIR_{key.upper()}') else []), *layer_args)
+         this = ['--run'] if getattr(sys, 'frozen', False) else [str(Path(__file__).resolve())]
+         env['BB_EXE'] = exe
+         restart = [sys.executable, *this, '--after', str(os.getpid()), *args]
+diff --git a/scripts/content_profile.py b/scripts/content_profile.py
+index ab432d1..640873d 100644
+--- a/scripts/content_profile.py
++++ b/scripts/content_profile.py
+@@ -3,11 +3,11 @@ import argparse
+ import json
+ import struct
+ from pathlib import Path
+-from prepare import sfo
++from prepare import game_file, sfo
+ 
+ 
+-def prepare(game, out, sku='full'):
+-    values=sfo((game/'sce_sys/param.sfo').read_bytes())
++def prepare(game, out, sku='full', *, update=None):
++    values=sfo(game_file(game, 'sce_sys/param.sfo', update).read_bytes())
+     params=[values.get(f'USER_DEFINED_PARAM_{i}',0) for i in range(1,5)]
+     # A dump without USER_DEFINED_PARAM_1 (Uncharted: The Nathan Drake Collection) answers
+     # sceAppContentAppParamGetInt(1) with its title number, as the console does (CUSA02320 -> 2320);
+@@ -32,4 +32,5 @@ if __name__=='__main__':
+     p.add_argument('game',type=Path)
+     p.add_argument('--out',type=Path,default=Path(__file__).resolve().parent.parent/'out')
+     p.add_argument('--sku',choices=['full','trial'],default='full')
+-    a=p.parse_args();prepare(a.game,a.out,a.sku)
++    p.add_argument('--update',type=Path,help='optional read-only update layer')
++    a=p.parse_args();prepare(a.game,a.out,a.sku,update=a.update)
+diff --git a/scripts/link_modules.py b/scripts/link_modules.py
+index b463d3d..362fb73 100644
+--- a/scripts/link_modules.py
++++ b/scripts/link_modules.py
+@@ -15,7 +15,7 @@ import hashlib
+ import json
+ from pathlib import Path
+ import struct
+-from prepare import parse_self, span, unpack
++from prepare import game_file, parse_self, span, unpack
+ from link_libc import encode_id
+ 
+ DEFAULT_MODULES = ('libc.prx', 'libSceFios2.prx')
+@@ -26,13 +26,13 @@ GAME_MODULES = ('PS4/ffmpeg.prx',)
+ DLSYM_HANDLES = {'PS4/ffmpeg.prx': 0x10, 'libc.prx': 0x11, 'libSceFios2.prx': 0x12}
+ 
+ 
+-def module_path(game, name):
++def module_path(game, name, update=None):
+     """sce_module/<name>, or a path relative to the game folder (PS4/ffmpeg.prx)."""
+-    return game / name if '/' in name else game / 'sce_module' / name
++    return game_file(game, name if '/' in name else f'sce_module/{name}', update)
+ 
+ 
+-def game_modules(game, names=DEFAULT_MODULES):
+-    return [*names, *(m for m in GAME_MODULES if (game / m).is_file() and m not in names)]
++def game_modules(game, names=DEFAULT_MODULES, *, update=None):
++    return [*names, *(m for m in GAME_MODULES if game_file(game, m, update).is_file() and m not in names)]
+ FS_LOAD = bytes.fromhex('64488b042500000000')  # mov rax, fs:[0]
+ 
+ # Library/module codes are assigned per executable. The host runtime spells imports with the
+@@ -133,8 +133,8 @@ def patch_fs_loads(image, ph, base):
+     return patched
+ 
+ 
+-def link(game, out, module_names=DEFAULT_MODULES, exe='eboot.bin'):
+-    main = module(game / exe)
++def link(game, out, module_names=DEFAULT_MODULES, exe='eboot.bin', *, update=None):
++    main = module(game_file(game, exe, update))
+     raw = (out / 'boot.bin').read_bytes()
+     magic, size, entry, ns, nr, ni, flags = unpack('<8s6Q', raw, 0)
+     if magic != b'BBPROBE2':
+@@ -167,7 +167,7 @@ def link(game, out, module_names=DEFAULT_MODULES, exe='eboot.bin'):
+     fs_patched = patch_fs_loads(image, main['ph'], 0)
+     tls_module = 2
+     for filename in module_names:
+-        m = module(module_path(game, filename))
++        m = module(module_path(game, filename, update))
+         loads = [p for p in m['ph'] if p['type'] in (1, 0x61000010)]
+         modsize = max(p['vaddr'] + p['memsz'] for p in loads)
+         if base + modsize > 512 * 1024 * 1024:
+@@ -299,5 +299,7 @@ if __name__ == '__main__':
+     p.add_argument('--out', type=Path, default=Path(__file__).resolve().parent.parent / 'out')
+     p.add_argument('--modules', nargs='*', default=None)
+     p.add_argument('--exe', default='eboot.bin', help='executable in the game folder')
++    p.add_argument('--update', type=Path, help='optional read-only update layer')
+     a = p.parse_args()
+-    link(a.game, a.out, a.modules if a.modules is not None else game_modules(a.game), a.exe)
++    modules = a.modules if a.modules is not None else game_modules(a.game, update=a.update)
++    link(a.game, a.out, modules, a.exe, update=a.update)
+diff --git a/scripts/prepare.py b/scripts/prepare.py
+index 4f7f8ad..dd2bd18 100644
+--- a/scripts/prepare.py
++++ b/scripts/prepare.py
+@@ -158,8 +158,26 @@ def inspect_libc(path):
+     return evidence
+ 
+ 
+-def prepare(game, out, exe='eboot.bin'):
+-    source = (game / exe).read_bytes()
++def game_file(game, relative, update=None):
++    if update is not None:
++        path = update / relative
++        if path.exists():
++            return path
++    return game / relative
++
++
++def game_glob(game, pattern, update=None):
++    if update is None:
++        return list(game.glob(pattern))
++    paths = {}
++    for root in (game, update):
++        for path in root.glob(pattern):
++            paths[path.relative_to(root).as_posix().casefold()] = path
++    return list(paths.values())
++
++
++def prepare(game, out, exe='eboot.bin', *, update=None):
++    source = game_file(game, exe, update).read_bytes()
+     elf, header, ph, segments, missing = parse_self(source)
+     loads = [p for p in ph if p['type'] in (1, 0x61000010)]
+     def mapped(addr, size=8):
+@@ -241,7 +259,7 @@ def prepare(game, out, exe='eboot.bin'):
+                   'sceKernelGetDirectMemorySize', 'sceKernelAllocateDirectMemory',
+                   'sceKernelMapDirectMemory', 'sceKernelReleaseDirectMemory', 'sceKernelMunmap')
+     known = {nid(name): name for name in candidates}
+-    libc_evidence = inspect_libc(game / 'sce_module/libc.prx')
++    libc_evidence = inspect_libc(game_file(game, 'sce_module/libc.prx', update))
+     out.mkdir(parents=True, exist_ok=True)
+     # A deliberately small format, consumed by probe.c; no host struct packing.
+     with (out / 'boot.bin').open('wb') as f:
+@@ -266,13 +284,15 @@ def prepare(game, out, exe='eboot.bin'):
+             resources[path.relative_to(game / 'dvdroot_ps4').parts[0]] += 1
+             total_bytes += path.stat().st_size
+     report = dict(source_sha256=hashlib.sha256(source).hexdigest(), source_bytes=len(source),
+-                  sfo=sfo((game / 'sce_sys/param.sfo').read_bytes()), entry=hex(header[4]),
++                  sfo=sfo(game_file(game, 'sce_sys/param.sfo', update).read_bytes()), entry=hex(header[4]),
+                   image_bytes=size, program_headers=ph, self_segments=segments,
+                   unavailable_metadata_headers=missing, needed=[string(v) for t, v in dyn if t == 1],
+                   relocation_counts=dict(counts), import_count=len(names), imports=names,
+                   import_name_hints={name: known[name.split('#')[0]] for name in names if name.split('#')[0] in known},
+                   libc_evidence=libc_evidence,
+-                  bundled_modules=sorted(p.name for p in (game / 'sce_module').iterdir()),
++                  bundled_modules=sorted(p.name for p in (
++                      game_glob(game, 'sce_module/*', update) if update is not None else (game / 'sce_module').iterdir()
++                  )),
+                   resources=dict(resources), resource_bytes=total_bytes,
+                   status='Prepared only; execution and Vulkan are tested separately.')
+     (out / 'analysis.json').write_text(json.dumps(report, ensure_ascii=False, indent=2) + '\n',
+@@ -304,8 +324,9 @@ if __name__ == '__main__':
+     parser.add_argument('game', type=Path)
+     parser.add_argument('--out', type=Path, default=Path(__file__).resolve().parent.parent / 'out')
+     parser.add_argument('--exe', default='eboot.bin', help='executable in the game folder')
++    parser.add_argument('--update', type=Path, help='optional read-only update layer')
+     args = parser.parse_args()
+     try:
+-        prepare(args.game, args.out, args.exe)
++        prepare(args.game, args.out, args.exe, update=args.update)
+     except (ValueError, OSError, StopIteration, KeyError, IndexError) as error:
+         parser.exit(1, f'prepare failed: {error}\n')
+diff --git a/scripts/trophies.py b/scripts/trophies.py
+index e98ec8a..98b5913 100644
+--- a/scripts/trophies.py
++++ b/scripts/trophies.py
+@@ -19,6 +19,7 @@ import struct
+ import sys
+ import xml.etree.ElementTree as ET
+ from pathlib import Path
++from prepare import game_file
+ 
+ # The console's trophy key (public: PS4 tools and shadPS4 use the same one).
+ TROPHY_KEY = bytes.fromhex('21F41A6BAD8A1D3ECA7AD586C101B7A9')
+@@ -196,12 +197,12 @@ def key_fits(raw, key):
+     return key.decrypt_block(raw[:16]) == bytes(16)
+ 
+ 
+-def find_npcommid(raw, game_dir, wanted):
++def find_npcommid(raw, game_dir, wanted, update=None):
+     """The NP communication id whose key opens `raw` (an ESFM entry): ids in npbind.dat, the
+     collection's own, then every number."""
+     candidates = []
+     try:
+-        npbind = (Path(game_dir) / 'sce_sys' / 'npbind.dat').read_bytes()
++        npbind = game_file(Path(game_dir), 'sce_sys/npbind.dat', update).read_bytes()
+         candidates += [m.decode() for m in re.findall(rb'NPWR\d{5}_\d\d', npbind)]
+     except OSError:
+         pass
+@@ -235,14 +236,14 @@ def parse_xml(text):
+     return result
+ 
+ 
+-def load_trp(trp_path, game_dir=None, lang=1, wanted=''):
++def load_trp(trp_path, game_dir=None, lang=1, wanted='', *, update=None):
+     """The set in a trophy pack: {'npcommid', 'title', 'detail', 'trophies': {id: {...}}, 'icons': {name: bytes}}.
+     Texts are in the console language when the pack has it (TROP_<lang>.ESFM), else the default."""
+     entries = read_trp(trp_path)
+     conf = entries.get('TROPCONF.ESFM')
+     if not conf:
+         raise TrophyError(f'{trp_path}: no TROPCONF.ESFM')
+-    npcommid = find_npcommid(conf[1], game_dir or Path(trp_path).parent.parent.parent, wanted)
++    npcommid = find_npcommid(conf[1], game_dir or Path(trp_path).parent.parent.parent, wanted, update)
+     key = title_key(npcommid)
+     structure = parse_xml(decrypt_esfm(conf[1], key))
+     texts = entries.get(f'TROP_{int(lang):02d}.ESFM') or entries.get('TROP.ESFM')
+@@ -275,12 +276,12 @@ def unescape(text):
+     return ''.join(out)
+ 
+ 
+-def trp_for(game_dir, key, own=False):
++def trp_for(game_dir, key, own=False, *, update=None):
+     """The trophy pack of one game of the collection in `game_dir`. A game dumped on its own may
+     have it as trophy00.trp."""
+     names = [GAMES[key][0]] + (['trophy00.trp'] if own else [])
+     for name in names:
+-        path = Path(game_dir) / 'sce_sys' / 'trophy' / name
++        path = game_file(Path(game_dir), f'sce_sys/trophy/{name}', update)
+         if path.is_file():
+             return path
+     return None
+@@ -317,16 +318,18 @@ def read_cache(out):
+     return info if info['trophies'] else None
+ 
+ 
+-def prepare(game_dir, key, out, lang=1, own=False):
++def prepare(game_dir, key, out, lang=1, own=False, *, update=None):
+     """Writes the cache of one game into `out` (made again when the pack or the language changed).
+     Returns the folder, or None when the game has no readable trophy pack (the cache is removed then)."""
+     out = Path(out)
+-    trp = trp_for(game_dir, key, own)
++    trp = trp_for(game_dir, key, own, update=update)
+     if not trp:
+         (out / 'trophies.txt').unlink(missing_ok=True)
+         return None
+     stat = trp.stat()
+     stamp = f'{trp.resolve()}|{stat.st_size}|{stat.st_mtime_ns}|{int(lang)}'
++    if update is not None:
++        stamp += f'|{update}'
+     try:
+         current = next((line.split('\t', 1)[1] for line in (out / 'trophies.txt').read_text(encoding='utf-8').splitlines()
+                         if line.startswith('stamp\t')), '')
+@@ -335,7 +338,7 @@ def prepare(game_dir, key, out, lang=1, own=False):
+     if current == stamp and read_cache(out):
+         return out
+     try:
+-        info = load_trp(trp, game_dir, lang, GAMES[key][1])
++        info = load_trp(trp, game_dir, lang, GAMES[key][1], update=update)
+         write_cache(info, out, stamp)
+     except (TrophyError, ET.ParseError, OSError, struct.error) as error:
+         print(f'Trophies: {key}: {error}')
+@@ -389,9 +392,10 @@ def main():
+     parser.add_argument('--exe', choices=sorted(GAMES), required=True)
+     parser.add_argument('--lang', type=int, default=1)
+     parser.add_argument('--own', action='store_true', help='the folder holds this game alone')
++    parser.add_argument('--update', type=Path, help='optional read-only update layer')
+     args = parser.parse_args()
+     try:
+-        prepare(args.game, args.exe, args.out, args.lang, args.own)
++        prepare(args.game, args.exe, args.out, args.lang, args.own, update=args.update)
+     except Exception as error:  # trophies are optional: never keep a game from starting
+         print(f'Trophies: {error}')
+     return 0
+diff --git a/src/probe.c b/src/probe.c
+index 996d439..9b0b322 100644
+--- a/src/probe.c
++++ b/src/probe.c
+@@ -1527,24 +1527,47 @@ int main(int argc, char **argv) {
+         }
+         runtime_content_configure(values);
+     }
++    const char *show20_update=getenv("BB_SHOW20_UPDATE_DIR");
++    const int has_show20_update=show20_update && *show20_update;
++    if (has_show20_update && !app0) fail("Show 20 update requires --app0 pointing to CUSA17357 01.00");
+     if (app0) {
+         runtime_file_configure(app0, user_dir ? user_dir : "user");
+ #ifdef _WIN32
+         crash_dump_configure(user_dir ? user_dir : "user");
+ #endif
+-        char sfo[4096], id[16]="";
++        char sfo[4096], id[16]="", eboot[4096];
+         snprintf(sfo,sizeof(sfo),"%s/sce_sys/param.sfo",app0);
++        char serial[16]="", title[128]="", version[16]="";
++        if (has_show20_update) {
++            sfo_value(sfo,"TITLE_ID",serial,sizeof(serial),NULL);
++            sfo_value(sfo,"APP_VER",version,sizeof(version),NULL);
++            if (strcmp(serial,"CUSA17357") || strcmp(version,"01.00"))
++                fail("Show 20 update requires CUSA17357 01.00 as the base mount");
++            if (runtime_file_configure_update(show20_update) ||
++                runtime_file_translate("/app0/sce_sys/param.sfo",sfo,sizeof(sfo)))
++                fail("Show 20 update directory is unavailable");
++            serial[0]=version[0]=0;
++        }
+         if (sfo_value(sfo,"INSTALL_DIR_SAVEDATA",id,sizeof(id),NULL) || sfo_value(sfo,"TITLE_ID",id,sizeof(id),NULL))
+             runtime_savedata_configure(id);
+-        char serial[16]="", title[128]="", version[16]="";
+         sfo_value(sfo,"TITLE_ID",serial,sizeof(serial),NULL);
+         sfo_value(sfo,"TITLE",title,sizeof(title),NULL);
+         sfo_value(sfo,"APP_VER",version,sizeof(version),NULL);
++        if (has_show20_update && (strcmp(serial,"CUSA17357") || strcmp(version,"01.08")))
++            fail("Show 20 update must be CUSA17357 01.08");
++        if (has_show20_update) {
++            if (runtime_file_translate("/app0/eboot.bin",eboot,sizeof(eboot)))
++                fail("Show 20 update executable cannot be resolved");
++        } else {
++            snprintf(eboot,sizeof(eboot),"%s/eboot.bin",app0);
++        }
++        runtime_file_configure_art(serial,version);
+         runtime_show20_configure(serial);
+-        if (show20_local_configure(app0,argv[1],serial,version,patch_file!=NULL)) return 1;
++        if (show20_local_configure(eboot,argv[1],serial,version,patch_file!=NULL,has_show20_update)) return 1;
++        if (has_show20_update) printf("Show 20 update: APP_VER=%s, update-first app0 mounted\n",version);
+         bbnet_configure(app0,serial,title,version);
+         show23_local_verify(app0,argv[1],serial,version); /* exits unless CUSA35521 1.00 verified */
+-    } else if (show20_local_configure(NULL,argv[1],NULL,NULL,patch_file!=NULL)) return 1;
++    } else if (show20_local_configure(NULL,argv[1],NULL,NULL,patch_file!=NULL,0)) return 1;
+     if (show23_local_requested() && (!app0 || patch_file)) {
+         fprintf(stderr, "MLB The Show 23: local mode needs --app0 and cannot use --patches\n");
+         return 1;
+@@ -1722,6 +1745,8 @@ int main(int argc, char **argv) {
+         char title[128]="Bloodborne", serial[16]="UNKNOWN", sfo[4096];
+         uint32_t attributes=0;
+         snprintf(sfo,sizeof(sfo),"%s/sce_sys/param.sfo",app0 ? app0 : ".");
++        if (has_show20_update && runtime_file_translate("/app0/sce_sys/param.sfo",sfo,sizeof(sfo)))
++            fail("Show 20 update metadata cannot be resolved");
+         sfo_value(sfo,"TITLE",title,sizeof(title),NULL);
+         sfo_value(sfo,"TITLE_ID",serial,sizeof(serial),NULL);
+         sfo_value(sfo,"ATTRIBUTE",NULL,0,&attributes);
+@@ -1806,7 +1831,7 @@ int main(int argc, char **argv) {
+         show23_local_install_trust(image, available);
+     }
+     if (show20_local_requested()) {
+-        const uint64_t record=0x1b83ff0;
++        const uint64_t record=show20_local_trust_offset();
+         uint64_t available=0;
+         for (uint64_t i=0;i<ns;++i)
+             if (segments[i].address<=record && record-segments[i].address<segments[i].size)
+diff --git a/src/runtime.h b/src/runtime.h
+index 599dcf5..0bd4fd8 100644
+--- a/src/runtime.h
++++ b/src/runtime.h
+@@ -57,6 +57,8 @@ uintptr_t runtime_file_resolve(const char *name);
+ uintptr_t runtime_services_resolve(const char *name);
+ void runtime_file_report(void);
+ void runtime_file_configure(const char *app0, const char *user);
++void runtime_file_configure_art(const char *serial, const char *version);
++int runtime_file_configure_update(const char *root);
+ int runtime_file_mount(const char *guest, const char *host);
+ void runtime_file_unmount(const char *guest);
+ int runtime_file_translate(const char *guest, char *out, size_t size);
+diff --git a/src/runtime_file.c b/src/runtime_file.c
+index 69ec174..5438634 100644
+--- a/src/runtime_file.c
++++ b/src/runtime_file.c
+@@ -8,6 +8,7 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <strings.h>
+ #include <dirent.h>
+ #include <errno.h>
+ #include <fcntl.h>
+@@ -55,6 +56,35 @@ static Mount mounts[MAX_MOUNTS];
+ static size_t mount_count, opens, reads, writes, missing;
+ static uint64_t bytes_read;
+ static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
++static char art_overlay_root[512];
++static size_t art_overlay_opens;
++static int art_overlay_reported;
++static char update_root[512];
++
++int runtime_file_configure_update(const char *root) {
++    HostStat st;
++    if (!root || !*root || strlen(root)>=sizeof(update_root) || host_stat(root,&st) || !S_ISDIR(st.st_mode))
++        return -1;
++    snprintf(update_root,sizeof(update_root),"%s",root);
++    return 0;
++}
++
++static void report_art_overlay(void) {
++    if (*art_overlay_root && !__atomic_exchange_n(&art_overlay_reported,1,__ATOMIC_RELAXED))
++        printf("Show 20 art overlay: hits=%zu\n",__atomic_load_n(&art_overlay_opens,__ATOMIC_RELAXED));
++}
++
++void runtime_file_configure_art(const char *serial,const char *version) {
++    const char *root=getenv("BB_SHOW20_OVERLAY_DIR");
++    if (!root || !*root || strcmp(serial,"CUSA17357") || strcmp(version,"01.00")) return;
++    HostStat st;
++    if (strlen(root)>=sizeof(art_overlay_root) || host_stat(root,&st) || !S_ISDIR(st.st_mode)) {
++        fprintf(stderr,"Show 20 art overlay: directory unavailable: %s\n",root);
++        return;
++    }
++    snprintf(art_overlay_root,sizeof(art_overlay_root),"%s",root);
++    atexit(report_art_overlay);
++}
+ 
+ int runtime_file_mount(const char *guest,const char *host) {
+     pthread_mutex_lock(&lock);
+@@ -127,7 +157,7 @@ static void fix_case(char *path,size_t root) {
+ }
+ #endif
+ /* Resolve a guest path to a host path; returns 0 or a host errno. */
+-static int translate(const char *guest,char *out,size_t size) {
++static int translate_base(const char *guest,char *out,size_t size) {
+     if (!guest || !*guest) return ENOENT;
+     char buffer[1024];
+     if (guest[0]!='/') snprintf(buffer,sizeof(buffer),"/app0/%s",guest);
+@@ -154,6 +184,81 @@ static int translate(const char *guest,char *out,size_t size) {
+ #endif
+     return result;
+ }
++
++static const char *update_relative(const char *guest) {
++    if (guest[0]!='/') return guest;
++    if (!strncmp(guest,"/app0",5) && (!guest[5] || guest[5]=='/'))
++        return guest+5;
++    if (!strncmp(guest,"/hostapp",8) && (!guest[8] || guest[8]=='/'))
++        return guest+8;
++    return NULL;
++}
++
++static int translate(const char *guest,char *out,size_t size) {
++    int result=translate_base(guest,out,size);
++    if (result || !*update_root) return result;
++    const char *relative=update_relative(guest);
++    if (!relative) return 0;
++    while (*relative=='/') ++relative;
++    if (strpbrk(relative,"\\:")) return EACCES;
++    for (const char *part=relative; *part;) {
++        while (*part=='/') ++part;
++        size_t length=strcspn(part,"/");
++        if (length && !(length==1 && *part=='.') &&
++            (part[length-1]=='.' || part[length-1]==' ')) return EACCES;
++        part+=length;
++    }
++    char candidate[1024];
++    int length=snprintf(candidate,sizeof(candidate),"%s/%s",update_root,relative);
++    if (length<0 || (size_t)length>=sizeof(candidate) || (size_t)length>=size) return ENAMETOOLONG;
++#ifndef _WIN32
++    fix_case(candidate,strlen(update_root));
++#endif
++    HostStat st;
++    if (!host_stat(candidate,&st)) {
++        memcpy(out,candidate,(size_t)length+1);
++    } else if (errno!=ENOENT) {
++        /* An update file can also hide a directory from the base layer. */
++        return errno;
++    }
++    return 0;
++}
++
++/* The overlay is a second source for loose texture files on the game mounts. */
++static int translate_read(const char *guest,char *out,size_t size,int *overlay) {
++    int result=translate(guest,out,size);
++    if (result || !*art_overlay_root) return result;
++
++    const char *relative=guest;
++    if (!strncmp(guest,"/app0/",6)) relative+=6;
++    else if (!strncmp(guest,"/hostapp/",9)) relative+=9;
++    else if (*guest=='/') return 0;
++
++    static const char *prefixes[]={"PS4/UI/ART/MUGS/","PS4/UI/ART/ACTIONSHOTS/","PS4/LIVECONTENT/"};
++    size_t length=strlen(relative);
++    if (length<5 || strcasecmp(relative+length-4,".TX4") || strpbrk(relative,"\\:")) return 0;
++    size_t i=0;
++    while (i<sizeof(prefixes)/sizeof(*prefixes) &&
++           strncasecmp(relative,prefixes[i],strlen(prefixes[i]))) ++i;
++    if (i==sizeof(prefixes)/sizeof(*prefixes)) return 0;
++
++    /* Reject spellings the host could normalize into other directories. */
++    for (const char *part=relative,*slash; (slash=strchr(part,'/')); part=slash+1)
++        if (slash==part || slash[-1]=='.' || slash[-1]==' ') return 0;
++
++    char candidate[1024];
++    int count=snprintf(candidate,sizeof(candidate),"%s/%s",art_overlay_root,relative);
++    if (count<0 || (size_t)count>=sizeof(candidate) || (size_t)count>=size) return 0;
++#ifndef _WIN32
++    fix_case(candidate,strlen(art_overlay_root));
++#endif
++    HostStat st;
++    if (host_stat(candidate,&st) || !S_ISREG(st.st_mode)) return 0;
++    memcpy(out,candidate,(size_t)count+1);
++    if (overlay) *overlay=1;
++    return 0;
++}
++
+ static int host_flags(int flags) {
+     int r;
+     switch (flags&3) { case 0: r=O_RDONLY; break; case 1: r=O_WRONLY; break; default: r=O_RDWR; }
+@@ -170,13 +275,27 @@ static int host_flags(int flags) {
+     return r|O_CLOEXEC;
+ }
+ static void free_listing(Listing *l) { if (l) { free(l->names); free(l->offsets); free(l->types); free(l); } }
+-static Listing *list_directory(const char *path) {
++static Listing *list_directory(const char *path,const char *inherited) {
+     DIR *d=opendir(path);
+     if (!d) return NULL;
+     Listing *l=calloc(1,sizeof(*l));
+     size_t capacity=0,bytes=0,cap_names=0;
+     struct dirent *e;
+-    while (l && (e=readdir(d))) {
++    size_t preferred_count=0;
++    while (l) {
++        e=readdir(d);
++        if (!e) {
++            closedir(d);
++            if (!inherited) return l;
++            path=inherited;
++            inherited=NULL;
++            preferred_count=l->count;
++            if (!(d=opendir(path))) return l;
++            continue;
++        }
++        size_t i=0;
++        while (i<preferred_count && strcasecmp(l->names+l->offsets[i],e->d_name)) ++i;
++        if (i<preferred_count) continue;
+         size_t n=strlen(e->d_name)+1;
+         if (l->count==capacity) {
+             capacity=capacity ? capacity*2 : 64;
+@@ -248,11 +367,21 @@ static int game_path(const char *p) {
+     return (!strncmp(p,"/app0",5) && (!p[5] || p[5]=='/')) ||
+            (!strncmp(p,"/hostapp",8) && (!p[8] || p[8]=='/'));
+ }
++
++static Listing *list_open_directory(const char *guest,const char *path) {
++    char base[1024];
++    const char *inherited=NULL;
++    if (*update_root && game_path(guest) && !translate_base(guest,base,sizeof(base)) && strcmp(path,base))
++        inherited=base;
++    return list_directory(path,inherited);
++}
++
+ /* All operations return >=0 or -(host errno); wrappers adapt the convention. */
+ static int64_t do_open(const char *guest,int flags,int mode) {
+     if (game_path(guest) && (flags & (3|0x8|0x400|0x800))) return -EROFS;
+     char path[1024];
+-    int e=translate(guest,path,sizeof(path));
++    int overlay=0;
++    int e=(flags&0x20000) ? translate(guest,path,sizeof(path)) : translate_read(guest,path,sizeof(path),&overlay);
+     if (e) return -e;
+     /* O_CREAT on a read-only mount opens an existing file for reading, as FreeBSD does (U1
+        reads its sound configuration this way); only creating a new file fails. */
+@@ -269,7 +398,7 @@ static int64_t do_open(const char *guest,int flags,int mode) {
+     int host=-1;
+     if (!host_stat(path,&s) && S_ISDIR(s.st_mode)) {
+         if (flags&3) return -EISDIR;
+-        if (!(dir=list_directory(path))) return -EACCES;
++        if (!(dir=list_open_directory(guest,path))) return -EACCES;
+     } else if (flags&0x20000) {
+         e=errno==ENOENT ? ENOENT : ENOTDIR;
+         if (e==ENOENT) { ++missing; printf("Runtime: open(%s) -> not found\n",guest); }
+@@ -292,7 +421,7 @@ static int64_t do_open(const char *guest,int flags,int mode) {
+     }
+     struct stat s;
+     Listing *dir=NULL;
+-    if (!fstat(host,&s) && S_ISDIR(s.st_mode)) dir=list_directory(path);
++    if (!fstat(host,&s) && S_ISDIR(s.st_mode)) dir=list_open_directory(guest,path);
+ #endif
+     pthread_mutex_lock(&lock);
+     int fd=-1;
+@@ -301,6 +430,7 @@ static int64_t do_open(const char *guest,int flags,int mode) {
+     files[fd]=(File){.used=1,.host=host,.dir=dir};
+     snprintf(files[fd].path,sizeof(files[fd].path),"%s",guest);
+     ++opens;
++    if (overlay) __atomic_add_fetch(&art_overlay_opens,1,__ATOMIC_RELAXED);
+     pthread_mutex_unlock(&lock);
+     if (audio_trace() && strstr(guest,"sound")) printf("Audio trace: open(%s) -> fd %d, %lld bytes\n",guest,fd,(long long)s.st_size);
+     const char *mod_trace=getenv("BB_MOD_TRACE"), *mod_root=getenv("BB_MODS_DIR");
+@@ -461,7 +591,7 @@ static int64_t do_fstat(int fd,GuestStat *out) {
+ }
+ static int64_t do_stat(const char *guest,GuestStat *out) {
+     char path[1024]; HostStat s;
+-    int e=translate(guest,path,sizeof(path));
++    int e=translate_read(guest,path,sizeof(path),NULL);
+     if (e) return -e;
+     if (!out) return -EFAULT;
+     if (host_stat(path,&s)) return -errno;
+@@ -544,7 +674,7 @@ static int64_t do_truncate(const char *guest,int64_t length) {
+ static int64_t do_fsync(int fd) { int h=host_fd(fd); if (h<0) return -EBADF; return fsync(h) ? -errno : 0; }
+ static int64_t do_access(const char *guest,int mode) {
+     char path[1024];
+-    int e=translate(guest,path,sizeof(path));
++    int e=(mode&2) ? translate(guest,path,sizeof(path)) : translate_read(guest,path,sizeof(path),NULL);
+     if (e) return -e;
+ #ifdef _WIN32
+     return access(path,mode&6) ? -errno : 0; /* X_OK is invalid for the CRT */
+@@ -666,5 +796,6 @@ int runtime_file_translate(const char *guest,char *out,size_t size) { return tra
+ void runtime_file_report(void) {
+     printf("Runtime: files opened=%zu, reads=%zu (%llu bytes), writes=%zu, not found=%zu\n",
+            opens,reads,(unsigned long long)bytes_read,writes,missing);
++    report_art_overlay();
+ }
+ 
+-- 
+2.50.1.windows.1
+

@@ -1,0 +1,1424 @@
+From f8a50e78ca9a59b23296dcb3a3e5213637797454 Mon Sep 17 00:00:00 2001
+From: ChronoRixun <174843372+ChronoRixun@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 15:11:28 -0600
+Subject: [PATCH 7/8] Show 20: opt-in texture LOD feedback from sampled reads
+
+BB_SHOW20_LOD_MODE=feedback answers the streamer's LOD query from texture reads the shaders actually execute (screen-space footprint, smoothed per texture), so near textures can load above 512 px. The fixed 512 px cap stays the default.
+---
+ .../backend/spirv/emit_spirv_image.cpp        |  84 +++
+ .../backend/spirv/spirv_emit_context.cpp      |  69 ++-
+ .../backend/spirv/spirv_emit_context.h        |   2 +
+ gpu/shadps4/shader_recompiler/info.h          |  11 +-
+ .../ir/passes/shader_info_collection_pass.cpp |  18 +
+ gpu/shadps4/shader_recompiler/resource.h      |  16 +
+ .../shader_recompiler/specialization.h        |   7 +-
+ .../video_core/renderer_vulkan/vk_instance.h  |  16 +
+ .../renderer_vulkan/vk_pipeline_cache.cpp     |  15 +-
+ .../vk_pipeline_serialization.cpp             |   6 +
+ .../renderer_vulkan/vk_rasterizer.cpp         | 177 ++----
+ .../renderer_vulkan/vk_rasterizer.h           |  58 +-
+ .../renderer_vulkan/vk_show20_lod.cpp         | 530 ++++++++++++++++++
+ gpu/shim/core/show23_gfx.h                    |   4 +
+ 14 files changed, 878 insertions(+), 135 deletions(-)
+ create mode 100644 gpu/shadps4/video_core/renderer_vulkan/vk_show20_lod.cpp
+
+diff --git a/gpu/shadps4/shader_recompiler/backend/spirv/emit_spirv_image.cpp b/gpu/shadps4/shader_recompiler/backend/spirv/emit_spirv_image.cpp
+index 9a73c96..9d26e0f 100644
+--- a/gpu/shadps4/shader_recompiler/backend/spirv/emit_spirv_image.cpp
++++ b/gpu/shadps4/shader_recompiler/backend/spirv/emit_spirv_image.cpp
+@@ -190,6 +190,71 @@ void EmitSetImageTableIndex(EmitContext& ctx, u32 binding, Id index) {
+     }
+ }
+ 
++// The implicit footprint uses the same UVs as the sample. Measure it before the
++// view's residency clamp so a coarse resident texture can request its missing mips.
++static bool CountsLod(const EmitContext& ctx, u32 handle) {
++    if (!Sirit::ValidId(ctx.record_lod)) {
++        return false;
++    }
++    const auto& desc = ctx.info.images[handle & 0xffff];
++    return desc.CanCountLod() && desc.GetSharp(ctx.info).lod_hw_cnt_en;
++}
++
++static void RecordMip(EmitContext& ctx, u32 handle, Id lod) {
++    ctx.OpFunctionCall(ctx.void_id, ctx.record_lod, ctx.ConstU32(handle & 0xffff), lod);
++}
++
++static void RecordFootprint(EmitContext& ctx, u32 handle, Id coords, Id bias,
++                            Id dx = {}, Id dy = {}) {
++    if (!CountsLod(ctx, handle)) {
++        return;
++    }
++    const auto type = ctx.images[handle & 0xffff].view_type;
++    using T = AmdGpu::ImageType;
++    const u32 dims = type == T::Color1D || type == T::Color1DArray ? 1 :
++                     type == T::Color3D ? 3 : 2;
++    const bool array = type == T::Color1DArray || type == T::Color2DArray;
++    if (!Sirit::ValidId(dx)) {
++        if (ctx.info.sw_stage != SwStage::Fragment) {
++            RecordMip(ctx, handle, ctx.f32_zero_value);
++            return;
++        }
++        if (array) {
++            coords = dims == 1 ? ctx.OpCompositeExtract(ctx.F32[1], coords, 0u)
++                               : ctx.OpVectorShuffle(ctx.F32[2], coords, coords, 0u, 1u);
++        }
++        dx = ctx.OpDPdx(ctx.F32[dims], coords);
++        dy = ctx.OpDPdy(ctx.F32[dims], coords);
++    }
++    const auto [block, ptr] = ctx.buffers[ctx.lod_buffer_index].Alias(EmitContext::PointerType::U32);
++    const u32 base = LodFeedbackLayout::Offset(handle & 0xffff);
++    const auto load = [&](LodFeedbackLayout::Word field) {
++        const Id addr = ctx.OpAccessChain(ptr, block, ctx.u32_zero_value, ctx.ConstU32(base + field));
++        return ctx.OpLoad(ctx.U32[1], addr);
++    };
++    const Id wh = load(LodFeedbackLayout::WidthHeight);
++    const Id w = ctx.OpBitwiseAnd(ctx.U32[1], wh, ctx.ConstU32(0xffffu));
++    Id size = w;
++    if (dims > 1) {
++        const Id h = ctx.OpShiftRightLogical(ctx.U32[1], wh, ctx.ConstU32(16u));
++        size = dims == 2 ? ctx.OpCompositeConstruct(ctx.U32[2], w, h)
++                         : ctx.OpCompositeConstruct(ctx.U32[3], w, h, load(LodFeedbackLayout::Depth));
++    }
++    const Id scale = ctx.OpConvertUToF(ctx.F32[dims], size);
++    const auto squared_length = [&](Id grad) {
++        const Id texels = ctx.OpFMul(ctx.F32[dims], grad, scale);
++        return dims == 1 ? ctx.OpFMul(ctx.F32[1], texels, texels)
++                         : ctx.OpDot(ctx.F32[1], texels, texels);
++    };
++    const Id rho2 = ctx.OpFMax(ctx.F32[1], squared_length(dx), squared_length(dy));
++    Id lod = ctx.OpFMul(ctx.F32[1], ctx.ConstF32(0.5f),
++                        ctx.OpLog2(ctx.F32[1], ctx.OpFMax(ctx.F32[1], rho2, ctx.ConstF32(1e-20f))));
++    if (Sirit::ValidId(bias)) {
++        lod = ctx.OpFAdd(ctx.F32[1], lod, bias);
++    }
++    RecordMip(ctx, handle, lod);
++}
++
+ Id EmitImageSampleRaw(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address1, Id address2,
+                       Id address3, Id address4) {
+     UNREACHABLE_MSG("Unreachable instruction");
+@@ -205,6 +270,7 @@ Id EmitImageSampleImplicitLod(EmitContext& ctx, IR::Inst* inst, u32 handle, Id c
+     const Id result_type = texture.data_types->Get(4);
+     const Id sampler = ctx.OpLoad(ctx.sampler_type, ctx.samplers[handle >> 16]);
+     const Id sampled_image = ctx.OpSampledImage(texture.sampled_type, image, sampler);
++    RecordFootprint(ctx, handle, coords, bias);
+     ImageOperands operands;
+     operands.Add(spv::ImageOperandsMask::Bias, bias);
+     operands.AddOffset(ctx, texture.layers_as_depth, offset);
+@@ -224,6 +290,9 @@ Id EmitImageSampleExplicitLod(EmitContext& ctx, IR::Inst* inst, u32 handle, Id c
+     const Id result_type = texture.data_types->Get(4);
+     const Id sampler = ctx.OpLoad(ctx.sampler_type, ctx.samplers[handle >> 16]);
+     const Id sampled_image = ctx.OpSampledImage(texture.sampled_type, image, sampler);
++    if (CountsLod(ctx, handle)) {
++        RecordMip(ctx, handle, lod);
++    }
+     ImageOperands operands;
+     operands.Add(spv::ImageOperandsMask::Lod, lod);
+     operands.AddOffset(ctx, texture.layers_as_depth, offset);
+@@ -243,6 +312,7 @@ Id EmitImageSampleDrefImplicitLod(EmitContext& ctx, IR::Inst* inst, u32 handle,
+     const Id result_type = texture.data_types->Get(1);
+     const Id sampler = ctx.OpLoad(ctx.sampler_type, ctx.samplers[handle >> 16]);
+     const Id sampled_image = ctx.OpSampledImage(texture.sampled_type, image, sampler);
++    RecordFootprint(ctx, handle, coords, bias);
+     ImageOperands operands;
+     operands.Add(spv::ImageOperandsMask::Bias, bias);
+     operands.AddOffset(ctx, texture.layers_as_depth, offset);
+@@ -265,6 +335,9 @@ Id EmitImageSampleDrefExplicitLod(EmitContext& ctx, IR::Inst* inst, u32 handle,
+     const Id result_type = texture.data_types->Get(1);
+     const Id sampler = ctx.OpLoad(ctx.sampler_type, ctx.samplers[handle >> 16]);
+     const Id sampled_image = ctx.OpSampledImage(texture.sampled_type, image, sampler);
++    if (CountsLod(ctx, handle)) {
++        RecordMip(ctx, handle, lod);
++    }
+     ImageOperands operands;
+     operands.Add(spv::ImageOperandsMask::Lod, lod);
+     operands.AddOffset(ctx, texture.layers_as_depth, offset);
+@@ -285,6 +358,9 @@ Id EmitImageGather(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords,
+     const Id sampler = ctx.OpLoad(ctx.sampler_type, ctx.samplers[handle >> 16]);
+     const Id sampled_image = ctx.OpSampledImage(texture.sampled_type, image, sampler);
+     const u32 comp = inst->Flags<IR::TextureInstInfo>().gather_comp.Value();
++    if (CountsLod(ctx, handle)) {
++        RecordMip(ctx, handle, ctx.f32_zero_value);
++    }
+     ImageOperands operands;
+     operands.AddOffset(ctx, texture.layers_as_depth, offset, true);
+     const Id texels = ctx.OpImageGather(result_type, sampled_image,
+@@ -301,6 +377,9 @@ Id EmitImageGatherDref(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords,
+     const Id result_type = texture.data_types->Get(4);
+     const Id sampler = ctx.OpLoad(ctx.sampler_type, ctx.samplers[handle >> 16]);
+     const Id sampled_image = ctx.OpSampledImage(texture.sampled_type, image, sampler);
++    if (CountsLod(ctx, handle)) {
++        RecordMip(ctx, handle, ctx.f32_zero_value);
++    }
+     ImageOperands operands;
+     operands.AddOffset(ctx, texture.layers_as_depth, offset, true);
+     const Id texels = ctx.OpImageDrefGather(result_type, sampled_image,
+@@ -360,6 +439,7 @@ Id EmitImageGradient(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id
+     const Id result_type = texture.data_types->Get(4);
+     const Id sampler = ctx.OpLoad(ctx.sampler_type, ctx.samplers[handle >> 16]);
+     const Id sampled_image = ctx.OpSampledImage(texture.sampled_type, image, sampler);
++    RecordFootprint(ctx, handle, coords, {}, derivatives_dx, derivatives_dy);
+     ImageOperands operands;
+     operands.AddDerivatives(ctx, texture.layers_as_depth, derivatives_dx, derivatives_dy);
+     operands.AddOffset(ctx, texture.layers_as_depth, offset);
+@@ -390,6 +470,10 @@ Id EmitImageRead(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id lod
+             operands.Add(spv::ImageOperandsMask::Lod, lod);
+             operands.Add(spv::ImageOperandsMask::Sample, ms);
+         }
++        if (CountsLod(ctx, handle)) {
++            RecordMip(ctx, handle, Sirit::ValidId(lod) ? ctx.OpConvertUToF(ctx.F32[1], lod)
++                                                        : ctx.f32_zero_value);
++        }
+         texel = ctx.OpImageFetch(color_type, image, coords, operands.mask, operands.operands);
+     } else {
+         Id image_ptr = texture.id;
+diff --git a/gpu/shadps4/shader_recompiler/backend/spirv/spirv_emit_context.cpp b/gpu/shadps4/shader_recompiler/backend/spirv/spirv_emit_context.cpp
+index 22a8955..ebf0a80 100644
+--- a/gpu/shadps4/shader_recompiler/backend/spirv/spirv_emit_context.cpp
++++ b/gpu/shadps4/shader_recompiler/backend/spirv/spirv_emit_context.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include "common/assert.h"
+ #include "common/div_ceil.h"
++#include "core/show23_gfx.h"
+ #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
+ #include "shader_recompiler/frontend/fetch_shader.h"
+ #include "shader_recompiler/ir/attribute.h"
+@@ -888,8 +889,13 @@ void EmitContext::DefineBuffers() {
+             fault_buffer_index = buffers.size();
+         }
+ 
++        if (desc.buffer_type == BufferType::LodFeedback) {
++            lod_buffer_index = buffers.size();
++        }
++
+         // Define aliases depending on the shader usage.
+-        auto& spv_buffer = buffers.emplace_back(binding.buffer++, desc.buffer_type);
++        auto& spv_buffer = buffers.emplace_back(binding.buffer, desc.buffer_type);
++        binding.buffer += desc.buffer_type != BufferType::LodFeedback;
+         if (True(desc.used_types & IR::Type::U64)) {
+             spv_buffer.Alias(PointerType::U64) =
+                 DefineBuffer(desc.is_written, is_coherent, 3, desc.buffer_type, U64);
+@@ -1317,6 +1323,67 @@ Id EmitContext::DefineReadConst(bool dynamic) {
+ }
+ 
+ void EmitContext::DefineFunctions() {
++    if (lod_buffer_index < buffers.size() &&
++        buffers[lod_buffer_index].buffer_type == BufferType::LodFeedback) {
++        const Id type = TypeFunction(void_id, U32[1], F32[1]);
++        record_lod = OpFunction(void_id, spv::FunctionControlMask::MaskNone, type);
++        const Id slot = OpFunctionParameter(U32[1]);
++        const Id lod = OpFunctionParameter(F32[1]);
++        Name(record_lod, "record_sampled_mip");
++        AddLabel();
++        const auto [block, ptr] = buffers[lod_buffer_index].Alias(PointerType::U32);
++        const Id mask_ptr = OpAccessChain(ptr, block, u32_zero_value,
++                                          OpShiftRightLogical(U32[1], slot, ConstU32(5u)));
++        const Id bit = OpBitwiseAnd(U32[1], slot, ConstU32(31u));
++        const Id enabled = OpBitFieldUExtract(U32[1], OpLoad(U32[1], mask_ptr), bit, u32_one_value);
++        const Id write = OpLabel();
++        const Id done = OpLabel();
++        Id active = OpINotEqual(U1[1], enabled, u32_zero_value);
++        const bool subgroup = Show23Gfx::g_show20_lod_subgroups &&
++                              (info.sw_stage == SwStage::Fragment || info.sw_stage == SwStage::Compute);
++        if (subgroup && info.sw_stage == SwStage::Fragment) {
++            active = OpLogicalAnd(U1[1], active, OpLogicalNot(U1[1], OpLoad(U1[1], helper_invocation)));
++        }
++        OpSelectionMerge(done, spv::SelectionControlMask::MaskNone);
++        OpBranchConditional(active, write, done);
++        AddLabel(write);
++        const Id finite_lod = OpSelect(F32[1], OpIsNan(U1[1], lod), ConstF32(15.f), lod);
++        const Id mip = OpConvertFToU(U32[1], OpFClamp(F32[1], finite_lod, f32_zero_value, ConstF32(15.f)));
++        Id hit_count = u32_one_value;
++        Id reduced_done{};
++        if (subgroup) {
++            AddCapability(spv::Capability::GroupNonUniform);
++            AddCapability(spv::Capability::GroupNonUniformVote);
++            AddCapability(spv::Capability::GroupNonUniformBallot);
++            const Id scope = ConstU32(static_cast<u32>(spv::Scope::Subgroup));
++            const Id equal = OpGroupNonUniformAllEqual(U1[1], scope, mip);
++            const Id mask = OpGroupNonUniformBallot(U32[4], scope, true_value);
++            const Id count = OpGroupNonUniformBallotBitCount(U32[1], scope, spv::GroupOperation::Reduce, mask);
++            hit_count = OpSelect(U32[1], equal, count, u32_one_value);
++            const Id leader = OpGroupNonUniformElect(U1[1], scope);
++            const Id writer = OpLogicalOr(U1[1], leader, OpLogicalNot(U1[1], equal));
++            const Id store = OpLabel();
++            reduced_done = OpLabel();
++            OpSelectionMerge(reduced_done, spv::SelectionControlMask::MaskNone);
++            OpBranchConditional(writer, store, reduced_done);
++            AddLabel(store);
++        }
++        const Id word = OpIAdd(U32[1], ConstU32(LodFeedbackLayout::MaskWords),
++                               OpIMul(U32[1], slot, ConstU32(LodFeedbackLayout::SlotWords)));
++        const Id finest = OpAccessChain(ptr, block, u32_zero_value, word);
++        const Id hits = OpAccessChain(ptr, block, u32_zero_value, OpIAdd(U32[1], word, u32_one_value));
++        const Id device = ConstU32(static_cast<u32>(spv::Scope::Device));
++        OpAtomicUMax(U32[1], finest, device, u32_zero_value, OpISub(U32[1], ConstU32(16u), mip));
++        OpAtomicIAdd(U32[1], hits, device, u32_zero_value, hit_count);
++        if (subgroup) {
++            OpBranch(reduced_done);
++            AddLabel(reduced_done);
++        }
++        OpBranch(done);
++        AddLabel(done);
++        OpReturn();
++        OpFunctionEnd();
++    }
+     if (info.uses_pack_10_11_11) {
+         f32_to_uf11 = DefineFloat32ToUfloatM5(6, "f32_to_uf11");
+         f32_to_uf10 = DefineFloat32ToUfloatM5(5, "f32_to_uf10");
+diff --git a/gpu/shadps4/shader_recompiler/backend/spirv/spirv_emit_context.h b/gpu/shadps4/shader_recompiler/backend/spirv/spirv_emit_context.h
+index 6cba950..d91b084 100644
+--- a/gpu/shadps4/shader_recompiler/backend/spirv/spirv_emit_context.h
++++ b/gpu/shadps4/shader_recompiler/backend/spirv/spirv_emit_context.h
+@@ -378,6 +378,8 @@ public:
+     boost::container::small_vector<Id, 4> samplers;
+     std::unordered_map<u32, Id> first_to_last_label_map;
+ 
++    Id record_lod{};
++    size_t lod_buffer_index{};
+     size_t flatbuf_index{};
+     size_t bda_pagetable_index{};
+     size_t fault_buffer_index{};
+diff --git a/gpu/shadps4/shader_recompiler/info.h b/gpu/shadps4/shader_recompiler/info.h
+index 67f0b12..bf57229 100644
+--- a/gpu/shadps4/shader_recompiler/info.h
++++ b/gpu/shadps4/shader_recompiler/info.h
+@@ -234,8 +234,17 @@ struct Info : InfoPersistent {
+         }
+     }
+ 
++    bool HasLodFeedback() const {
++        return !buffers.empty() && buffers.back().buffer_type == BufferType::LodFeedback;
++    }
++
++    u32 NumBufferOffsets() const {
++        // The feedback descriptor has no guest buffer offset in the push constants.
++        return u32(buffers.size()) - u32(HasLodFeedback());
++    }
++
+     void AddBindings(Backend::Bindings& bnd) const {
+-        bnd.buffer += buffers.size();
++        bnd.buffer += NumBufferOffsets();
+         // bbport: image arrays (mip fallback, table images) take one binding per element, as
+         // DefineImagesAndSamplers numbers them.
+         u32 image_bindings = 0;
+diff --git a/gpu/shadps4/shader_recompiler/ir/passes/shader_info_collection_pass.cpp b/gpu/shadps4/shader_recompiler/ir/passes/shader_info_collection_pass.cpp
+index 218407d..68414ef 100644
+--- a/gpu/shadps4/shader_recompiler/ir/passes/shader_info_collection_pass.cpp
++++ b/gpu/shadps4/shader_recompiler/ir/passes/shader_info_collection_pass.cpp
+@@ -1,7 +1,10 @@
+ // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <algorithm>
++
+ #include "core/emulator_settings.h"
++#include "core/show23_gfx.h"
+ #include "shader_recompiler/ir/program.h"
+ #include "shader_recompiler/profile.h"
+ #include "video_core/buffer_cache/buffer_cache.h"
+@@ -209,6 +212,21 @@ void CollectShaderInfoPass(IR::Program& program, const Profile& profile) {
+         });
+         LOG_ERROR(Render, "Enabling DMA for shader {:#x}", info.pgm_hash);
+     }
++
++    if (Show23Gfx::g_show20_lod_feedback &&
++        (info.sw_stage == SwStage::Fragment || info.sw_stage == SwStage::Compute ||
++         Show23Gfx::g_show20_lod_vertex_stores) &&
++        std::ranges::any_of(info.images, &ImageResource::CanCountLod) &&
++        info.buffers.size() < NUM_BUFFERS) {
++        info.buffers.push_back({
++            .used_types = IR::Type::U32,
++            .buffer_type = BufferType::LodFeedback,
++            .is_written = true,
++        });
++        if (Show23Gfx::g_show20_lod_subgroups && info.sw_stage == SwStage::Fragment) {
++            info.loads.Set(IR::Attribute::IsHelperInvocation);
++        }
++    }
+ }
+ 
+ } // namespace Shader::Optimization
+diff --git a/gpu/shadps4/shader_recompiler/resource.h b/gpu/shadps4/shader_recompiler/resource.h
+index 13f4a35..c9cde26 100644
+--- a/gpu/shadps4/shader_recompiler/resource.h
++++ b/gpu/shadps4/shader_recompiler/resource.h
+@@ -17,6 +17,15 @@ static constexpr u32 NUM_BUFFERS = 40;
+ static constexpr u32 NUM_SAMPLERS = 16;
+ static constexpr u32 NUM_FMASKS = 8;
+ 
++// Per-draw feedback buffer. The two mask words cover 64 image slots. Sizes come
++// from the guest view even when its nonresident top mip prevents a host binding.
++struct LodFeedbackLayout {
++    static constexpr u32 MaskWords = 2;
++    static constexpr u32 SlotWords = 4;
++    enum Word : u32 { Finest, Hits, WidthHeight, Depth };
++    static constexpr u32 Offset(u32 slot) { return MaskWords + SlotWords * slot; }
++};
++
+ using SharpLocation = u16;
+ 
+ constexpr SharpLocation UNKNOWN_LOCATION = std::numeric_limits<u16>::max();
+@@ -73,6 +82,7 @@ enum class BufferType : u8 {
+     GdsBuffer,
+     SharedMemory,
+     ClipPlanes,
++    LodFeedback,
+ };
+ 
+ struct BufferResource {
+@@ -135,6 +145,12 @@ struct ImageResource {
+     u16 table_count{};
+     SharpFetch<AmdGpu::Buffer> table_vsharp{};
+ 
++    // An ordinary eight-dword T# can enable LOD counters in dword 6.
++    bool CanCountLod() const {
++        return !is_written && !is_table && !is_r128 &&
++               ((sharp_fetch.load_mask & (1u << 6)) || (sharp_fetch.immediates[6] & (1u << 20)));
++    }
++
+     /// bbport: the V# of a table image's buffer (Null when it cannot be fetched).
+     constexpr AmdGpu::Buffer GetTableVSharp(const auto& info) const noexcept {
+         AmdGpu::Buffer buffer{};
+diff --git a/gpu/shadps4/shader_recompiler/specialization.h b/gpu/shadps4/shader_recompiler/specialization.h
+index 3f4dfc9..6d166ab 100644
+--- a/gpu/shadps4/shader_recompiler/specialization.h
++++ b/gpu/shadps4/shader_recompiler/specialization.h
+@@ -90,6 +90,7 @@ struct StageSpecialization {
+     boost::container::small_vector<FMaskSpecialization, 8> fmasks;
+     boost::container::small_vector<SamplerSpecialization, 16> samplers;
+     Backend::Bindings start{};
++    u64 lod_counter_mask{};
+ 
+     StageSpecialization() = default;
+     StageSpecialization(const Info& info_, RuntimeInfo runtime_info_, const Profile& profile_,
+@@ -132,6 +133,10 @@ struct StageSpecialization {
+                      });
+         ForEachSharp(binding, images, info->images,
+                      [&](auto& spec, const auto& desc, AmdGpu::Image sharp) {
++                         if (info->HasLodFeedback() &&
++                             desc.CanCountLod() && sharp.lod_hw_cnt_en) {
++                             lod_counter_mask |= u64{1} << (images.size() - 1);
++                         }
+                          spec.type = sharp.GetViewType(desc.is_array);
+                          // show23-gfx (0bded361): an array kept in a 3D image needs its own
+                          // module. The struct is stored in the shader cache, so the layout stays
+@@ -207,7 +212,7 @@ struct StageSpecialization {
+             return false;
+         }
+ 
+-        if (runtime_info != other.runtime_info) {
++        if (lod_counter_mask != other.lod_counter_mask || runtime_info != other.runtime_info) {
+             return false;
+         }
+ 
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_instance.h b/gpu/shadps4/video_core/renderer_vulkan/vk_instance.h
+index d79b813..ed46d45 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_instance.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_instance.h
+@@ -114,6 +114,22 @@ public:
+         return features.samplerAnisotropy;
+     }
+ 
++    bool SupportsLodSubgroups() const {
++        constexpr auto stages = vk::ShaderStageFlagBits::eFragment | vk::ShaderStageFlagBits::eCompute;
++        constexpr auto ops = vk::SubgroupFeatureFlagBits::eBasic | vk::SubgroupFeatureFlagBits::eVote |
++                             vk::SubgroupFeatureFlagBits::eBallot;
++        return (vk11_props.subgroupSupportedStages & stages) == stages &&
++               (vk11_props.subgroupSupportedOperations & ops) == ops;
++    }
++
++    bool SupportsVertexPipelineStores() const {
++        return features.vertexPipelineStoresAndAtomics;
++    }
++
++    bool SupportsFragmentStores() const {
++        return features.fragmentStoresAndAtomics;
++    }
++
+     /// Returns true if depth bounds testing is supported
+     bool IsDepthBoundsSupported() const {
+         return features.depthBounds;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+index 75277ea..08571e3 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+@@ -405,10 +405,23 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
+     if (const char* env = std::getenv("BB_PREP_COMPILE")) {
+         worker_compile = env[0] != '0';
+     }
++    const char* lod_mode = std::getenv("BB_SHOW20_LOD_MODE");
++    const bool feedback_requested = Show23Gfx::g_show20 && !Show23Gfx::EnvOff("BB_SHOW20_LOD_STATS") &&
++                                    lod_mode && std::strcmp(lod_mode, "feedback") == 0;
++    Show23Gfx::g_show20_lod_feedback = feedback_requested && instance.SupportsFragmentStores();
++    Show23Gfx::g_show20_lod_subgroups = Show23Gfx::g_show20_lod_feedback && instance.SupportsLodSubgroups();
++    Show23Gfx::g_show20_lod_vertex_stores =
++        Show23Gfx::g_show20_lod_feedback && instance.SupportsVertexPipelineStores();
++    if (feedback_requested && !Show23Gfx::g_show20_lod_feedback) {
++        std::printf("Show 20 LOD: fragment stores unavailable, using cap mode\n");
++    }
+     std::vector<char> initial_data;
+     if (EmulatorSettings.IsPipelineCacheEnabled()) {
+         auto& db = Storage::DataBase::Instance();
+-        db.SetDeviceTag(fmt::format("{:04x}-{:04x}", instance.GetVendorID(), instance.GetDeviceID()));
++        db.SetDeviceTag(fmt::format("{:04x}-{:04x}{}{}", instance.GetVendorID(), instance.GetDeviceID(),
++                                    Show23Gfx::g_show20_lod_subgroups ? "-lod2-wave" :
++                                    Show23Gfx::g_show20_lod_feedback ? "-lod2" : "",
++                                    Show23Gfx::g_show20_lod_vertex_stores ? "-vs" : ""));
+         db.Open();
+         // Not warm until StartWarmUp has run and finished: nothing may select pipelines before.
+         warm_done.store(false, std::memory_order_release);
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
+index 951b71d..6865eda 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
+@@ -684,6 +684,9 @@ void StageSpecialization::Serialize(Serialization::Archive& ar) const {
+     spec.Write(runtime_info);
+ 
+     spec.Write(bitset.to_string());
++    if (Show23Gfx::g_show20_lod_feedback) {
++        spec.Write(lod_counter_mask);
++    }
+ 
+     if (fetch_shader_data) {
+         spec.Write(sizeof(*fetch_shader_data));
+@@ -708,6 +711,9 @@ bool StageSpecialization::Deserialize(Serialization::Archive& ar) {
+     std::string bits{};
+     spec.Read(bits);
+     bitset = std::bitset<MaxStageResources>(bits);
++    if (Show23Gfx::g_show20_lod_feedback) {
++        spec.Read(lod_counter_mask);
++    }
+ 
+     u64 fetch_data_size{};
+     spec.Read(fetch_data_size);
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index f890eeb..e029e3d 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -213,6 +213,9 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
+     runtime.SetImageAccessHook(&JoinBindHelper, this);
+     scheduler.SetSubmitCallback([this](Vulkan::SubmitInfo& info) {
+         runtime.FlushBarriers();
++        if (lod_submission_dirty) {
++            MakeShow20LodHostVisible();
++        }
+         buffer_cache.SubmitPendingArenaBinds(info);
+     });
+     static Rasterizer* busy_check;
+@@ -3426,6 +3429,8 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
+         return false;
+     }
+ 
++    lod_bindings.clear();
++    lod_draw_writes = false;
+     set_write_index = 0;
+     set_writes.clear();
+     buffer_infos.clear();
+@@ -3517,12 +3522,12 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
+             const PreparedStage* prepared = FindPreparedStage(*stage);
+             buffer_stages[task.count] = {stage, prepared, binding, set_write_index};
+             auto texture_binding = binding;
+-            texture_binding.buffer += num_buffers;
++            texture_binding.buffer += stage->NumBufferOffsets();
+             texture_binding.unified += num_buffers;
+             task.stages[task.count] = {stage, prepared, texture_binding,
+                                        set_write_index + num_buffers};
+             ++task.count;
+-            binding.buffer += num_buffers;
++            binding.buffer += stage->NumBufferOffsets();
+             binding.unified += num_descriptors;
+             set_write_index += num_descriptors;
+             uses_dma |= stage->uses_dma;
+@@ -3551,6 +3556,12 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
+         }
+     }
+ 
++    if (!lod_bindings.empty()) {
++        BindShow20LodFeedback();
++    }
++    if (lod_coverage_active) {
++        RecordShow20Coverage(pipeline);
++    }
+     if (uses_dma) {
+         buffer_cache.SynchronizeDmaBuffers();
+         fault_process_pending = true;
+@@ -3802,6 +3813,10 @@ void Rasterizer::ResolveIndexBuffer(u32 index_offset) {
+ }
+ 
+ void Rasterizer::ResetBindings(bool is_compute) {
++    if (lod_draw_writes) {
++        lod_last_tick = scheduler.CurrentTick();
++        lod_submission_dirty = true;
++    }
+     for (auto& image_id : bound_images) {
+         texture_cache.GetImage(image_id).binding = {};
+     }
+@@ -4104,6 +4119,12 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
+             } else if (desc.buffer_type == Shader::BufferType::BdaPagetable) {
+                 const auto* bda_buffer = buffer_cache.GetBdaPageTableBuffer();
+                 buffer_infos.emplace_back(bda_buffer->Handle(), 0, bda_buffer->SizeBytes());
++            } else if (desc.buffer_type == Shader::BufferType::LodFeedback) {
++                // Resolve the counted slots after the texture helper joins and null views are known.
++                lod_bindings.push_back({&stage, prepared,
++                                        write_index + u32(stage.buffers.size()) - buffer_index,
++                                        u32(buffer_infos.size())});
++                buffer_infos.emplace_back(VK_NULL_HANDLE, 0, VK_WHOLE_SIZE);
+             } else if (desc.buffer_type == Shader::BufferType::FaultBuffer) {
+                 const auto* fault_buffer = buffer_cache.GetFaultBuffer();
+                 buffer_infos.emplace_back(fault_buffer->Handle(), 0, fault_buffer->SizeBytes());
+@@ -4238,7 +4259,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
+         set_write.descriptorCount = 1;
+         set_write.descriptorType = vk::DescriptorType::eStorageBuffer;
+         set_write.pBufferInfo = &buffer_infos.back();
+-        ++binding.buffer;
++        binding.buffer += desc.buffer_type != Shader::BufferType::LodFeedback;
+     }
+ }
+ 
+@@ -4295,136 +4316,17 @@ static void RejectTexture(VAddr address, const VideoCore::ImageInfo& info, const
+     }
+ }
+ 
+-namespace {
+-bool Show20LodStatsEnabled() {
+-    static const bool enabled = [] {
+-        // On by default for Show 20: without an answer its texture streamer evicts and reloads
+-        // the top mips of player textures every frame (equipment flicker, pool churn).
+-        // BB_SHOW20_LOD_STATS=0 turns it off.
+-        const char* env = std::getenv("BB_SHOW20_LOD_STATS");
+-        return Show23Gfx::g_show20 && !(env && env[0] == '0');
+-    }();
+-    return enabled;
+-}
+-} // namespace
+-
+-bool Rasterizer::WriteShow20LodStats(VAddr address, u32 size_field) {
+-    constexpr u32 HeaderBytes = 0x40;
+-    constexpr u32 BankBytes = 0x800;
+-    constexpr u32 BufferBytes = HeaderBytes + 2 * BankBytes;
+-    if (!Show20LodStatsEnabled() || size_field != BufferBytes - 0x20 ||
+-        !IsMapped(address, BufferBytes)) {
+-        return false;
+-    }
+-
+-    // The guest leaves the last consumed bank in the header. It starts with zero and consumes
+-    // bank 0 after the first fence. Each later request goes to the other bank.
+-    u32 consumed{};
+-    std::memcpy(&consumed, std::bit_cast<const void*>(address), sizeof(consumed));
+-    if (consumed != 0 && consumed != HeaderBytes && consumed != HeaderBytes + BankBytes) {
+-        return false;
+-    }
+-    const u32 result_offset = consumed == HeaderBytes ? HeaderBytes + BankBytes : HeaderBytes;
+-
+-    // The streamer reads a 4-bit mip and the sum of two 24-bit counts per bank. A bind counts
+-    // as use of the finest mip in that view. Mip 15 leaves an unused Show 20 bank out of the
+-    // streamer's request loop.
+-    std::array<u64, 256> result{};
+-    std::array<u32, 16> by_mip{};
+-    u32 used = 0;
+-    for (size_t i = 0; i < result.size(); ++i) {
+-        const auto& bank = show20_lod_stats[i];
+-        result[i] = (u64(bank.finest_mip) << 56) | bank.count;
+-        used += bank.count != 0;
+-        by_mip[bank.count != 0 ? bank.finest_mip & 15 : 15] += bank.count != 0;
+-    }
+-    static_assert(sizeof(result) == BankBytes);
+-    if (!memory->TryWriteBacking(std::bit_cast<void*>(address + result_offset),
+-                                 result.data(), sizeof(result))) {
+-        return false;
+-    }
+-    show20_lod_stats.fill({});
+-    static u32 reported = 0;
+-    if (reported < 8) {
+-        ++reported;
+-        std::printf("Show 20 LOD feedback: bank=%#x used=%u at %#llx\n", result_offset, used,
+-                    static_cast<unsigned long long>(address));
+-    }
+-    // Every 512th reply (40 lines at most): how many banks were bound and the mips reported
+-    // for them, so a run at bat shows what the streamer was told.
+-    static u32 replies = 0, summaries = 0;
+-    if (++replies % 512 == 0 && summaries < 40) {
+-        ++summaries;
+-        std::printf("Show 20 LOD feedback: reply %u used=%u mips 0:%u 1:%u 2:%u 3:%u 4:%u 5+:%u\n",
+-                    replies, used, by_mip[0], by_mip[1], by_mip[2], by_mip[3], by_mip[4],
+-                    used - by_mip[0] - by_mip[1] - by_mip[2] - by_mip[3] - by_mip[4]);
+-    }
+-    return true;
+-}
+-
+ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* prepared,
+                               Shader::Backend::Bindings& binding, u32& write_index,
+                               bool& barrier, bool on_helper) {
+-    if (stage.sw_stage == Shader::SwStage::Fragment && Show20LodStatsEnabled()) {
+-        for (u32 i = 0; i < stage.images.size(); ++i) {
+-            const auto& desc = stage.images[i];
+-            if (desc.is_written || desc.is_table) {
+-                continue;
+-            }
+-            const auto sharp = prepared ? prepared->image_sharps[i] : desc.GetSharp(stage);
+-            if (sharp.lod_hw_cnt_en && sharp.Address()) {
+-                // BB_SHOW20_LOD_WANT_FINEST=1: report every bound bank as wanting mip 0
+-                // (the finest detail), instead of the finest mip already in the view.
+-                static const bool want_finest = [] {
+-                    const char* env = std::getenv("BB_SHOW20_LOD_WANT_FINEST");
+-                    return env && env[0] == '1';
+-                }();
+-                // The game's streamer (reader at 0x16de20 of the eboot) keeps the mips from
+-                // the reported one down and asks for those not loaded; the mips above it age
+-                // out. A reply of mip 0 for every bound texture asks for more than its pool
+-                // holds, and it then swaps the top mips of each texture out and in every few
+-                // frames. Until the mip the GPU really sampled is measured, bounds on the
+-                // reply:
+-                //   BB_SHOW20_LOD_FLOOR=<n>     no bank reports a finer mip than n
+-                //   BB_SHOW20_LOD_MAX_DIM=<px>  nor a mip larger than px on its longer side
+-                //   BB_SHOW20_LOD_HOLD=1        nor a mip finer than the descriptor's minimum
+-                //                               LOD (the streamer raises it when it drops a
+-                //                               mip, at 0x16e1a9): what is loaded stays, nothing
+-                //                               finer is asked for
+-                static const u32 lod_floor = [] {
+-                    const char* env = std::getenv("BB_SHOW20_LOD_FLOOR");
+-                    return env ? u32(std::clamp(std::strtol(env, nullptr, 10), 0L, 14L)) : 0u;
+-                }();
+-                static const u32 lod_max_dim = [] {
+-                    // 512 by default: the largest cap that keeps Show 20's texture pool steady at
+-                    // bat (1024 and 2048 brought the evict/reload churn back). 0 = no cap.
+-                    const char* env = std::getenv("BB_SHOW20_LOD_MAX_DIM");
+-                    return env ? u32(std::clamp(std::strtol(env, nullptr, 10), 0L, 16384L)) : 512u;
+-                }();
+-                static const bool lod_hold = [] {
+-                    const char* env = std::getenv("BB_SHOW20_LOD_HOLD");
+-                    return env && env[0] == '1';
+-                }();
+-                u32 mip = want_finest ? 0u : u32(sharp.base_level);
+-                if (lod_hold) {
+-                    mip = std::max(mip, u32(sharp.min_lod) >> 8);
+-                }
+-                if (lod_max_dim) {
+-                    const u32 dim = std::max(u32(sharp.width), u32(sharp.height)) + 1;
+-                    while (mip < 14 && (dim >> mip) > lod_max_dim) {
+-                        ++mip;
+-                    }
+-                }
+-                mip = std::max(mip, lod_floor);
+-                // A mip past the end of the chain reads as "texture not used".
+-                mip = std::min(mip, std::max(u32(sharp.last_level), u32(sharp.base_level)));
+-                auto& bank = show20_lod_stats[sharp.counter_bank_id];
+-                bank.finest_mip = want_finest && !lod_floor && !lod_max_dim && !lod_hold
+-                                      ? u8(0)
+-                                      : std::min(bank.finest_mip, u8(mip));
+-                bank.count = std::min(bank.count + 1, 0xffffffu);
+-            }
+-        }
++    if (Show23Gfx::g_show20 && !Show23Gfx::g_show20_lod_feedback &&
++        stage.sw_stage == Shader::SwStage::Fragment) {
++        RecordShow20Cap(stage, prepared);
++    }
++    const bool feedback = Show23Gfx::g_show20_lod_feedback;
++    auto& nonresident_slots = lod_nonresident_slots[u32(stage.sw_stage)];
++    if (feedback) {
++        nonresident_slots = 0;
+     }
+     const u32 first_image_idx = image_infos.size();
+     // bbport diagnosis: BB_TRACE_SHADER=<hash> prints the T# of every texture binding of that
+@@ -4517,6 +4419,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
+     const bool collect_icons =
+         !on_helper && stage.sw_stage != Shader::SwStage::Compute && DrawsToDisplayForIcons();
+     TextureSet* set_slot = nullptr;
++    const u64 map_epoch = feedback ? lod_map_epoch.load(std::memory_order_relaxed) : 0;
+     if (!on_helper && !collect_icons &&
+         BindTexturesFromSet(stage, prepared, first_image_idx, barrier, set_slot)) {
+         // Descriptor writes: one per image (no mip arrays in a memoized set).
+@@ -4751,6 +4654,9 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
+             }
+ 
+             if (!IsMapped(desc.info.guest_address, desc.info.guest_size)) {
++                if (feedback && tsharp.lod_hw_cnt_en && image_desc.CanCountLod()) {
++                    nonresident_slots |= u64{1} << image_index;
++                }
+                 RejectTexture(desc.info.guest_address, desc.info, "unmapped memory");
+                 continue;
+             }
+@@ -4885,6 +4791,8 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
+         set_slot->generation = texture_cache.RegistryGeneration();
+         set_slot->scene_generation = scene_targets->Generation();
+         set_slot->count = static_cast<u32>(stage.images.size());
++        set_slot->nonresident_lod_slots = feedback ? u16(nonresident_slots) : 0;
++        set_slot->map_epoch = map_epoch;
+         std::copy_n(resolved.begin(), set_slot->count, set_slot->entries.begin());
+     } else if (set_slot) {
+         set_slot->key = 0;
+@@ -4981,6 +4889,8 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
+     const u64 generation = texture_cache.RegistryGeneration();
+     const bool match = set.key == key && set.stage == &stage && set.count == count &&
+                        set.generation == generation &&
++                       (!set.nonresident_lod_slots ||
++                        set.map_epoch == lod_map_epoch.load(std::memory_order_relaxed)) &&
+                        set.scene_generation == scene_targets->Generation() &&
+                        std::equal(set.hashes.begin(), set.hashes.begin() + count,
+                                   prepared->image_hashes);
+@@ -5018,6 +4928,9 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
+         }
+     }
+     ++texture_set_hits;
++    if (Show23Gfx::g_show20_lod_feedback) {
++        lod_nonresident_slots[u32(stage.sw_stage)] = set.nonresident_lod_slots;
++    }
+     slot = nullptr;
+     for (u32 i = 0; i < count; ++i) {
+         const auto& entry = set.entries[i];
+@@ -5673,6 +5586,10 @@ void Rasterizer::MapMemory(VAddr addr, u64 size) {
+     {
+         std::scoped_lock lock{mapped_ranges_mutex};
+         mapped_ranges += decltype(mapped_ranges)::interval_type::right_open(addr, addr + size);
++        if (Show23Gfx::g_show20_lod_feedback) {
++            // Mapping a missing mip need not register a host image. Retry cached null views.
++            lod_map_epoch.fetch_add(1, std::memory_order_relaxed);
++        }
+     }
+ }
+ 
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+index 8c6f4c5..cc1b655 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -294,6 +294,8 @@ private:
+         u64 key = 0;
+         const Shader::Info* stage = nullptr;
+         u64 generation = ~0ull;
++        u64 map_epoch{};
++        u16 nonresident_lod_slots{};
+         u64 scene_generation = 0; ///< SceneTargets::Generation of the proxy views
+         u32 count = 0;
+         static constexpr u32 MaxImages = 16; ///< larger sets are not memoized
+@@ -301,11 +303,65 @@ private:
+         std::array<TextureSetEntry, MaxImages> entries{};
+     };
+     std::array<TextureSet, 32768> texture_sets{};
++    struct LodFeedbackBinding {
++        const Shader::Info* stage{};
++        const PreparedStage* prepared{};
++        u32 first_image_write{};
++        u32 buffer_info{};
++    };
++    boost::container::static_vector<LodFeedbackBinding, Shader::MaxStageTypes> lod_bindings;
++    std::atomic<u64> lod_map_epoch{};
++    std::array<u64, Shader::MaxStageTypes> lod_nonresident_slots{};
++    bool lod_draw_writes{};
++    void BindShow20LodFeedback();
++    void BindShow20LodStage(const LodFeedbackBinding& binding, u32 alignment);
++    void CollectShow20LodSamples();
++    void MakeShow20LodHostVisible();
++    void RecordShow20Cap(const Shader::Info& stage, const PreparedStage* prepared);
++    struct LodSample {
++        AmdGpu::Image sharp;
++        u32 word;
++        bool nonresident;
++        bool fragment;
++        u8 slot;
++        u64 shader;
++    };
++    std::unique_ptr<VideoCore::UniqueBuffer> lod_arena;
++    u32* lod_words{};
++    u32 lod_arena_used{};
++    u64 lod_last_tick{};
++    double lod_wait_ms{};
++    bool lod_submission_dirty{};
++    std::vector<LodSample> lod_samples;
++    struct LodHistory {
++        VAddr address{};
++        u32 width{}, height{}, format{};
++        u64 last_query{};
++        u8 mip{}, candidate{}, votes{};
++    };
++    std::array<std::array<LodHistory, 4>, 512> lod_history{};
++    u64 lod_query{};
+     struct LodStatsBank {
+         u32 count{};
+         u8 finest_mip{15};
++        u8 min_allowed{}, last_level{};
++        bool bound{}, sampled{}, nonresident{}, nonresident_sampled{};
++        AmdGpu::Image sharp{};
+     };
+     std::array<LodStatsBank, 256> show20_lod_stats{};
++    u8 SmoothShow20Mip(const LodStatsBank& bank);
++    struct LodCoverageRow {
++        VAddr address{}, hit_address{};
++        u64 shader{}, hit_shader{};
++        u32 slot{}, hit_slot{}, width{}, height{}, buffer_count{};
++        bool has_buffer{}, eligible{}, full_view{}, missing_backing{}, aliases{};
++        bool armed{}, sampled{}, nonresident_hit{};
++    };
++    std::array<LodCoverageRow, 256> lod_coverage{};
++    bool lod_coverage_active{}, lod_coverage_done{};
++    u32 lod_coverage_attempts{};
++    void RecordShow20Coverage(const Pipeline* pipeline);
++    void CheckShow20Coverage(const std::array<u64, 256>& result);
+     u64 texture_set_hits = 0, texture_set_misses = 0;
+     std::array<u64, 4> texture_set_why{}; ///< misses: other key, generation, image check, new
+     /// Returns true when the stage's images were bound from the memo.
+@@ -385,7 +441,7 @@ private:
+     /// arrays of up to 1024 entries each.
+     static constexpr u32 MaxBoundImages = 4096;
+     boost::container::static_vector<vk::DescriptorImageInfo, MaxBoundImages> image_infos;
+-    boost::container::static_vector<vk::DescriptorBufferInfo, Shader::NUM_BUFFERS> buffer_infos;
++    boost::container::static_vector<vk::DescriptorBufferInfo, Shader::NUM_BUFFERS + Shader::MaxStageTypes> buffer_infos;
+     boost::container::static_vector<VideoCore::ImageId, MaxBoundImages> bound_images;
+     struct BoundBuffer {
+         const VideoCore::Buffer* buffer;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_show20_lod.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_show20_lod.cpp
+new file mode 100644
+index 0000000..1a93011
+--- /dev/null
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_show20_lod.cpp
+@@ -0,0 +1,530 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include <algorithm>
++#include <bit>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++
++#include "common/alignment.h"
++#include "core/memory.h"
++#include "core/show23_gfx.h"
++#include "video_core/renderer_vulkan/vk_rasterizer.h"
++#include "video_core/renderer_vulkan/vk_instance.h"
++
++// After the engine's Vulkan headers, which enable the beta extensions before vulkan_core.h.
++#include <vk_mem_alloc.h>
++
++namespace Vulkan {
++namespace {
++
++using LodLayout = Shader::LodFeedbackLayout;
++constexpr u32 BankCount = 256;
++constexpr u32 MaxHits = 0xffffff;
++constexpr u32 ArenaBytes = 2 * 1024 * 1024;
++
++struct Options {
++    bool enabled, feedback, hold, finest, trace;
++    u32 floor, max_dim;
++};
++
++const Options& Config() {
++    static const Options options = [] {
++        const bool feedback = Show23Gfx::g_show20_lod_feedback;
++        const auto flag = [](const char* name) {
++            const char* env = std::getenv(name);
++            return env && env[0] == '1';
++        };
++        const auto number = [](const char* name, u32 fallback, long limit) {
++            const char* env = std::getenv(name);
++            return env ? u32(std::clamp(std::strtol(env, nullptr, 10), 0L, limit)) : fallback;
++        };
++        return Options{Show23Gfx::g_show20 && !Show23Gfx::EnvOff("BB_SHOW20_LOD_STATS"),
++                       feedback, flag("BB_SHOW20_LOD_HOLD"), flag("BB_SHOW20_LOD_WANT_FINEST"),
++                       flag("BB_SHOW20_LOD_FEEDBACK_TRACE"), number("BB_SHOW20_LOD_FLOOR", 0, 14),
++                       number("BB_SHOW20_LOD_MAX_DIM", feedback ? 2048 : 512, 16384)};
++    }();
++    return options;
++}
++
++u32 MinimumMip(const AmdGpu::Image& sharp) {
++    const auto& cfg = Config();
++    u32 mip = cfg.finest ? 0 : u32(sharp.base_level);
++    if (cfg.hold) {
++        mip = std::max(mip, u32(sharp.min_lod) >> 8);
++    }
++    if (cfg.max_dim) {
++        const u32 dim = std::max(u32(sharp.width), u32(sharp.height)) + 1;
++        while (mip < 14 && (dim >> mip) > cfg.max_dim) {
++            ++mip;
++        }
++    }
++    return std::max(mip, cfg.floor);
++}
++
++u64 DemandBytes(const AmdGpu::Image& sharp, u32 mip) {
++    const auto fmt = sharp.GetDataFmt();
++    if (u32(fmt) > u32(AmdGpu::DataFormat::FormatBc7)) {
++        return 0;
++    }
++    const u32 bits = AmdGpu::NumBitsPerBlock(fmt);
++    if (!bits || bits > 128) {
++        return 0;
++    }
++    const u32 block = AmdGpu::IsBlockCoded(fmt) ? 4 : 1;
++    u64 bytes = 0;
++    for (; mip < sharp.NumLevels(); ++mip) {
++        const u32 w = std::max(1u, (u32(sharp.width + 1) >> mip));
++        const u32 h = std::max(1u, (u32(sharp.height + 1) >> mip));
++        const u32 d = sharp.GetType() == AmdGpu::ImageType::Color3D ?
++                          std::max(1u, u32(sharp.depth + 1) >> mip) : sharp.NumLayers();
++        bytes += u64((w + block - 1) / block) * ((h + block - 1) / block) * d * (bits / 8);
++    }
++    return bytes;
++}
++
++void TraceReply(const std::array<u64, BankCount>& result, u64 bytes, u32 bound, u32 sampled, u32 large,
++                u32 nonresident, u32 nonresident_sampled, double wait_ms) {
++    using Clock = std::chrono::steady_clock;
++    static auto start = Clock::now();
++    static u32 queries{}, bound_total{}, sampled_total{}, reported{}, above512{}, mips[16]{};
++    static u32 missing_total{}, missing_hits{};
++    static double waited{};
++    static u64 peak{};
++    ++queries;
++    bound_total += bound;
++    sampled_total += sampled;
++    above512 += large;
++    missing_total += nonresident;
++    missing_hits += nonresident_sampled;
++    waited += wait_ms;
++    peak = std::max(peak, bytes);
++    for (u64 word : result) {
++        if (word & MaxHits) {
++            ++mips[(word >> 56) & 15];
++            ++reported;
++        }
++    }
++    const auto now = Clock::now();
++    if (now - start < std::chrono::seconds(1)) {
++        return;
++    }
++    std::printf("Show 20 LOD interval: mode=%s queries=%u queried=%u bound=%u sampled=%u "
++                "reported=%u above512=%u nonresident=%u nonresident_sampled=%u "
++                "peak_demand_bytes=%llu wait_ms=%.2f mips "
++                "0:%u 1:%u 2:%u 3:%u 4:%u 5:%u 6:%u 7:%u 8:%u 9:%u 10:%u 11:%u "
++                "12:%u 13:%u 14:%u 15:%u\n",
++                Config().feedback ? "feedback" : "cap", queries, queries * BankCount,
++                bound_total, sampled_total, reported, above512, missing_total, missing_hits,
++                static_cast<unsigned long long>(peak), waited,
++                mips[0], mips[1], mips[2], mips[3], mips[4], mips[5], mips[6], mips[7],
++                mips[8], mips[9], mips[10], mips[11], mips[12], mips[13], mips[14], mips[15]);
++    std::fill_n(mips, 16, 0);
++    queries = bound_total = sampled_total = reported = above512 = 0;
++    missing_total = missing_hits = 0;
++    waited = 0;
++    peak = 0;
++    start = now;
++}
++
++} // namespace
++
++void Rasterizer::RecordShow20Cap(const Shader::Info& stage, const PreparedStage* prepared) {
++    const auto& cfg = Config();
++    if (!cfg.enabled) {
++        return;
++    }
++    for (u32 i = 0; i < stage.images.size(); ++i) {
++        const auto& desc = stage.images[i];
++        if (desc.is_written || desc.is_table) {
++            continue;
++        }
++        const auto sharp = prepared ? prepared->image_sharps[i] : desc.GetSharp(stage);
++        if (!sharp.lod_hw_cnt_en || !sharp.Address()) {
++            continue;
++        }
++        const u32 last = std::max(u32(sharp.last_level), u32(sharp.base_level));
++        const u8 mip = std::min(MinimumMip(sharp), last);
++        auto& bank = show20_lod_stats[sharp.counter_bank_id];
++        if (mip <= bank.finest_mip) {
++            bank.finest_mip = mip;
++            if (cfg.trace) {
++                bank.sharp = sharp;
++            }
++        }
++        bank.count = std::min(bank.count + 1, MaxHits);
++    }
++}
++
++void Rasterizer::BindShow20LodFeedback() {
++    const u32 alignment = std::max(instance.StorageMinAlignment(), instance.NonCoherentAtomSize());
++    u32 reserved = 0;
++    for (const auto& binding : lod_bindings) {
++        const u32 words = LodLayout::Offset(u32(binding.stage->images.size()));
++        reserved += Common::AlignUp(words * u32(sizeof(u32)), alignment);
++    }
++    if (reserved > ArenaBytes - lod_arena_used) {
++        CollectShow20LodSamples(); // All of the preceding draws have been recorded.
++    }
++    for (const auto& binding : lod_bindings) {
++        BindShow20LodStage(binding, alignment);
++    }
++}
++
++void Rasterizer::BindShow20LodStage(const LodFeedbackBinding& binding, u32 alignment) {
++    const auto& [stage, prepared, first_write, buffer_info] = binding;
++    static_assert(Shader::NUM_IMAGES == 64);
++    u32 masks[LodLayout::MaskWords]{};
++    const u64 nonresident = lod_nonresident_slots[u32(stage->sw_stage)];
++    std::array<AmdGpu::Image, Shader::NUM_IMAGES> sharps;
++    for (u32 i = 0; i < stage->images.size(); ++i) {
++        const auto& image = stage->images[i];
++        // A missing mip produces a null host view. The guest sample instruction still
++        // carries demand; other null bindings keep their mask bit clear.
++        const bool has_view = bool(set_writes[first_write + i].pImageInfo->imageView);
++        const bool missing_backing = (nonresident & (u64{1} << i)) != 0;
++        if (!image.CanCountLod() || (!has_view && !missing_backing)) {
++            continue;
++        }
++        const auto sharp = prepared ? prepared->image_sharps[i] : image.GetSharp(*stage);
++        if (sharp.lod_hw_cnt_en && sharp.Address()) {
++            masks[i / 32] |= 1u << (i % 32);
++            sharps[i] = sharp;
++        }
++    }
++    if (!(masks[0] | masks[1])) {
++        return; // The null storage descriptor reads as an empty mask.
++    }
++    if (!lod_arena) {
++        vk::BufferCreateInfo ci{
++            .size = ArenaBytes,
++            .usage = vk::BufferUsageFlagBits::eStorageBuffer,
++            .sharingMode = vk::SharingMode::eExclusive,
++        };
++        VmaAllocationInfo allocation{};
++        lod_arena = std::make_unique<VideoCore::UniqueBuffer>(instance.GetDevice(), instance.GetAllocator());
++        lod_arena->Create(ci, VideoCore::MemoryType::Stream, &allocation);
++        lod_words = static_cast<u32*>(allocation.pMappedData);
++    }
++    // Each slice starts on a separate noncoherent atom from previously submitted draws.
++    const u32 bytes = LodLayout::Offset(u32(stage->images.size())) * sizeof(u32);
++    const u32 stride = Common::AlignUp(bytes, alignment);
++    const u32 base = lod_arena_used / sizeof(u32);
++    std::memset(lod_words + base, 0, bytes);
++    std::memcpy(lod_words + base, masks, sizeof(masks));
++    for (u32 n = 0; n < LodLayout::MaskWords; ++n) {
++        for (u32 mask = masks[n]; mask; mask &= mask - 1) {
++            const u32 i = 32 * n + std::countr_zero(mask);
++            const auto& sharp = sharps[i];
++            const u32 word = base + LodLayout::Offset(i);
++            const auto view_dim = [&](u32 minus_one) {
++                return std::max(1u, (minus_one + 1) >> sharp.base_level);
++            };
++            lod_words[word + LodLayout::WidthHeight] =
++                view_dim(sharp.width) | (view_dim(sharp.height) << 16);
++            lod_words[word + LodLayout::Depth] = view_dim(sharp.depth);
++            const bool missing = (nonresident & (u64{1} << i)) != 0;
++            const bool fragment = stage->sw_stage == Shader::SwStage::Fragment;
++            lod_samples.push_back({sharp, word, missing, fragment, u8(i), stage->pgm_hash});
++            auto& bank = show20_lod_stats[sharp.counter_bank_id];
++            bank.bound = true;
++            bank.nonresident |= missing;
++            if (lod_coverage_active && fragment) {
++                lod_coverage[sharp.counter_bank_id].armed = true;
++            }
++        }
++    }
++    vmaFlushAllocation(lod_arena->allocator, lod_arena->allocation, lod_arena_used, bytes);
++    buffer_infos[buffer_info] = vk::DescriptorBufferInfo{lod_arena->buffer, lod_arena_used, bytes};
++    lod_arena_used += stride;
++    lod_draw_writes = true;
++}
++
++void Rasterizer::MakeShow20LodHostVisible() {
++    lod_submission_dirty = false;
++    scheduler.EndRendering();
++    scheduler.Record([](vk::CommandBuffer cb) {
++        const vk::MemoryBarrier2 barrier{
++            .srcStageMask = vk::PipelineStageFlagBits2::eAllGraphics |
++                            vk::PipelineStageFlagBits2::eComputeShader,
++            .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
++            .dstStageMask = vk::PipelineStageFlagBits2::eHost,
++            .dstAccessMask = vk::AccessFlagBits2::eHostRead,
++        };
++        cb.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
++    });
++}
++
++void Rasterizer::CollectShow20LodSamples() {
++    if (lod_samples.empty()) {
++        return;
++    }
++    // Earlier submissions already contain the visibility barrier. Wait submits the current
++    // command buffer only when the last draw that could write a counter is still in it.
++    if (lod_last_tick && !scheduler.IsFree(lod_last_tick)) {
++        if (Config().trace) {
++            const auto start = std::chrono::steady_clock::now();
++            scheduler.Wait(lod_last_tick);
++            lod_wait_ms += std::chrono::duration<double, std::milli>(
++                               std::chrono::steady_clock::now() - start).count();
++        } else {
++            scheduler.Wait(lod_last_tick);
++        }
++    }
++    vmaInvalidateAllocation(lod_arena->allocator, lod_arena->allocation, 0, lod_arena_used);
++    for (const auto& [sharp, word, nonresident, fragment, slot, shader] : lod_samples) {
++        const u32 encoded = lod_words[word + LodLayout::Finest];
++        if (!encoded || encoded > 16) {
++            continue;
++        }
++        const auto& cfg = Config();
++        const u32 first = MinimumMip(sharp);
++        const u32 last = std::max(u32(sharp.base_level), u32(sharp.last_level));
++        auto& bank = show20_lod_stats[sharp.counter_bank_id];
++        bank.sampled = true;
++        bank.nonresident_sampled |= nonresident;
++        if (lod_coverage_active && fragment) {
++            auto& row = lod_coverage[sharp.counter_bank_id];
++            if (!row.sampled || (nonresident && !row.nonresident_hit)) {
++                row.hit_address = sharp.Address();
++                row.hit_shader = shader;
++                row.hit_slot = slot;
++            }
++            row.sampled = true;
++            row.nonresident_hit |= nonresident;
++        }
++        // A short view can end before a mip that satisfies the requested ceiling.
++        if (cfg.max_dim && ((std::max(u32(sharp.width), u32(sharp.height)) + 1) >> last) > cfg.max_dim) {
++            continue;
++        }
++        const u32 wanted = cfg.finest ? 0u : u32(sharp.base_level) + 16 - encoded;
++        const u8 mip = std::min(std::max(wanted, first), last);
++        bank.count = std::min<u64>(MaxHits, u64(bank.count) + std::max(1u, lod_words[word + LodLayout::Hits]));
++        if (!bank.sharp.Address() || mip < bank.finest_mip) {
++            bank.sharp = sharp;
++            bank.finest_mip = mip;
++            bank.min_allowed = std::min(first, last);
++            bank.last_level = last;
++        }
++    }
++    lod_samples.clear();
++    lod_arena_used = 0;
++    lod_last_tick = 0;
++}
++
++// Mirror the cap path's fragment descriptor predicate in either mode, after the
++// helper has joined. Keep this independent of feedback buffer allocation.
++void Rasterizer::RecordShow20Coverage(const Pipeline* pipeline) {
++    if (pipeline->IsCompute()) {
++        return;
++    }
++    // Graphics descriptor writes start with the fragment stage (SwStage::Fragment == 0).
++    static_assert(u32(Shader::SwStage::Fragment) == 0);
++    const auto* stage = pipeline->GetStages().front();
++    if (!stage) {
++        return;
++    }
++    const auto* prepared = FindPreparedStage(*stage);
++    const auto first = stage->buffers.size();
++    for (u32 i = 0; i < stage->images.size(); ++i) {
++        const auto& desc = stage->images[i];
++        if (desc.is_written || desc.is_table) {
++            continue;
++        }
++        const auto sharp = prepared ? prepared->image_sharps[i] : desc.GetSharp(*stage);
++        if (!sharp.lod_hw_cnt_en || !sharp.Address()) {
++            continue;
++        }
++        auto& row = lod_coverage[sharp.counter_bank_id];
++        if (!row.address) {
++            row.address = sharp.Address();
++            row.shader = stage->pgm_hash;
++            row.slot = i;
++            row.width = sharp.width + 1;
++            row.height = sharp.height + 1;
++            row.buffer_count = u32(first);
++        } else {
++            row.aliases |= row.address != sharp.Address();
++        }
++        row.has_buffer |= stage->HasLodFeedback();
++        row.eligible |= desc.CanCountLod();
++        row.full_view |= bool(set_writes[first + i].pImageInfo->imageView);
++        row.missing_backing |= (lod_nonresident_slots[u32(stage->sw_stage)] & (u64{1} << i)) != 0;
++    }
++}
++
++void Rasterizer::CheckShow20Coverage(const std::array<u64, BankCount>& result) {
++    static const char* trigger = std::getenv("BB_SHOW20_LOD_COVERAGE_TRIGGER");
++    if (!trigger || !*trigger || lod_coverage_done) {
++        return;
++    }
++    if (!lod_coverage_active) {
++        using Clock = std::chrono::steady_clock;
++        static Clock::time_point next_poll{};
++        const auto now = Clock::now();
++        if (now >= next_poll) {
++            next_poll = now + std::chrono::milliseconds(200);
++            if (auto* file = std::fopen(trigger, "rb")) {
++                std::fclose(file);
++                lod_coverage_active = true; // Start at this successful reply boundary.
++            }
++        }
++        return;
++    }
++
++    u32 candidates = 0, armed = 0, sampled = 0, missing_hits = 0;
++    for (u32 i = 0; i < BankCount; ++i) {
++        const auto& row = lod_coverage[i];
++        if (!row.address) {
++            continue;
++        }
++        ++candidates;
++        armed += row.armed;
++        sampled += row.sampled;
++        missing_hits += row.nonresident_hit;
++        const char* reason = "sampled";
++        if (!Config().feedback) {
++            reason = "cap-proxy";
++        } else if (row.nonresident_hit) {
++            reason = "sampled-with-missing-backing";
++        } else if (!row.sampled) {
++            if (!row.eligible) {
++                reason = "descriptor-ineligible";
++            } else if (!row.has_buffer) {
++                reason = row.buffer_count == Shader::NUM_BUFFERS ? "buffer-slots-full"
++                                                                 : "no-feedback-descriptor";
++            } else if (!row.armed) {
++                reason = row.full_view ? "binding-not-armed" : "null-view-not-residency";
++            } else {
++                reason = "armed-no-shader-hit";
++            }
++        }
++        std::printf("Show 20 LOD bank: query=%llu bank=%u addr=%#llx size=%ux%u ps=%016llx "
++                    "slot=%u aliases=%u view=%u missing=%u armed=%u ps_hit=%u reason=%s "
++                    "hit_addr=%#llx hit_ps=%016llx hit_slot=%u reply_mip=%u hits=%u\n",
++                    static_cast<unsigned long long>(lod_query), i,
++                    static_cast<unsigned long long>(row.address), row.width, row.height,
++                    static_cast<unsigned long long>(row.shader), row.slot, u32(row.aliases),
++                    u32(row.full_view), u32(row.missing_backing), u32(row.armed), u32(row.sampled),
++                    reason, static_cast<unsigned long long>(row.hit_address),
++                    static_cast<unsigned long long>(row.hit_shader), row.hit_slot,
++                    u32(result[i] >> 56) & 15, u32(result[i]) & MaxHits);
++    }
++    if (++lod_coverage_attempts >= 8 || candidates) {
++        std::printf("Show 20 LOD coverage: mode=%s query=%llu cap_banks=%u ps_armed=%u "
++                    "ps_sampled=%u sampled_missing=%u\n", Config().feedback ? "feedback" : "cap",
++                    static_cast<unsigned long long>(lod_query), candidates, armed, sampled, missing_hits);
++        lod_coverage_active = false;
++        lod_coverage_done = true;
++    }
++    lod_coverage.fill({});
++}
++
++u8 Rasterizer::SmoothShow20Mip(const LodStatsBank& bank) {
++    const auto& sharp = bank.sharp;
++    const u8 mip = bank.finest_mip;
++    const VAddr addr = sharp.Address();
++    const u64 key = ((addr >> 8) ^ (addr >> 16)) * 0x9e3779b97f4a7c15ULL;
++    auto& set = lod_history[key >> 55];
++    const auto found = std::ranges::find_if(set, [&](const LodHistory& h) {
++        return h.address == addr && h.width == sharp.width && h.height == sharp.height &&
++               h.format == sharp.data_format;
++    });
++    if (found == set.end() || lod_query - found->last_query > 32) {
++        auto entry = found;
++        if (entry == set.end()) {
++            entry = std::ranges::find(set, VAddr{}, &LodHistory::address);
++        }
++        if (entry == set.end()) {
++            entry = std::ranges::min_element(set, {}, &LodHistory::last_query);
++        }
++        *entry = {addr, u32(sharp.width), u32(sharp.height), u32(sharp.data_format),
++                  lod_query, mip, mip, 0};
++        return mip;
++    }
++    auto& h = *found;
++    if (mip == h.mip) {
++        h.votes = 0;
++    } else if (h.last_query != lod_query) {
++        if (!h.votes || h.candidate != mip) {
++            h.candidate = mip;
++            h.votes = 0;
++        }
++        if (++h.votes >= (mip < h.mip ? 2 : 3)) {
++            h.mip = mip;
++            h.votes = 0;
++        }
++    }
++    h.last_query = lod_query;
++    return std::clamp(h.mip, bank.min_allowed, bank.last_level);
++}
++
++bool Rasterizer::WriteShow20LodStats(VAddr address, u32 size_field) {
++    constexpr u32 header = 0x40, slot_bytes = 0x800, bytes = header + 2 * slot_bytes;
++    const auto& cfg = Config();
++    if (!cfg.enabled || size_field != bytes - 0x20 || !IsMapped(address, bytes)) {
++        return false;
++    }
++    u32 consumed{};
++    std::memcpy(&consumed, std::bit_cast<const void*>(address), sizeof(consumed));
++    if (consumed && consumed != header && consumed != header + slot_bytes) {
++        return false;
++    }
++    const u32 offset = consumed == header ? header + slot_bytes : header;
++    if (cfg.feedback) {
++        CollectShow20LodSamples();
++    }
++
++    std::array<u64, BankCount> result{};
++    static_assert(sizeof(result) == slot_bytes);
++    u32 used = 0, bound = 0, sampled = 0, large = 0, nonresident = 0, nonresident_sampled = 0;
++    u64 demand = 0;
++    for (u32 i = 0; i < BankCount; ++i) {
++        const auto& bank = show20_lod_stats[i];
++        u8 mip = bank.finest_mip;
++        bound += cfg.feedback ? bank.bound : bank.count != 0;
++        sampled += cfg.feedback ? bank.sampled : bank.count != 0;
++        nonresident += bank.nonresident;
++        nonresident_sampled += bank.nonresident_sampled;
++        if (bank.count) {
++            ++used;
++            if (cfg.feedback) {
++                mip = SmoothShow20Mip(bank);
++            }
++            if (cfg.trace) {
++                demand += DemandBytes(bank.sharp, mip);
++                large += ((std::max(u32(bank.sharp.width), u32(bank.sharp.height)) + 1) >> mip) > 512;
++            }
++        }
++        result[i] = (u64(mip) << 56) | bank.count;
++    }
++    if (!memory->TryWriteBacking(std::bit_cast<void*>(address + offset), result.data(), sizeof(result))) {
++        return false;
++    }
++    ++lod_query;
++    if (lod_query <= 8) {
++        std::printf("Show 20 LOD feedback: bank=%#x used=%u at %#llx mode=%s\n", offset, used,
++                    static_cast<unsigned long long>(address), cfg.feedback ? "feedback" : "cap");
++    }
++    if (lod_query % 512 == 0 && lod_query <= 40 * 512) {
++        std::array<u32, 6> hist{};
++        for (const u64 word : result) {
++            if (word & MaxHits) {
++                ++hist[std::min<u64>(5, (word >> 56) & 15)];
++            }
++        }
++        std::printf("Show 20 LOD feedback: reply %llu used=%u mips 0:%u 1:%u 2:%u 3:%u 4:%u 5+:%u\n",
++                    static_cast<unsigned long long>(lod_query), used, hist[0], hist[1], hist[2],
++                    hist[3], hist[4], hist[5]);
++    }
++    if (cfg.trace) {
++        TraceReply(result, demand, bound, sampled, large, nonresident, nonresident_sampled, lod_wait_ms);
++        lod_wait_ms = 0;
++    }
++    CheckShow20Coverage(result);
++    show20_lod_stats.fill({});
++    return true;
++}
++
++} // namespace Vulkan
+diff --git a/gpu/shim/core/show23_gfx.h b/gpu/shim/core/show23_gfx.h
+index 5cea076..9dd0de1 100644
+--- a/gpu/shim/core/show23_gfx.h
++++ b/gpu/shim/core/show23_gfx.h
+@@ -22,6 +22,10 @@ namespace Show23Gfx {
+ 
+ inline bool g_title{};          // the title is CUSA35521 or CUSA17357 and BB_SHOW23_GFX is not 0
+ inline bool g_show20{};         // the title is CUSA17357
++// Set once during device setup, before shader compilation or cache warm-up.
++inline bool g_show20_lod_feedback{};
++inline bool g_show20_lod_subgroups{};
++inline bool g_show20_lod_vertex_stores{};
+ inline bool g_deep_arrays{};    // 0bded361
+ inline bool g_large_tables{};   // e6129e40 (1088-entry tables bounded by the table's V#)
+ inline bool g_xfb_requested{};  // e0ba17a9, before the device was asked
+-- 
+2.50.1.windows.1
+

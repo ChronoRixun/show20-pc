@@ -1,0 +1,158 @@
+import json
+import unittest
+import uuid
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from unittest.mock import patch
+
+from cards import DISC_ITEM_OFFSET
+from cpu import decode_result
+from dd import TEAM_ID, LocalProfile
+from server import LocalSession
+from test_cpu import catalogue, game_data
+
+
+class ProgressionTests(unittest.TestCase):
+    def setUp(self):
+        self.folder = Path(__file__).resolve().parent / f".progression-test-{uuid.uuid4().hex}"
+        self.folder.mkdir()
+        self.path = self.folder / "player.json"
+        self.addCleanup(self.folder.rmdir)
+        self.addCleanup(self.path.unlink, missing_ok=True)
+        self.catalog = catalogue()
+        for item, name in (("1003011", "Jackie Robinson"), ("1001085", "Adam Dunn"), ("486221200", "Roy Oswalt")):
+            template = self.catalog[str(DISC_ITEM_OFFSET + 401)][0]
+            first, last = name.split()
+            self.catalog[item] = (dict(template, id=item, first_name=first, last_name=last, series="Disc Legends"), False)
+        self.logs = []
+
+    def open(self, collection="fresh"):
+        self.profile = LocalProfile(self.path, starting_stubs=1000, starting_tickets=0,
+                                    collection=collection, catalog=self.catalog)
+        self.session = LocalSession(None, 10200, profile=self.profile, log=self.logs.append)
+
+    def request(self, route, *, blob=None, **params):
+        xml = self.session.service_reply(route, json.dumps(params), {} if blob is None else {"game_data": blob}, None)
+        self.assertIsNotNone(xml, route)
+        doc = ET.fromstring(xml)
+        self.assertEqual(doc.findtext("status/id"), "0")
+        return doc.find("response")
+
+    def profile_xp(self):
+        return int(self.request("universal_profile.update").find("universal_profile").get("xp"))
+
+    def matches(self, payload, *, away=False):
+        self.request("game_player.create_game_and_join_server_cpu")
+        home_team, away_team = (1, TEAM_ID) if away else (TEAM_ID, 1)
+        self.request("arena_squad.get_loading_screen", home_team_id=home_team, away_team_id=away_team)
+        self.request("mlb_game.create", blob=payload)
+
+    def test_views_match_the_base_client_shapes(self):
+        self.open()
+        self.request("arena_team.create", name="Tester")
+        panel = self.request("arena_home.panels").find("program")
+        featured = self.request("program.list", program_group_id=10000)
+        self.assertEqual(featured.find("active_program").get("id"), panel.get("id"))
+        self.assertEqual(featured.find("programs/program").get("name"), "1st Inning Program")
+        self.assertEqual(self.request("program.list", program_group_id=10002).findall("programs/program"), [])
+        path = self.request("program.view", program_id=10029).find("program")
+        self.assertEqual((path.get("current_stage"), path.get("tickets_earned")), ("0", "0"))
+        rewards = path.findall("rewards/reward")
+        self.assertEqual([row.get("tickets_required") for row in rewards], ["1500", "2000", "2500"])
+        self.assertEqual([row.get("type_id") for row in rewards], ["-1", "4", "0"])
+        self.assertTrue(all(row.find("item") is not None for row in rewards))
+        featured = self.request("program.view", program_id=panel.get("id")).find("program")
+        self.assertEqual(len(featured.findall("stages/stage/goals/goal[@type='2']")), 4)
+        self.assertEqual([row.get("tickets_required") for row in featured.findall("rewards/reward")],
+                         ["100", "150", "200", "300"])
+        self.assertIsNone(self.request("program.view", program_id=10069).find("program"))
+        self.assertEqual(self.profile_xp(), 0)
+        for route in ("mission.view_client", "mission.view_slots", "mission.view_group"):
+            rows = self.request(route, mission_group_id=10000).findall("missions/mission")
+            self.assertEqual([row.get("current_progress") for row in rows], ["0"] * 4)
+            self.assertEqual([row.find("reward/extras/extra").get("amount") for row in rows],
+                             ["500", "1000", "500", "1000"])
+        self.assertEqual(self.request("mission.view_groups", mission_group_category="exchange")
+                         .findall("mission_groups/mission_group"), [])
+
+    def test_one_game_crosses_all_xp_tiers_and_restart_does_not_pay_twice(self):
+        self.open()
+        self.request("arena_team.create", name="Tester")
+        identifier = str(uuid.uuid4())
+        payload = game_data(identifier, hits=20, home_runs=3, strikeouts=6, innings=1, local_away=True)
+        self.assertEqual(decode_result(payload)["mission_stats"]["away"],
+                         {"hits": 20, "home_runs": 3, "strikeouts": 6})
+        self.assertNotIn("1003011", self.profile.data["inventory"])
+        self.matches(payload, away=True)
+        self.assertEqual(self.profile_xp(), 2500)
+        self.assertEqual(self.profile.wallet["stubs"], 1450)
+        self.assertEqual(self.profile.data["inventory"]["1003011"], 1)
+        pending = self.request("inventory.view_packs").findall("items/item")
+        self.assertEqual([row.get("name") for row in pending], ["The Show Pack"])
+        post = self.request("mlb_game.view_post_game", uuid=identifier).find("post_game")
+        self.assertEqual((post.get("xp_earned"), post.get("stubs_earned")), ("2500", "450"))
+        self.assertEqual([row.get("type_id") for row in post.findall("rewards/reward")], ["4", "0"])
+        self.assertEqual([row.get("current_progress") for row in post.findall("missions/mission")],
+                         ["0", "0", "0", "1"])
+        snapshot = self.path.read_bytes()
+        self.open()
+        self.request("mlb_game.create", blob=payload)
+        rewards = self.request("program.view", program_id=10029).findall("program/rewards/reward")
+        self.assertEqual([row.get("is_claimed") for row in rewards], ["1"] * 3)
+        self.request("mlb_game.view_post_game", uuid=identifier)
+        self.assertEqual(self.path.read_bytes(), snapshot)
+        self.assertEqual(len(self.request("inventory.view_packs").findall("items/item")), 1)
+        self.assertEqual(len([line for line in self.logs if "xp_tier " in line]), 3)
+        reveal = self.request("inventory.open_pack", item_id=pending[0].get("id"))
+        self.assertEqual(len(reveal.findall("items/item")), 4)
+        self.assertEqual(self.profile.wallet["stubs"], 1450)
+        self.assertEqual(self.request("inventory.view_packs").findall("items/item"), [])
+
+    def test_cycles_and_inning_rewards_preserve_duplicates_in_all_mode(self):
+        self.open("all")
+        self.request("arena_team.create", name="Tester")
+        for _ in range(3):
+            self.matches(game_data(str(uuid.uuid4()), hits=20, home_runs=3, strikeouts=6))
+        panel = self.request("arena_home.panels").find("program")
+        featured = self.request("program.view", program_id=panel.get("id")).find("program")
+        self.assertEqual(featured.get("tickets_earned"), "180")
+        self.assertEqual([row.get("is_claimed") for row in featured.findall("rewards/reward")],
+                         ["1", "1", "0", "0"])
+        self.assertEqual(self.profile.data["inventory"]["1003011"], 2)
+        self.assertEqual(self.profile.data["inventory"]["1001085"], 2)
+        self.assertEqual(len(self.request("inventory.view_packs").findall("items/item")), 2)
+        self.assertEqual(self.profile_xp(), 8500)
+
+    def test_quit_and_failed_save_leave_awards_unpaid(self):
+        self.open()
+        self.request("arena_team.create", name="Tester")
+        self.matches(game_data(str(uuid.uuid4()), outcome="QUIT", complete=0,
+                               hits=20, home_runs=3, strikeouts=6))
+        self.assertEqual(self.profile_xp(), 0)
+        self.assertEqual(self.profile.wallet["stubs"], 1000)
+        identifier = str(uuid.uuid4())
+        payload = game_data(identifier, hits=20, home_runs=3, strikeouts=6)
+        with patch.object(self.profile, "save", side_effect=OSError("test write failure")):
+            with self.assertRaisesRegex(OSError, "test write failure"):
+                self.request("mlb_game.create", blob=payload)
+        self.assertEqual(self.profile_xp(), 0)
+        self.assertEqual(self.request("inventory.view_packs").findall("items/item"), [])
+        self.assertFalse(any("xp_tier " in line for line in self.logs))
+        self.open()
+        self.request("mlb_game.create", blob=payload)
+        self.assertEqual(self.profile_xp(), 2500)
+
+    def test_missing_reward_card_has_the_same_preview_and_wallet_credit(self):
+        del self.catalog["1003011"]
+        self.open()
+        self.request("arena_team.create", name="Tester")
+        card_tier = self.request("program.view", program_id=10029).findall("program/rewards/reward")[-1]
+        self.assertEqual(card_tier.find("item").get("name"), "Stubs")
+        self.assertEqual(card_tier.find("extras/extra").get("amount"), "250")
+        self.matches(game_data(str(uuid.uuid4()), hits=20, home_runs=3, strikeouts=6))
+        self.assertEqual(self.profile.wallet["stubs"], 1700)
+        self.assertNotIn("1003011", self.profile.data["inventory"])
+
+
+if __name__ == "__main__":
+    unittest.main()
