@@ -14,6 +14,7 @@ from pathlib import Path
 
 
 CATALOGUE = Path(__file__).resolve().parent / "catalogue-local.json"
+DISC_ITEM_OFFSET = 1_000_000
 POSITIONS = ("P", "C", "1B", "2B", "3B", "SS", "LF", "CF", "RF", "DH")
 PITCH_ROLES = ("SP", "RP", "CP")
 HANDS = ("R", "L", "S", "R")
@@ -115,7 +116,13 @@ def art_index(game):
             for row in csv.DictReader(line for line in stream if not line.startswith("#")):
                 if row.get("player_id", "").isdigit() and row.get("assetname"):
                     aliases[int(row["player_id"])] = row["assetname"]
-    return shots, mugs, aliases
+    suffixes = {}
+    tune = game / "PS4/CHARACTERS/MASTERFILES/PLAYERTUNE.BIN"
+    if tune.is_file():
+        for player_id, suffix in struct.iter_unpack("<72xHcx", tune.read_bytes()):
+            if suffix != b"0" and suffix.isalnum():
+                suffixes[player_id] = suffix.decode("ascii").upper()
+    return shots, mugs, aliases, suffixes
 
 
 def fallback_rarity(rank):
@@ -146,7 +153,7 @@ def disc_cards(game):
     if size != 235:
         raise ValueError("unexpected LE26 appearance width")
     appearance_names = "|".join(field[0] for field in fields)
-    shots, mugs, aliases = art_index(game)
+    shots, mugs, aliases, suffixes = art_index(game)
     collection_art = {file.stem for file in (game / "PS4/LIVECONTENT").glob("COLLECT_*.TX4")}
     cards = {}
     primary = {}
@@ -174,7 +181,11 @@ def disc_cards(game):
         display = POSITIONS[pos] if pos else PITCH_ROLES[role]
         stem = normalized(last) + "_" + normalized(first)
         alias = aliases.get(pid, stem).upper()
-        shot = shots.get(alias, shots.get(stem, "ACTIONGENERIC"))
+        suffix = suffixes.get(pid, "")
+        shot = next((shots[key] for key in (alias, stem + suffix)
+                     if key.endswith(suffix) and key in shots), "ACTIONGENERIC")
+        # The base card renderer appends the PlayerTune suffix itself.
+        wire_shot = shot.removesuffix(suffix) if shot != "ACTIONGENERIC" else shot
         mug = mugs.get(alias, mugs.get(stem, ""))
         secondary = [name for slot, name in enumerate(POSITIONS[1:9]) if uniform & (1 << (21 + slot))]
         attrs = dict(zip(RATINGS, stats[3:23]))
@@ -186,7 +197,8 @@ def disc_cards(game):
         )
         series = "Disc Legends" if legend else "Live"
         attrs.update(
-            id=1_000_000 + pid, roster_player_id=pid, uuid=uuid.uuid5(uuid.NAMESPACE_OID, f"show20-live:{pid}").hex,
+            id=DISC_ITEM_OFFSET + pid, roster_player_id=pid,
+            uuid=uuid.uuid5(uuid.NAMESPACE_OID, f"show20-live:{pid}").hex,
             name=f"{first} {last}", first_name=first, last_name=last, first_name_id=first_id, last_name_id=0,
             team_id=team, team_name=team_name, origin_team_id=team,
             collection_texture=tile if tile in collection_art else "COLLECT_LIVESERIES",
@@ -198,10 +210,11 @@ def disc_cards(game):
             birthplace=(int.from_bytes(row[24:28], "little") >> 14) & 127,
             years_pro=(flags >> 26) & 63, mlb_service_years=(info >> 42) & 63, mlb_service_days=row[76],
             player_icon=(flags >> 37) & 31, has_actionshot="true" if shot != "ACTIONGENERIC" else "false",
-            actionshot_handle=shot, mugshot_handle=mug, i_am_legend="true" if legend else "false",
+            actionshot_handle=wire_shot, mugshot_handle=mug, i_am_legend="true" if legend else "false",
             display_secondary_positions=",".join(secondary), border_style=0,
             appearance_names=appearance_names, stat_names="ENERGY", player_stats="255",
             _source={"base": "LE26 ROSTER.DAT", "player_id": pid, "roster_ordinal": index,
+                     "actionshot_asset": shot, "actionshot_suffix": suffix,
                      "derived": ["id", "uuid", "rarity_id", "series_id", "series", "actionshot_handle"]},
         )
         attrs["actionshot_id"] = attrs["id"]
@@ -363,7 +376,7 @@ def official_cards(base, archive):
     return out
 
 
-def pick_squad(cards):
+def pick_squad(cards, *, stock_club=False):
     """Select eight fielders, a DH, a bench and a pitching staff."""
     pool = sorted(cards, key=lambda card: (-int(card.get("rank", card.get("ovr", 0))), int(card["id"])))
     used = set()
@@ -382,6 +395,15 @@ def pick_squad(cards):
     lineup = []
     for slot in range(1, 9):
         lineup.extend(take(lambda card: int(card["position"]) == slot))
+    if stock_club:
+        present = {position for _, position in lineup}
+        for position in sorted(set(range(1, 9)) - present):
+            secondary = take(lambda card: int(card["position"]) != 0
+                             and POSITIONS[position] in card.get("display_secondary_positions", "").split(","))
+            replacement = secondary or take(lambda card: int(card["position"]) != 0 and int(card["position"]) != 1)
+            if replacement:
+                lineup.append([replacement[0][0], position])
+        lineup.sort(key=lambda slot: slot[1])
     bench = take(lambda card: int(card["position"]) == 1)
     dh = take(lambda card: int(card["position"]) != 0)
     if dh:
@@ -400,8 +422,16 @@ def build_catalogue(game, archive=None):
     cards = base + (official_cards(base, archive) if archive else [])
     squad = pick_squad(card for card in base if card["series"] == "Live")
     starter = {int(item) for slots in squad.values() for item, _ in slots} if squad else set()
+    mlb_clubs = defaultdict(dict)
+    for card in cards:
+        if 0 <= card["team_id"] < 30:
+            mlb_clubs[card["roster_player_id"]][card["team_id"]] = card["team_name"]
     for card in cards:
         card["starter"] = card["id"] in starter
+        clubs = mlb_clubs[card["roster_player_id"]]
+        if (card["team_id"] >= 30 and len(clubs) == 1
+                and "team_id" not in card["_source"].get("official_fields", ())):
+            card["card_team_id"], card["card_team_name"] = next(iter(clubs.items()))
     return cards
 
 

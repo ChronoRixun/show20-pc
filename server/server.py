@@ -16,6 +16,7 @@ from Crypto.Cipher import PKCS1_v1_5
 from Crypto.PublicKey import RSA
 
 from cards import CATALOGUE
+from cpu import CPU_ROUTES, XP_PER_LEVEL, CpuGames
 from dd import DD_ROUTES, PROFILE_NAME, SQUAD_WRITES, TEAM_WRITES, DDRequestError, LocalProfile, entry_reply, load_catalog
 from protocol import (
     ACCOUNT_ID, AUTH_CODE, CHUNK_HEADER, CIPHER_ID, FRAME_HEADER, HASH_ID, IDS, KEY_BITS,
@@ -108,26 +109,28 @@ STARTUP_RESPONSES = {
     "player.get_player_settings": '<response><player settingsJson="{}"/></response>',
     # 0x13dc050 looks for Friends and iterates FriendEntry children.
     "player.get_friend_list": "<response><Friends/></response>",
+    # 0x837110 uses its local cache when players has no player rows.
+    "player.batch_lookup": "<response><players/></response>",
     # 0x838f70 stores the response as DYNAMIC_PANELS. An empty tree gives no panels.
     "dynamic_tiles.view": "<response/>",
     # 0x7db480 and 0x7db580 iterate the games and images containers.
     "live_games.tickers": "<response><games/></response>",
+    # 0x806e30 completes its refresh even when games has no game rows.
+    "live_games.hotbar": "<response><games/></response>",
     "announcement.list_main_menu_images": "<response><images/></response>",
     # 0x8366c0 keeps the response as HIGH_PRIORITY_NEWS and accepts no telemetry.
     "high_priority_news_updates.view": "<response/>",
     # Community Rank reads COMSTATS.stat_names.stat and COMSTATS.players.player.stat.
     "leaderboard.get_mlb_player_stats": "<response><stat_names/><players/></response>",
-    # 0x1433bd0 accepts profile_version 12 and reads the local identity.
-    "universal_profile.update": (
-        f'<response><universal_profile profile_version="12" player_id="{ACCOUNT_ID}"'
-        f' username="{PROFILE}"/></response>'
-    ),
     # 0x8387c0 leaves the existing definitions in place when info is absent.
     "inventory.client": "<response/>",
     # 0xb8b170 applies the quantities from the items child.
     "inventory.view": "<response><items/></response>",
     # 0xa29120 clears pending rewards and reads the items child.
     "inventory.check_for_rewards": "<response><items/></response>",
+    # 0x9a8fb0 only queues a card when winning_index addresses an item.
+    "inventory.check_pending_items": ('<response><items/>'
+                                      '<final_result winning_index="0" last_index="0" has_more="false"/></response>'),
     # 0x14894c0 skips the download path when the content_update child is absent.
     "content_update.latest": "<response/>",
     "content_update.latest_retirement": "<response/>",
@@ -135,7 +138,7 @@ STARTUP_RESPONSES = {
 }
 
 
-def reply_xml(name, *, starting_stubs=DEFAULT_STUBS, starting_tickets=DEFAULT_TICKETS, roster=None):
+def reply_xml(name, *, starting_stubs=DEFAULT_STUBS, starting_tickets=DEFAULT_TICKETS, roster=None, xp=0):
     if name == "mlb_login.post_update":
         now = int(datetime.datetime.now(datetime.timezone.utc).timestamp())
         return envelope(
@@ -143,7 +146,17 @@ def reply_xml(name, *, starting_stubs=DEFAULT_STUBS, starting_tickets=DEFAULT_TI
             f'<player_profile player_id="{ACCOUNT_ID}" player_name="{PROFILE}"'
             ' elo="0" bonus_xp_modes=""/></response>'
         )
-    if name == "universal_profile.update_currency":
+    if name in ("universal_profile.update", "universal_profile.view"):
+        progress = ""
+        if xp:
+            level, into = divmod(xp, XP_PER_LEVEL)
+            progress = (f' xp="{xp}" client_xp="{xp}" level="{min(level, 99)}" level_prog="{into * 100 // XP_PER_LEVEL}"'
+                        f' prestige="0" cur_level_xp="{into}" next_level_xp="{XP_PER_LEVEL}"')
+        return envelope(
+            f'<response><universal_profile profile_version="12" player_id="{ACCOUNT_ID}" username="{PROFILE}"'
+            f'{progress}/></response>'
+        )
+    if name in ("universal_profile.update_currency", "universal_profile.view_currency"):
         return envelope(
             f'<response><wallet currency="{starting_stubs}" faction_tickets="{starting_tickets}"'
             f' client_currency_wallet_purchased="0" client_currency_wallet_earned="{starting_stubs}"'
@@ -164,7 +177,8 @@ def content_type(params):
 
 class LocalSession:
     def __init__(self, exchange, port, ping=10, log=print, *,
-                 starting_stubs=DEFAULT_STUBS, starting_tickets=DEFAULT_TICKETS, rosters=None, profile=None):
+                 starting_stubs=DEFAULT_STUBS, starting_tickets=DEFAULT_TICKETS, rosters=None, profile=None,
+                 uniform="boston", innings=None):
         self.exchange = exchange
         self.port = port
         self.ping = ping
@@ -173,6 +187,7 @@ class LocalSession:
         self.starting_tickets = starting_tickets
         self.rosters = {} if rosters is None else rosters
         self.profile = profile
+        self.cpu = CpuGames(profile, log, uniform=uniform, innings=innings) if profile is not None else None
         self.counter = itertools.count(1)
         self.valid_ticket = None
         self.expiry = None
@@ -191,7 +206,7 @@ class LocalSession:
 
     def service_reply(self, name, params, blobs, roster):
         if self.profile is not None:
-            if name in DD_ROUTES:
+            if name in DD_ROUTES or name in CPU_ROUTES:
                 try:
                     query = json.loads(params) if params else {}
                 except (ValueError, RecursionError):
@@ -200,13 +215,16 @@ class LocalSession:
                     if name in TEAM_WRITES or name in SQUAD_WRITES:
                         raise DDRequestError("Invalid team or squad settings.")
                     query = {}
-                inner = entry_reply(self.profile, name, query, blobs)
+                inner = (self.cpu.reply(name, query, blobs) if name in CPU_ROUTES
+                         else entry_reply(self.profile, name, query, blobs))
                 return envelope(inner) if inner is not None else None
             stubs = self.profile.wallet["stubs"]
             tickets = self.profile.wallet["tickets"]
+            xp = self.profile.data.get("cpu", {}).get("xp", 0)
         else:
             stubs, tickets = self.starting_stubs, self.starting_tickets
-        return reply_xml(name, starting_stubs=stubs, starting_tickets=tickets, roster=roster)
+            xp = 0
+        return reply_xml(name, starting_stubs=stubs, starting_tickets=tickets, roster=roster, xp=xp)
 
     async def handle(self, reader, writer):
         cid = next(self.counter)
@@ -304,7 +322,11 @@ class LocalSession:
                         except DDRequestError as error:
                             log(f"DECLINED {shown} id={request_id} {error}")
                             reply = envelope(status=1, message=str(error))
-                        except (ValueError, OSError) as error:
+                        except ValueError as error:
+                            log(f"DECLINED {shown} id={request_id} ValueError: {str(error)[:512]!r} "
+                                f"params={params[:1024]!r}")
+                            reply = envelope(status=1, message="Local profile update failed.")
+                        except OSError as error:
                             log(f"DECLINED {shown} id={request_id} {type(error).__name__}")
                             reply = envelope(status=1, message="Local profile update failed.")
                         if reply is None:
@@ -329,9 +351,9 @@ class LocalSession:
                 pass
 
 
-async def serve(exchange, port, ping, *, rosters, profile):
+async def serve(exchange, port, ping, *, rosters, profile, uniform="boston", innings=None):
     session = LocalSession(exchange, port, ping, lambda line: print(line, flush=True),
-                           rosters=rosters, profile=profile)
+                           rosters=rosters, profile=profile, uniform=uniform, innings=innings)
     server = await asyncio.start_server(session.handle, "127.0.0.1", port)
     async with server:
         print(f"[show20] listening on 127.0.0.1:{port}", flush=True)
@@ -349,6 +371,10 @@ def main():
     parser.add_argument("--starting-tickets", type=int, default=DEFAULT_TICKETS)
     parser.add_argument("--profile", default="player", help="Local state filename without its extension")
     parser.add_argument("--collection", choices=("all", "fresh"), default="all")
+    parser.add_argument("--uniform", choices=("boston", "custom"), default="boston",
+                        help="Field uniform for the local Diamond Dynasty team")
+    parser.add_argument("--innings", metavar="N", type=int, choices=range(1, 10),
+                        help="Use an N-inning Play vs CPU test preset (1 to 9, omitted uses native defaults)")
     parser.add_argument("--card-catalog", type=Path, help="Local card JSON (default: catalogue-local.json when present)")
     parser.add_argument("--roster-source", type=Path, help="FRONTEND/STATS directory of the Show 20 base game")
     args = parser.parse_args()
@@ -375,7 +401,7 @@ def main():
                 rosters = prepare_rosters(args.roster_source, ROSTER_CACHE)
                 print(f"[show20] {len(rosters)} roster bundles ready in {ROSTER_CACHE}", flush=True)
             asyncio.run(serve(KeyExchange(args.keys, args.openssl), args.port, args.ping,
-                              rosters=rosters, profile=profile))
+                              rosters=rosters, profile=profile, uniform=args.uniform, innings=args.innings))
     except KeyboardInterrupt:
         pass
     except (OSError, ValueError, subprocess.CalledProcessError) as error:

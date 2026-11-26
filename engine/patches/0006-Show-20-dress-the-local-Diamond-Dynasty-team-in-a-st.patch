@@ -1,0 +1,267 @@
+From a7e5ef509e84ad96e617d723bf90ee43d90b1650 Mon Sep 17 00:00:00 2001
+From: ChronoRixun <174843372+ChronoRixun@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 19:18:45 -0600
+Subject: [PATCH] Show 20: dress the local Diamond Dynasty team in a stock
+ uniform
+
+In local mode the server can mark the DD team with stock_uniform; the runtime then loads Boston's home or road kit instead of the generated custom uniform, which renders wrong. Signature-checked hooks, one log line per decision.
+---
+ gpu/bbnet/show20_local.cpp | 189 +++++++++++++++++++++++++++++++++++--
+ 1 file changed, 183 insertions(+), 6 deletions(-)
+
+diff --git a/gpu/bbnet/show20_local.cpp b/gpu/bbnet/show20_local.cpp
+index 20dcd32..5a56dce 100644
+--- a/gpu/bbnet/show20_local.cpp
++++ b/gpu/bbnet/show20_local.cpp
+@@ -60,11 +60,13 @@ int Refuse(const char* reason) {
+ }
+ 
+ #ifdef _WIN32
++enum class SiteKind { Trace, TeamUniform, MatchTeamUniform, FieldUniform };
+ struct Site {
+     u32 va;
+     unsigned length;
+     std::array<u8, 8> instruction;
+     const char* label;
++    SiteKind kind = SiteKind::Trace;
+ };
+ constexpr Site sites[] = {
+     {0x821c61, 4, {0x41, 0x88, 0x45, 0x20}, "maintenance_decoded"},
+@@ -80,7 +82,24 @@ constexpr Site sites[] = {
+     {0x13f3758, 7, {0x49, 0x8b, 0xbe, 0xf8, 1, 0, 0}, "answer_dispatch"},
+     {0x1402586, 3, {0x48, 0x89, 0xdf}, "register_send"},
+     {0x1417d74, 3, {0x48, 0x8b, 0x07}, "service_xml_accepted"},
++    {0x1385c3b, 2, {0x31, 0xd2}, "team_uniform", SiteKind::TeamUniform},
++    {0x9db391, 3, {0x48, 0x89, 0xde}, "match_team_uniform", SiteKind::MatchTeamUniform},
++    {0x157b581, 3, {0x49, 0x8b, 0x3f}, "field_uniform", SiteKind::FieldUniform},
+ };
++constexpr u32 StockUniformEntry = 0x157b400;
++constexpr std::array<u8, 8> StockUniformSignature{0x49, 0x8b, 0x3f, 0x48, 0x83, 0xec, 0x08, 0x44};
++constexpr u32 OnlineState = 0xcb8b078;
++constexpr u32 MatchSides = 0xcb8b178;
++constexpr u32 LocalDDTeam = 10001;
++constexpr u32 BostonClub = 1;
++constexpr std::array<u32, 2> BostonUniforms{0, 8};
++std::atomic<uintptr_t> stock_uniform_team{0};
++std::atomic<unsigned> stock_uniform_loads{0};
++std::atomic<unsigned> first_uniform_reply{0};
++std::atomic<const char*> first_uniform_reject{nullptr};
++bool uniform_reply_logged = false;
++bool uniform_reject_logged = false;
++
+ constexpr size_t ThunkSize = 32;
+ struct Event {
+     unsigned site;
+@@ -94,11 +113,127 @@ unsigned drained = 0;
+ uintptr_t guest_base;
+ uintptr_t thunks;
+ 
+-int InstallTrace(u8* image, u64 mapped_size) {
++template <typename T>
++bool ReadGuest(uintptr_t address, T& value) {
++    SIZE_T read{};
++    return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(address),
++                             &value, sizeof(value), &read) && read == sizeof(value);
++}
++
++bool ReadTeamNumber(uintptr_t element, std::string_view field, u32& number) {
++    constexpr size_t FieldLimit = 15;
++    uintptr_t tree{}, entry{};
++    if (field.size() > FieldLimit || !ReadGuest(element + 0x18, tree) ||
++        !tree || !ReadGuest(tree + 8, entry)) {
++        return false;
++    }
++    for (unsigned depth = 0; depth < 32 && entry && entry != tree; ++depth) {
++        std::array<u8, 0x70> row;
++        if (!ReadGuest(entry, row) || row[0x19]) {
++            return false;
++        }
++        const auto word = [&row](size_t offset) {
++            u64 result{};
++            std::memcpy(&result, row.data() + offset, sizeof(result));
++            return result;
++        };
++        const auto length = word(0x38);
++        const auto prefix = length < field.size() ? length : field.size();
++        std::array<char, FieldLimit> external;
++        const auto* key = reinterpret_cast<const char*>(row.data() + 0x28);
++        if (word(0x40) > 15) {
++            SIZE_T read{};
++            if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(word(0x28)),
++                                   external.data(), prefix, &read) || read != prefix) {
++                return false;
++            }
++            key = external.data();
++        }
++        const auto compare = std::memcmp(key, field.data(), prefix);
++        if (compare == 0 && length == field.size()) {
++            const auto size = word(0x60);
++            if (word(0x68) > 15 || size < 1 || size > 10) {
++                return false;
++            }
++            const auto* start = reinterpret_cast<const char*>(row.data() + 0x50);
++            const auto* end = start + size;
++            const auto result = std::from_chars(start, end, number);
++            return result.ec == std::errc{} && result.ptr == end;
++        }
++        entry = word(compare < 0 || (compare == 0 && length < field.size()) ? 0x10 : 0);
++    }
++    return false;
++}
++
++const char* SelectBostonUniform(CONTEXT& ctx) {
++    const auto saved_team = stock_uniform_team.load();
++    uintptr_t online{}, team{}, match_sides{};
++    u32 mode{}, sub_mode{}, side_state{};
++    if (!saved_team) {
++        return "no stock team reply";
++    }
++    if (ctx.R14 > 1) {
++        return "unexpected loader side register";
++    }
++    if (ctx.R13 != ctx.Rsp + 0x200) {
++        return "unexpected uniform scratch pointer";
++    }
++    if (!ReadGuest(guest_base + OnlineState, online) || !online ||
++        !ReadGuest(online + 0x1c8, team) || !team) {
++        return "online team unavailable";
++    }
++    if (team != saved_team) {
++        return "online team changed since reply";
++    }
++    if (!ReadGuest(team + 0xc0, mode) || mode != 3) {
++        return "not in CPU game mode";
++    }
++    if (!ReadGuest(team + 0xca8, sub_mode) || sub_mode != 3) {
++        return "not in Play vs CPU sub-mode";
++    }
++    if (!ReadGuest(guest_base + MatchSides, match_sides) || !match_sides ||
++        !ReadGuest(match_sides + 8, side_state)) {
++        return "match side unavailable";
++    }
++    // The generated loader treats side 1 as HOME. The loading request puts the
++    // local DD club at home when the match side state is below 2.
++    const bool home = ctx.R14 == 1;
++    if (home != (side_state < 2)) {
++        return "loader side is not the local DD side";
++    }
++
++    const unsigned kit = home ? 0 : 1;
++    const u32 ordinal = BostonUniforms[kit];
++    auto* stack = reinterpret_cast<u8*>(ctx.Rsp);
++    std::memcpy(stack + 0x180, "BOS", sizeof("BOS"));
++    std::memcpy(stack + 0x200, "AL", sizeof("AL"));
++    std::memcpy(stack + 8, &ordinal, sizeof(ordinal));
++    std::memcpy(stack + 0x28, &ordinal, sizeof(ordinal));
++    const u32 style = 0;
++    std::memcpy(stack + 0x20, &style, sizeof(style));
++    ctx.Rbx = ordinal;
++    ctx.Rdx = BostonClub;
++    ctx.Rip = guest_base + StockUniformEntry;
++    stock_uniform_loads.fetch_or(1u << kit);
++    return nullptr;
++}
++
++bool EnabledSite(const Site& site) {
++    return site.kind != SiteKind::Trace || tracing.load();
++}
++
++int InstallLocalHooks(u8* image, u64 mapped_size) {
++    if (mapped_size < StockUniformEntry + StockUniformSignature.size() ||
++        std::memcmp(image + StockUniformEntry, StockUniformSignature.data(), StockUniformSignature.size())) {
++        return Refuse("stock uniform signature differs from the base image");
++    }
+     for (const auto& site : sites) {
++        if (!EnabledSite(site)) {
++            continue;
++        }
+         if (site.va >= mapped_size || mapped_size - site.va < site.length ||
+             std::memcmp(image + site.va, site.instruction.data(), site.length) != 0) {
+-            std::fprintf(stderr, "Show 20 local: trace signature mismatch at +0x%x\n", site.va);
++            std::fprintf(stderr, "Show 20 local: signature mismatch at +0x%x\n", site.va);
+             return -1;
+         }
+     }
+@@ -128,8 +263,10 @@ int InstallTrace(u8* image, u64 mapped_size) {
+     thunks = reinterpret_cast<uintptr_t>(code);
+     guest_base = reinterpret_cast<uintptr_t>(image);
+     for (const auto& site : sites) {
+-        image[site.va] = 0xcc;
+-        FlushInstructionCache(GetCurrentProcess(), image + site.va, 1);
++        if (EnabledSite(site)) {
++            image[site.va] = 0xcc;
++            FlushInstructionCache(GetCurrentProcess(), image + site.va, 1);
++        }
+     }
+     return 0;
+ }
+@@ -226,7 +363,7 @@ extern "C" int show20_local_install(u8* image, u64 mapped_size, u64 record_avail
+     std::memcpy(image + Show20::TrustOffset, local_record.data(), local_record.size());
+     std::puts("Show 20 local: RSA trust record installed");
+ #ifdef _WIN32
+-    if (tracing.load() && InstallTrace(image, mapped_size)) {
++    if (InstallLocalHooks(image, mapped_size)) {
+         return -1;
+     }
+ #else
+@@ -243,9 +380,33 @@ extern "C" int show20_local_breakpoint(void* context, const void* address) {
+     auto& ctx = *static_cast<CONTEXT*>(context);
+     const auto va = reinterpret_cast<uintptr_t>(address) - guest_base;
+     for (unsigned i = 0; i < std::size(sites); ++i) {
+-        if (va != sites[i].va) {
++        const auto& site = sites[i];
++        if (va != site.va || !EnabledSite(site)) {
+             continue;
+         }
++        if (site.kind == SiteKind::TeamUniform || site.kind == SiteKind::MatchTeamUniform) {
++            // The match callback has the same XML argument in RBX before its
++            // displaced instruction puts it in RSI for the uniform reader.
++            const auto element = site.kind == SiteKind::TeamUniform ? ctx.Rsi : ctx.Rbx;
++            u32 team_id{};
++            if (ctx.Rdi && ReadTeamNumber(element, "id", team_id) && team_id == LocalDDTeam) {
++                u32 club{};
++                const bool stock = ReadTeamNumber(element, "stock_uniform", club) && club == BostonClub;
++                stock_uniform_team.store(stock ? ctx.Rdi : 0);
++                unsigned first{};
++                first_uniform_reply.compare_exchange_strong(first, stock ? 2 : 1);
++            }
++            ctx.Rip = thunks + i * ThunkSize;
++            return 1;
++        }
++        if (site.kind == SiteKind::FieldUniform) {
++            if (const auto* reason = SelectBostonUniform(ctx)) {
++                const char* first = nullptr;
++                first_uniform_reject.compare_exchange_strong(first, reason);
++                ctx.Rip = thunks + i * ThunkSize;
++            }
++            return 1;
++        }
+         const unsigned pos = written.fetch_add(1);
+         if (pos < events.size()) {
+             auto& event = events[pos];
+@@ -285,6 +446,22 @@ extern "C" int show20_local_breakpoint(void* context, const void* address) {
+ 
+ extern "C" void show20_local_flush_trace(void) {
+ #ifdef _WIN32
++    const auto reply = first_uniform_reply.load();
++    if (reply && !uniform_reply_logged) {
++        std::printf("Show 20 local: uniform hook team=%u stock=%d\n", LocalDDTeam, reply == 2);
++        uniform_reply_logged = true;
++    }
++    if (const auto* reason = first_uniform_reject.load(); reason && !uniform_reject_logged) {
++        std::printf("Show 20 local: uniform field hook rejected: %s\n", reason);
++        uniform_reject_logged = true;
++    }
++    const auto uniforms = stock_uniform_loads.exchange(0);
++    for (unsigned side = 0; side < BostonUniforms.size(); ++side) {
++        if (uniforms & (1u << side)) {
++            std::printf("Show 20 local: Boston stock uniform side=%s ordinal=%u\n",
++                        side ? "away" : "home", BostonUniforms[side]);
++        }
++    }
+     while (drained < events.size() && events[drained].ready.load(std::memory_order_acquire)) {
+         const auto& event = events[drained++];
+         const auto& site = sites[event.site];
+-- 
+2.50.1.windows.1
+

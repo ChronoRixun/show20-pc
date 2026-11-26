@@ -13,6 +13,7 @@ from cards import GROUP_SIZES, HANDS, POSITIONS, RATINGS, pick_squad
 
 TEAM_ID = 10001
 NO_DH_GROUP_SIZES = dict(GROUP_SIZES, lineup=8, bench=5)
+DH_SQUAD_GROUP_SIZES = dict(GROUP_SIZES, bench=5)
 PROFILE_NAME = re.compile(r"[a-zA-Z0-9_-]{1,40}\Z")
 ATTRIBUTE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}\Z")
 UNIFORM_ATTRIBUTE = re.compile(r"uniform_[a-z0-9_]{1,55}\Z")
@@ -91,12 +92,6 @@ class LocalProfile:
             self.data = json.loads(path.read_text(encoding="utf-8"))
             self.validate(self.data)
             state = copy.deepcopy(self.data)
-            squad = state.get("squad")
-            if squad and len(squad["lineup"]) == NO_DH_GROUP_SIZES["lineup"]:
-                bench = squad["bench"]
-                backup_catcher = next((i for i, (_, position) in enumerate(bench) if position == 1), -1)
-                dh_slot = next(i for i in range(len(bench)) if i != backup_catcher)
-                squad["lineup"].append([bench.pop(dh_slot)[0], 9])
         else:
             state = {
                 "schema": 1, "team": None, "wallet": {"stubs": starting_stubs, "tickets": starting_tickets},
@@ -124,7 +119,8 @@ class LocalProfile:
         if squad is not None:
             if (not isinstance(squad, dict) or squad.keys() != GROUP_SIZES.keys()
                     or any(not isinstance(slots, list) for slots in squad.values())
-                    or {group: len(slots) for group, slots in squad.items()} not in (GROUP_SIZES, NO_DH_GROUP_SIZES)):
+                    or {group: len(slots) for group, slots in squad.items()} not in (
+                        GROUP_SIZES, NO_DH_GROUP_SIZES, DH_SQUAD_GROUP_SIZES)):
                 raise ValueError("invalid squad groups")
             for group, slots in squad.items():
                 for slot in slots:
@@ -151,6 +147,27 @@ class LocalProfile:
             squad = pick_squad(self.catalog[item][0] for item in state["inventory"] if item in self.catalog)
             if squad:
                 state["squad"] = squad
+        squad = state.get("squad")
+        if squad and len(squad["bench"]) < DH_SQUAD_GROUP_SIZES["bench"]:
+            self.add_bench_reserve(state, squad)
+
+    def add_bench_reserve(self, state, squad):
+        inventory = state["inventory"]
+        used = {self.catalog[item][0]["roster_player_id"] for rows in squad.values()
+                for item, _ in rows if item in self.catalog}
+        candidates = ((item, card) for item, (card, _) in self.catalog.items()
+                      if card["position"] != "0" and card["roster_player_id"] not in used)
+
+        def preference(entry):
+            item, card = entry
+            unowned = item not in inventory
+            return unowned, unowned and card.get("series") != "Live", -int(card.get("rank", 0)), int(item)
+
+        chosen = min(candidates, key=preference, default=None)
+        if chosen is not None:
+            item, card = chosen
+            inventory.setdefault(item, 1)
+            squad["bench"].append([item, int(card["position"])])
 
     def save(self, state):
         if state == self.data:
@@ -169,6 +186,10 @@ class LocalProfile:
     @property
     def wallet(self):
         return self.data["wallet"]
+
+    @property
+    def has_dh(self):
+        return any(position == 9 for _, position in self.data.get("squad", {}).get("lineup", ()))
 
     def owned_cards(self):
         for item, quantity in self.data["inventory"].items():
@@ -301,17 +322,17 @@ def arena_state(has_team):
     return ET.tostring(root, encoding="unicode")
 
 
-def team_response(team, has_dh=False):
+def team_response(team, has_dh=False, *, roster=None, wins=0, losses=0):
     if team is None:
         return response()
     attrs = dict(team, onramp_step=0, onramp_done=1, onramp_show_opening=0, draft_state=0,
-                 has_dh=int(has_dh), wins=0, losses=0, rating=0, is_logo_approved="true")
+                 has_dh=int(has_dh), wins=wins, losses=losses, rating=0, is_logo_approved="true")
     # The Show 20 team view reads the per-part uniform strings.
     for side in ("home", "away"):
         attrs.pop(f"{side}_uniform_id", None)
         attrs.pop(f"{side}_uniform_team_id", None)
     node = ET.Element("arena_team", {key: str(value) for key, value in attrs.items()})
-    return response(node, ET.Element("arena_players"))
+    return response(node, roster if roster is not None else ET.Element("arena_players"))
 
 
 DETAIL_FIELDS = {"appearance_names", "player_appearances", "attribute_names", "player_attributes",
@@ -326,9 +347,20 @@ COMPARISON_FIELDS = (*RATINGS, "stamina", "pitching_clutch", "hits_per_bf", "hr_
                      "bb_per_bf", "pitch_velocity", "pitch_control", "pitch_movement")
 
 
+def card_team(attrs, card):
+    team = card.get("card_team_id", card["team_id"])
+    if 0 <= int(team) < 30:
+        attrs["team_id"] = team
+        attrs["team_name"] = card.get("card_team_name", card.get("team_name", ""))
+    else:
+        attrs["team_id"] = "-1"
+        attrs["team_name"] = ""
+
+
 def face(card, **extra):
     attrs = {key: value for key, value in card.items() if key in FACE_FIELDS}
     attrs["item_id"] = card["id"]
+    card_team(attrs, card)
     attrs["bat_hand"] = HANDS[int(card.get("bat_hand", 0))]
     attrs["throw_hand"] = HANDS[int(card.get("throw_hand", 0))]
     attrs.update({key: str(value) for key, value in extra.items()})
@@ -359,7 +391,7 @@ def average_rating(cards, *fields):
 
 def lineup_response(profile):
     attrs = {"id": "0", "name": profile.data["squad_name"], "is_dd": "1",
-             "has_dh": str(int(bool(profile.data.get("squad")))),
+             "has_dh": str(int(profile.has_dh)),
              "draft_state": "0", "wins": "0", "losses": "0"}
     lineup = ET.Element("arena_lineups", attrs)
     stats = ET.SubElement(lineup, "stats")
@@ -606,7 +638,7 @@ def entry_reply(profile, name, params, blobs):
     if name in TEAM_WRITES:
         profile.update_team(name, params, blobs)
     team = profile.data["team"]
-    has_dh = bool(profile.data.get("squad"))
+    has_dh = profile.has_dh
     if name == "arena_team.check_arena_state":
         return arena_state(team is not None)
     if name == "arena_team.update_uniform_id":
@@ -650,6 +682,9 @@ def entry_reply(profile, name, params, blobs):
             raise DDRequestError("That card is unavailable in the local catalogue.")
         attrs = dict(entry[0], item_id=item, quantity=str(profile.data["inventory"].get(item, 0)),
                      is_active="true", remaining_time="0")
+        card_team(attrs, entry[0])
+        attrs.pop("card_team_id", None)
+        attrs.pop("card_team_name", None)
         return response(ET.Element("player", attrs))
     if name in COLLECTION_ROUTES:
         return collections(profile, name, params)

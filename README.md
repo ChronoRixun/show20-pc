@@ -16,7 +16,7 @@ and the port notes. No game files are included.
 | Exhibition game | Plays; batting about 36 FPS, presentation and most other scenes 40-60 FPS |
 | Player textures | Steady; the finest texture detail is capped at 512 pixels (see docs/NOTES.md) |
 | Franchise, March to October, Road to the Show, Home Run Derby | Not tested yet |
-| Diamond Dynasty | Experimental: local server; team creation, hub, cards (built from your game files), collections, player cards and squad editing work; games vs CPU, packs and programs not yet |
+| Diamond Dynasty | Experimental: local server; team creation, hub, cards (built from your game files), collections, player cards, squad editing and games vs CPU (Stubs and XP paid once per finished game) work; packs and programs not yet |
 | Other online modes | Not available |
 
 Tested on one PC (Windows 11, NVIDIA RTX 5070).
@@ -62,8 +62,11 @@ supports (Xbox, DualShock 4, DualSense) or keyboard and mouse.
 The online service for Show 20 is gone. `server/` is a local stand-in: the game signs in to it
 on this PC (the engine swaps in a locally generated server key; the game's own checks stay on).
 It answers sign-in, rosters (from your game folder), the wallet, team creation, the hub, the
-card collection (every card, built on first start from your game folder) and squad editing.
-Games against the CPU, packs, programs and the other DD content are being added.
+card collection (every card, built on first start from your game folder), squad editing and
+games against the CPU (a finished game pays 200 Stubs and 500 XP once; a quit pays nothing).
+Your team wears Boston's kits for now: the game's custom-uniform builder does not render
+correctly yet (`--uniform custom` on the server tries it). Packs, programs and the other DD
+content are being added.
 
 Requirements: Python 3, the `openssl` command (it comes with Git for Windows), and the one
 server dependency, installed into `server/.deps` from its official release with pinned hashes:

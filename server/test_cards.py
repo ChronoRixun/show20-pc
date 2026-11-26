@@ -69,6 +69,18 @@ class CatalogueTests(unittest.TestCase):
         self.assertEqual(hitter["player_attributes"].split("|")[1], "255,255,255,255,255,255")
         self.assertEqual(hitter["player_appearances"].split(",")[:4], ["2"] * 4)
 
+    def test_actionshot_handle_leaves_native_suffix_to_renderer(self):
+        art = self.folder / "PS4/UI/ART/ACTIONSHOTS/STARTER_CASEYL.TX4"
+        art.parent.mkdir(parents=True)
+        art.touch()
+        tune = self.folder / "PS4/CHARACTERS/MASTERFILES/PLAYERTUNE.BIN"
+        tune.parent.mkdir(parents=True)
+        tune.write_bytes(struct.pack("<72xHcx", 44, b"L"))
+        pitcher = build_catalogue(self.folder)[0]
+        self.assertEqual(pitcher["actionshot_handle"], "STARTER_CASEY")
+        self.assertEqual(pitcher["_source"]["actionshot_asset"], "STARTER_CASEYL")
+        self.assertEqual(pitcher["has_actionshot"], "true")
+
     def test_market_metadata_merges_with_verified_item_bytes(self):
         archive = self.folder / "archive"
         item = "b652a8c99c09481e897c8425e649ebda"

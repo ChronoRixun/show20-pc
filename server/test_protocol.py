@@ -18,6 +18,7 @@ from protocol import (
 from rosters import SOURCES, roster_bundle
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 from server import DEFAULT_KEYS, KeyExchange, LocalSession, content_type, generate_keys, reply_xml
 
@@ -222,6 +223,21 @@ class StartupReplyTests(unittest.TestCase):
         self.assertIsNotNone(items)
         self.assertEqual(list(items), [])
 
+    def test_no_pending_items_marks_reward_list_exhausted(self):
+        response = self.response("inventory.check_pending_items")
+        self.assertEqual([node.tag for node in response], ["items", "final_result"])
+        self.assertEqual(list(response.find("items")), [])
+        self.assertEqual(response.find("final_result").attrib, {
+            "winning_index": "0", "last_index": "0", "has_more": "false",
+        })
+
+    def test_hotbar_and_batch_lookup_return_empty_lists(self):
+        for name, tag in (("live_games.hotbar", "games"), ("player.batch_lookup", "players")):
+            with self.subTest(name=name):
+                response = self.response(name)
+                self.assertEqual([child.tag for child in response], [tag])
+                self.assertEqual(list(response.find(tag)), [])
+
     def test_roster_rejects_incompatible_sections(self):
         with self.assertRaisesRegex(ValueError, "section lengths"):
             roster_bundle("LIVE_ROSTERS", struct.pack("<III", 4, 4, 6) + b"LE26" * 3)
@@ -304,6 +320,36 @@ class LocalSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("name=unknown.route registered=1" in line for line in transcript))
         self.assertTrue(any("UNANSWERED unknown.route id=40" in line for line in transcript))
         self.assertTrue(any("rx olClientPong" in line for line in transcript))
+
+        params = '{"type":"bench","slot":5}'
+        request = struct.pack("<I", 42) + string("arena_squad.assign_player") + string(params) + bytes(8)
+        with patch.object(session, "service_reply", side_effect=ValueError("integer out of range")):
+            await send(client, "olServiceRequest", request)
+            r = Reader(await recv(client, "olServiceResponse"))
+            self.assertEqual(r.u32(), 42)
+            self.assertEqual(r.string(), "arena_squad.assign_player")
+            self.assertIn("<status><id>1</id>", r.string())
+        self.assertTrue(any(
+            f"DECLINED arena_squad.assign_player id=42 ValueError: 'integer out of range' params={params!r}" in line
+            for line in transcript
+        ))
+
+        for request_id, (name, tag, params) in enumerate((
+            ("inventory.check_pending_items", "items", "{}"),
+            ("live_games.hotbar", "games", '{"date":"2026-11-25","game_type":"ARENA"}'),
+            ("player.batch_lookup", "players", '{"usernames":"Fixture"}'),
+        ), 43):
+            request = struct.pack("<I", request_id) + string(name) + string(params) + bytes(8)
+            await send(client, "olServiceRequest", request)
+            r = Reader(await recv(client, "olServiceResponse"))
+            self.assertEqual(r.u32(), request_id)
+            self.assertEqual(r.string(), name)
+            result = ET.fromstring(r.string())
+            self.assertEqual(result.findtext("status/id"), "0")
+            items = result.find(f"response/{tag}")
+            self.assertIsNotNone(items)
+            self.assertEqual(list(items), [])
+            r.finish()
 
 
 if __name__ == "__main__":
