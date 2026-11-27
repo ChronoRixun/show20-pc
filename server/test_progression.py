@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from cards import DISC_ITEM_OFFSET
 from cpu import decode_result
-from dd import TEAM_ID, LocalProfile
+from dd import TEAM_ID, LocalProfile, load_catalog
 from server import LocalSession
 from test_cpu import catalogue, game_data
 
@@ -60,8 +60,11 @@ class ProgressionTests(unittest.TestCase):
         rewards = path.findall("rewards/reward")
         self.assertEqual([row.get("tickets_required") for row in rewards], ["1500", "2000", "2500"])
         self.assertEqual([row.get("type_id") for row in rewards], ["-1", "4", "0"])
+        self.assertEqual([row.get("display_index") for row in rewards], ["2", "1", "1"])
         self.assertTrue(all(row.find("item") is not None for row in rewards))
         featured = self.request("program.view", program_id=panel.get("id")).find("program")
+        stage = featured.find("stages/stage")
+        self.assertEqual((stage.get("current_tickets"), stage.get("max_tickets")), ("0", "300"))
         self.assertEqual(len(featured.findall("stages/stage/goals/goal[@type='2']")), 4)
         self.assertEqual([row.get("tickets_required") for row in featured.findall("rewards/reward")],
                          ["100", "150", "200", "300"])
@@ -116,6 +119,8 @@ class ProgressionTests(unittest.TestCase):
         panel = self.request("arena_home.panels").find("program")
         featured = self.request("program.view", program_id=panel.get("id")).find("program")
         self.assertEqual(featured.get("tickets_earned"), "180")
+        stage = featured.find("stages/stage")
+        self.assertEqual((stage.get("current_tickets"), stage.get("max_tickets")), ("180", "300"))
         self.assertEqual([row.get("is_claimed") for row in featured.findall("rewards/reward")],
                          ["1", "1", "0", "0"])
         self.assertEqual(self.profile.data["inventory"]["1003011"], 2)
@@ -141,6 +146,50 @@ class ProgressionTests(unittest.TestCase):
         self.open()
         self.request("mlb_game.create", blob=payload)
         self.assertEqual(self.profile_xp(), 2500)
+
+    def test_program_groups_use_native_numeric_list_mode(self):
+        self.open()
+        for group, expected in ((10000, (10101,)), (10005, (10101,)), (10006, ())):
+            with self.subTest(group=group):
+                reply = self.request("program.list", program_group_id=group)
+                active = reply.find("active_program")
+                listing = reply.find("programs")
+                self.assertEqual(listing.get("display_mode"), "0")
+                self.assertEqual(int(active.get("id")), expected[0] if expected else 0)
+                for field in ("name_short", "subtitle", "texture_name", "is_complete", "percent_complete"):
+                    self.assertIn(field, active.attrib)
+                rows = listing.findall("program")
+                self.assertEqual(tuple(int(row.get("id")) for row in rows), expected)
+                for row in rows:
+                    self.assertEqual(row.attrib, active.attrib)
+                    detail = self.request("program.view", program_id=row.get("id")).find("program")
+                    self.assertEqual(detail.get("id"), row.get("id"))
+                    stage = detail.find("stages/stage")
+                    self.assertEqual((detail.get("current_stage"), stage.get("stage")), ("0", "0"))
+                    self.assertEqual((stage.get("current_tickets"), stage.get("max_tickets")), ("0", "300"))
+
+    def test_xp_track_items_use_card_and_pack_faces_from_both_catalogues(self):
+        for catalogue_file in ("catalogue-local.json", "catalogue-108.json"):
+            with self.subTest(catalogue=catalogue_file):
+                path = Path(__file__).with_name(catalogue_file)
+                if not path.is_file():
+                    # Built from the player's own game files on first start; not part of a checkout.
+                    self.skipTest(f"{catalogue_file} has not been built from the game files")
+                self.catalog = load_catalog(path)
+                self.open()
+                track = self.request("program.view", program_id=10029).find("program")
+                stubs, pack, card = track.findall("rewards/reward")
+                self.assertEqual([row.get("display_index") for row in (stubs, pack, card)], ["2", "1", "1"])
+                self.assertEqual(stubs.find("extras/extra").get("amount"), "250")
+                pack = pack.find("item")
+                self.assertEqual((pack.get("type_id"), pack.get("name"), pack.get("texture_name"), pack.get("quantity")),
+                                 ("4", "The Show Pack", "PACK_THESHOW", "1"))
+                card = card.find("item")
+                expected = self.catalog["1003011"][0]
+                for field in ("id", "name", "first_name", "last_name", "rank", "roster_player_id",
+                              "actionshot_handle", "actionshot_id", "contact_left", "power_right"):
+                    self.assertEqual(card.get(field), expected[field], field)
+                self.assertEqual(card.get("quantity"), "1")
 
     def test_missing_reward_card_has_the_same_preview_and_wallet_credit(self):
         del self.catalog["1003011"]

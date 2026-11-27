@@ -11,6 +11,14 @@
     10132,
     "4d1ffbf2d6c35182ffc4cbecc3a5fe6a8173b8e7e67e5601393f910e614ae31f"
   ],
+  "player.hotbar_lookup_for_challenge": [
+    136,
+    "47825756296809fb31bd122fb660049dc6b50c9aa91164a66a6f06d39b78bbc7"
+  ],
+  "arena_events.view": [
+    183,
+    "d09b9b61c6156b3d12471df4b67197f14c858f58860dec17ac18804d534972d1"
+  ],
   "arena_squad.view_lineup": [
     26221,
     "e9c930d28ae9cb635f036b5e547dbc6594a573f7574e97468e2cbc1684bef414"
@@ -43,6 +51,10 @@
     474,
     "712dd26714da16009d655d7c2b51e26a8c39aa7e9d20e07f08d3dbac4900da5f"
   ],
+  "first entry after buy": [
+    474,
+    "712dd26714da16009d655d7c2b51e26a8c39aa7e9d20e07f08d3dbac4900da5f"
+  ],
   "inventory.check_pending_items": [
     541,
     "e69978658e0f13d10550069e92b657d01854df3a4473f017c18850dd4abadb81"
@@ -56,16 +68,24 @@
     "9d9c5b2dbaec30bd52e45eb0653766e9de60731a9eb8167b6f6abaec09f99a32"
   ],
   "program.list": [
-    1234,
-    "466dbd43c6fa53e0a73cd641cbeb51de8a8e040d5d4ee6f2ec8fda8b2b9e728a"
+    1231,
+    "cef56798ed59e75c0909ae357ec5fff248ec16026f4286a5e4fd5a5b627f9e99"
+  ],
+  "Player programs": [
+    1231,
+    "cef56798ed59e75c0909ae357ec5fff248ec16026f4286a5e4fd5a5b627f9e99"
+  ],
+  "Monthly programs": [
+    267,
+    "97945b47ae4b2b20d008469b801e3b7f322a877b5c32abf30df259153fcc624c"
   ],
   "XP reward path": [
-    2465,
-    "239cda0f9ee00517b0e89d38706e73969ceb93e5951533b7b4c57f01d5357810"
+    2543,
+    "34df0abd451439a663d05986ad127b17fa573d9b3b4f5fbafd203dcb588a235b"
   ],
   "First Inning": [
-    4399,
-    "9a093c33ca85b4fa1353933d695f4491ec21e05f254ae338f4f98b346e147027"
+    4557,
+    "8295ffdfb537b89d04552dc2c3de9525d20b712d53762a8ee694ddec99b45fdd"
   ],
   "mission.view_slots": [
     1766,
@@ -73,23 +93,23 @@
   ],
   "singles_mission.get_checksum": [
     211,
-    "b68fbd8bf4c801ad00c689f7594ebdb3315727cc4232ab539d4c67e278546b8f"
+    "22c75cda4f5b61ff004e209ab5213c80328a76e2c5f94833a058e5ca4dd29233"
   ],
   "singles_mission.get_groups_list": [
     162,
     "75fb49751e04e3c0121dc433f766795130dde6d9ff1c905b1355f3612b965bcd"
   ],
   "singles_mission.view_groups": [
-    400,
-    "cb059ed478d8e73e6b647c69474619a1604f48cbb28ca6b185cd387718928a93"
+    479,
+    "c9cb63ccb27d45262dde59eae9a7ddd58454345f689505b3e250f7afc1d871d0"
   ],
   "singles_mission.view_sets": [
-    458,
-    "9373be521d9b7717b268db879543325e0243bdc28930d022e949598aec7b35d2"
+    626,
+    "0e6189e92050a3d529e4b4bd85870b83f8ed2f2c131c8619d5c75ce36bbc7125"
   ],
   "singles_mission.view_missions": [
     14344,
-    "8cdede79b71fc40596a8defa34cb919895afb065fa665da404da762e6c80b053"
+    "b592cc2a17cc6f6e031c7fda98c94d2d3414d8171c05f86e64b3e0927ccc167e"
   ],
   "singles_mission.view_situations": [
     2031,
@@ -97,7 +117,7 @@
   ],
   "singles_mission.view_missions_by_ids": [
     3010,
-    "e37ff05a07b329c8d439d4682623c81667e83b89f505964f6130be201bc69a6b"
+    "ac2d6a595a4c4c50e8934ad373e53c849f97660282cc73ed4a2e92e6b4c4bcbf"
   ],
   "singles_mission.view_teams": [
     11484,

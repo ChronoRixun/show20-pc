@@ -4,7 +4,7 @@ import xml.etree.ElementTree as ET
 from collections import namedtuple
 
 from dd import face, home_panels, response
-from shop import PACK_TYPE, PRODUCTS, grant_pack
+from shop import PACK_TYPE, PRODUCTS, card_attributes, description, grant_pack
 
 
 XP_PATH = 10029
@@ -87,16 +87,23 @@ class Progression:
             return "stubs", 250
         return tier.kind, tier.value
 
-    def reward_attrs(self, kind, value, *, quantity=1, pack_instance=0):
+    def reward_attrs(self, kind, value, *, quantity=1, pack_instance=0, preview=False):
         if kind == "card":
             card = self.profile.catalog[value][0]
             name = card.get("name") or " ".join((card.get("first_name", ""), card.get("last_name", ""))).strip()
+            if preview:
+                fields = card_attributes(card, 0, quantity, False)
+                fields["name"] = name
+                return fields
             return face(card, name=name, type_id=0, quantity=quantity, no_sell=1)
         if kind == "pack":
             pack = PRODUCTS[value]
-            return attrs(id=pack_instance, item_id=pack_instance, type_id=PACK_TYPE, quantity=quantity, no_sell=1,
-                         name=pack["name"], texture_name=self.shop.pack_texture(pack), rank=0, rarity_id=0, odds_valid=0,
-                         anim_index=0, item_draft_pack_id=0)
+            fields = attrs(id=pack_instance, item_id=pack_instance, type_id=PACK_TYPE, quantity=quantity, no_sell=1,
+                           name=pack["name"], texture_name=self.shop.pack_texture(pack), rank=0, rarity_id=0,
+                           odds_valid=0, anim_index=0, item_draft_pack_id=0)
+            if preview:
+                fields["description"] = description(pack)
+            return fields
         return attrs(id=0, item_id=0, type_id=-1, quantity=0, name="Stubs", texture_name="", rank=0, rarity_id=0)
 
     def settle(self, state, stats, won, base_xp):
@@ -204,7 +211,8 @@ class Progression:
         program = ET.Element("program", self.program_fields(program_id))
         points = self.points(program_id)
         maximum = TIERS[program_id][-1].threshold
-        stage = node(node(program, "stages"), "stage", stage=0, is_unlocked=1, name=program.get("name"))
+        stage = node(node(program, "stages"), "stage", stage=0, is_unlocked=1, name=program.get("name"),
+                     current_tickets=min(points, maximum), max_tickets=maximum)
         if program_id == XP_PATH:
             program.set("xp_earned", str(points))
             program.set("level_prog", profile_xp_fields(points)["level_prog"])
@@ -230,11 +238,11 @@ class Progression:
         for index, tier in enumerate(TIERS[program_id], 1):
             kind, value = self.prize(tier)
             unlocked = int(tier_key(program_id, tier) in claims)
-            item_attrs = self.reward_attrs(kind, value)
+            item_attrs = self.reward_attrs(kind, value, preview=True)
             level = 1 + tier.threshold // XP_PER_LEVEL if program_id == XP_PATH else index
             row = node(rewards, "reward", id=item_attrs["id"], level=level, name=item_attrs["name"],
                        type_id=item_attrs["type_id"], tickets_required=tier.threshold, cur_val=min(points, maximum),
-                       is_claimed=unlocked, status_index=unlocked, display_index=int(kind == "stubs"),
+                       is_claimed=unlocked, status_index=unlocked, display_index=2 if kind == "stubs" else 1,
                        label_index=2 if kind == "stubs" else 1, start_of_stage=0, is_featured=0, no_sell=1)
             node(ET.SubElement(row, "item", item_attrs), "item_exclusives")
             node(node(row, "extras"), "extra", amount=value if kind == "stubs" else 0,
@@ -260,8 +268,10 @@ class Progression:
             group = str(query.get("program_group_id", 10000))
             available = group in ("10000", "10001", "10005")
             active = (self.program_fields(FIRST_INNING) if available else
-                      attrs(id=0, name_short="", texture_name=""))
-            programs = ET.Element("programs", display_mode="list")
+                      attrs(id=0, name="", name_short="", subtitle="", texture_name="",
+                            is_complete=0, percent_complete=0))
+            # The entry script switches on numeric modes, then passes "list" to the row selector.
+            programs = ET.Element("programs", display_mode="0")
             if available:
                 ET.SubElement(programs, "program", active)
             self.log(f"[show20] program_list group={group!r} count={len(programs)}")

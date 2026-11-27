@@ -4,12 +4,14 @@ import io
 import json
 import struct
 import unittest
+import uuid
 import xml.etree.ElementTree as ET
 import zipfile
 
 from Crypto.Cipher import PKCS1_v1_5
 from Crypto.PublicKey import RSA
 
+from dd import LocalProfile
 from protocol import (
     ACCOUNT_ID, AUTH_CODE, CHUNK_HEADER, FRAME_HEADER, IDS, NAMES, NODE, PROFILE, ChunkCodec,
     FrameBuffer, Reader, WireError, frame, lz4_decode, parse_request, parse_session_key,
@@ -21,6 +23,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from server import DEFAULT_KEYS, KeyExchange, LocalSession, content_type, generate_keys, reply_xml
+from test_cpu import catalogue
+from test_moments import score_payload
 
 
 def test_keys():
@@ -232,11 +236,19 @@ class StartupReplyTests(unittest.TestCase):
         })
 
     def test_hotbar_and_batch_lookup_return_empty_lists(self):
-        for name, tag in (("live_games.hotbar", "games"), ("player.batch_lookup", "players")):
+        for name, tag in (("live_games.hotbar", "games"), ("player.batch_lookup", "players"),
+                          ("player.hotbar_lookup_for_challenge", "players")):
             with self.subTest(name=name):
                 response = self.response(name)
                 self.assertEqual([child.tag for child in response], [tag])
                 self.assertEqual(list(response.find(tag)), [])
+
+    def test_events_reply_supports_empty_screen(self):
+        events = self.response("arena_events.view").find("events")
+        self.assertEqual(events.get("has_event"), "0")
+        self.assertEqual(events.find("over").get("over"), "0")
+        self.assertEqual(list(events.find("rewards")), [])
+        self.assertIsNone(events.find("event"))
 
     def test_roster_rejects_incompatible_sections(self):
         with self.assertRaisesRegex(ValueError, "section lengths"):
@@ -249,7 +261,13 @@ class LocalSessionTests(unittest.IsolatedAsyncioTestCase):
     async def test_login_query_reconnect_and_service_reply(self):
         transcript = []
         exchange = await asyncio.to_thread(KeyExchange, test_keys())
-        session = LocalSession(exchange, 0, ping=0.1, log=transcript.append)
+        folder = Path(__file__).resolve().parent / f".protocol-test-{uuid.uuid4().hex}"
+        folder.mkdir()
+        self.addCleanup(folder.rmdir)
+        path = folder / "fixture.json"
+        self.addCleanup(path.unlink, missing_ok=True)
+        profile = LocalProfile(path, starting_stubs=1000, starting_tickets=0, collection="fresh", catalog=catalogue())
+        session = LocalSession(exchange, 0, ping=0.1, log=transcript.append, profile=profile)
         listener = await asyncio.start_server(session.handle, "127.0.0.1", 0)
         session.port = listener.sockets[0].getsockname()[1]
         self.addAsyncCleanup(listener.wait_closed)
@@ -286,12 +304,17 @@ class LocalSessionTests(unittest.IsolatedAsyncioTestCase):
 
         async def recv(conn, name):
             reader, _, codec = conn
-            header = await asyncio.wait_for(reader.readexactly(6), 2)
-            magic, flags, size = CHUNK_HEADER.unpack(header)
-            self.assertEqual(magic, 0xA5)
-            data = codec.decode(flags, await asyncio.wait_for(reader.readexactly(size), 2))
-            self.assertEqual(FRAME_HEADER.unpack_from(data), (len(data), IDS[name]))
-            return data[8:]
+            frames = FrameBuffer()
+            while True:
+                header = await asyncio.wait_for(reader.readexactly(6), 2)
+                magic, flags, size = CHUNK_HEADER.unpack(header)
+                self.assertEqual(magic, 0xA5)
+                data = codec.decode(flags, await asyncio.wait_for(reader.readexactly(size), 2))
+                for kind, body in frames.feed(data):
+                    if kind == IDS["olServerPing"] and name != "olServerPing":
+                        continue
+                    self.assertEqual(kind, IDS[name])
+                    return body
 
         auth = await connect(1)
         await send(auth, "olAuthLoginPS4", string(AUTH_CODE))
@@ -338,6 +361,8 @@ class LocalSessionTests(unittest.IsolatedAsyncioTestCase):
             ("inventory.check_pending_items", "items", "{}"),
             ("live_games.hotbar", "games", '{"date":"2026-11-25","game_type":"ARENA"}'),
             ("player.batch_lookup", "players", '{"usernames":"Fixture"}'),
+            ("player.hotbar_lookup_for_challenge", "players", '{"usernames":"Fixture"}'),
+            ("arena_events.view", "events/rewards", "{}"),
         ), 43):
             request = struct.pack("<I", request_id) + string(name) + string(params) + bytes(8)
             await send(client, "olServiceRequest", request)
@@ -351,16 +376,50 @@ class LocalSessionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(list(items), [])
             r.finish()
 
+        async def service(request_id, route, params):
+            request = struct.pack("<I", request_id) + string(route) + string(json.dumps(params)) + bytes(8)
+            await send(client, "olServiceRequest", request)
+            r = Reader(await recv(client, "olServiceResponse"))
+            self.assertEqual((r.u32(), r.string()), (request_id, route))
+            result = r.string()
+            r.finish()
+            return result
+
+        roster = await service(48, "singles_mission.view_teams", {"team_ids": "61111"})
+        self.assertEqual(ET.fromstring(roster).findtext("status/id"), "0")
         route = "singles_mission.score_post"
-        request = struct.pack("<I", 46) + string(route) + no_args
-        with patch.object(session, "service_reply", return_value="<cached/>") as service:
-            for _ in range(2):
-                await send(client, "olServiceRequest", request)
-                r = Reader(await recv(client, "olServiceResponse"))
-                self.assertEqual((r.u32(), r.string(), r.string()), (46, route, "<cached/>"))
-                r.finish()
-            service.assert_called_once()
-        self.assertTrue(any("moment_transport_replay id=46" in line for line in transcript))
+        failure = score_payload(won=False, value=0, lost=3)
+        win = score_payload()
+        lost = ET.fromstring(await service(49, route, failure)).find("response/SinglesMissionProgress")
+        self.assertEqual((lost.get("state"), lost.get("stubs_earned")), ("0", "0"))
+
+        # Native Retry has no intervening launch or roster request.
+        first = await service(50, route, win)
+        self.assertEqual(ET.fromstring(first).findtext("status/id"), "0", first)
+        won = ET.fromstring(first).find("response/SinglesMissionProgress")
+        self.assertEqual((won.get("state"), won.get("repeats_completed")), ("4", "1"))
+        self.assertEqual((profile.wallet["stubs"], profile.data["cpu"]["xp"]), (1100, 150))
+        before = path.read_bytes()
+        self.assertEqual(await service(50, route, win), first)
+        conflict = ET.fromstring(await service(50, route, failure))
+        self.assertEqual(conflict.findtext("status/id"), "1")
+        self.assertIn("request ID was already used", conflict.findtext("status/message"))
+        self.assertEqual(path.read_bytes(), before)
+
+        swing = score_payload(moment=61012)
+        second_wire = await service(51, route, swing)
+        self.assertEqual(ET.fromstring(second_wire).findtext("status/id"), "0", second_wire)
+        swing_progress = ET.fromstring(second_wire).find("response/SinglesMissionProgress")
+        self.assertEqual((swing_progress.get("stubs_earned"), swing_progress.get("xp_earned")), ("150", "200"))
+        self.assertEqual(profile.data["progression"]["stars"], 10)
+        second = ET.fromstring(await service(52, route, win)).find("response/SinglesMissionProgress")
+        self.assertEqual((second.get("state"), second.get("repeats_completed")), ("4", "2"))
+        self.assertEqual((profile.wallet["stubs"], profile.data["cpu"]["xp"]), (1350, 500))
+        before = path.read_bytes()
+        self.assertEqual(await service(50, route, win), first)
+        self.assertEqual(await service(51, route, swing), second_wire)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertTrue(any("moment_transport_replay id=50" in line for line in transcript))
 
 
 if __name__ == "__main__":

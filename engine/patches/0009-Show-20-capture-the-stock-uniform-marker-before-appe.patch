@@ -1,0 +1,56 @@
+From fb9e010ee44042898fd052433283ec59f14c3802 Mon Sep 17 00:00:00 2001
+From: ChronoRixun <174843372+ChronoRixun@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 20:25:45 -0600
+Subject: [PATCH 09/10] Show 20: capture the stock-uniform marker before
+ appearance reads
+
+A new Diamond Dynasty team lacks appearance attributes, so the team importer returned before the stock-uniform marker was read and the Boston kit never loaded. The marker is now read first (1.00 and 1.08 sites), and startup lists the local sites installed for the running version.
+---
+ gpu/bbnet/show20_local.cpp | 20 +++++++++++++++++---
+ 1 file changed, 17 insertions(+), 3 deletions(-)
+
+diff --git a/gpu/bbnet/show20_local.cpp b/gpu/bbnet/show20_local.cpp
+index e419d0d..52856e2 100644
+--- a/gpu/bbnet/show20_local.cpp
++++ b/gpu/bbnet/show20_local.cpp
+@@ -99,7 +99,9 @@ constexpr Site sites[] = {
+     {0x13f3758, 0x14067f8, 7, {0x49, 0x8b, 0xbe, 0xf8, 1, 0, 0}, "answer_dispatch"},
+     {0x1402586, 0x1415626, 3, {0x48, 0x89, 0xdf}, "register_send"},
+     {0x1417d74, 0x142c684, 3, {0x48, 0x8b, 0x07}, "service_xml_accepted"},
+-    {0x1385c3b, 0x139856b, 2, {0x31, 0xd2}, "team_uniform", SiteKind::TeamUniform},
++    // Both importer paths can exit before the per-part reader on a sparse team reply.
++    // Capture the stock marker while RDI and RSI still hold the team and its XML element.
++    {0x1385988, 0x13982b8, 3, {0x49, 0x89, 0xf6}, "team_uniform", SiteKind::TeamUniform},
+     {0x9db391, 0x9e1eba, 3, {0x48, 0x89, 0xde}, "match_team_uniform", SiteKind::MatchTeamUniform},
+     {0x157b581, 0x15912e1, 3, {0x49, 0x8b, 0x3f}, "field_uniform", SiteKind::FieldUniform},
+ };
+@@ -284,12 +286,24 @@ int InstallLocalHooks(u8* image) {
+     }
+     thunks = reinterpret_cast<uintptr_t>(code);
+     guest_base = reinterpret_cast<uintptr_t>(image);
++    std::string installed;
+     for (const auto& site : sites) {
+         if (EnabledSite(site)) {
+-            image[site.Address()] = 0xcc;
+-            FlushInstructionCache(GetCurrentProcess(), image + site.Address(), 1);
++            const auto address = site.Address();
++            image[address] = 0xcc;
++            if (!FlushInstructionCache(GetCurrentProcess(), image + address, 1)) {
++                return Refuse("cannot flush a local breakpoint");
++            }
++            if (!installed.empty()) {
++                installed += ", ";
++            }
++            char offset[16];
++            std::snprintf(offset, sizeof(offset), "@+0x%x", address);
++            installed += site.label;
++            installed += offset;
+         }
+     }
++    std::printf("Show 20 local: %s installed sites: %s\n", current_build->version.data(), installed.c_str());
+     return 0;
+ }
+ #endif
+-- 
+2.50.1.windows.1
+

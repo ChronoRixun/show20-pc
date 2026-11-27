@@ -23,7 +23,6 @@ RANDOM = random.SystemRandom()
 DISABLED_REPLIES = {
     "show_shop_product.view_psn": "<response><products/><redeemables/></response>",
     "show_shop_product.redeem_all": "<response><purchases/></response>",
-    "arena_tutorial.inventory.view_packs": "<response><items/></response>",
     "marketplace.view": '<response has_newly_completed_orders="false"><items/><dynamic_filters/>'
                         '<search_filters/></response>',
     "marketplace.view_listing": '<response><marketplace owned="0" sellable="0"/>'
@@ -33,7 +32,6 @@ DISABLED_REPLIES = {
 }
 REFUSALS = {
     "show_shop_product.redeem": "Platform purchases and entitlements are disabled.",
-    "arena_tutorial.inventory.open_pack": "No tutorial packs are available.",
     "inventory.quick_sell": "The local collection keeps all copies of each card.",
     "marketplace.submit_order": "The Marketplace is disabled.",
     "marketplace.cancel_order": "The Marketplace is disabled.",
@@ -42,6 +40,7 @@ SHOP_ROUTES = DISABLED_REPLIES.keys() | REFUSALS.keys() | {
     "show_shop_product.view", "show_shop_product.buy", "show_shop_product.purchase_complete",
     "inventory.view_packs", "inventory.open_pack", "inventory.check_pending_items",
     "inventory.draft_pack_open", "inventory.draft_pack_submit_picks",
+    "arena_tutorial.inventory.view_packs", "arena_tutorial.inventory.open_pack",
 }
 
 
@@ -328,8 +327,10 @@ class PackShop:
             raise DDRequestError("That pack is unavailable for this opener.")
         return key, offer
 
-    def open(self, params):
-        item = request_number(params, "item_id", 0, 0x7fffffff, INSTANCE_BASE + 1)
+    def open(self, params, *, require_item=False):
+        item = request_number(params, "item_id", 0, 0x7fffffff, 0 if require_item else INSTANCE_BASE + 1)
+        if not item:
+            raise DDRequestError("Select an owned pack by item ID.")
         key, offer = self.owned(item, PACK_TYPE)
         if "reveal" in offer:
             self.log(f"[show20] pack_open item={item} replay=1")
@@ -428,8 +429,8 @@ class PackShop:
             return self.buy(params)
         if name == "show_shop_product.purchase_complete":
             return self.complete(params)
-        if name == "inventory.open_pack":
-            return self.open(params)
+        if name in ("inventory.open_pack", "arena_tutorial.inventory.open_pack"):
+            return self.open(params, require_item=name.startswith("arena_tutorial."))
         if name == "inventory.draft_pack_open":
             return self.choice_open(params)
         if name == "inventory.draft_pack_submit_picks":

@@ -15,6 +15,11 @@ SOURCES = {
     "MTO_ROSTERS": ("ROSTER_MTO.DAT", b"LE26", 2),
     "DEFAULT_ROSTERS": ("ROSTER.DAT", b"LE26", 3),
 }
+UPDATE_MEMBERS = {
+    "LIVE_ROSTERS": "roster_LIVE.dat",
+    "MTO_ROSTERS": "roster_MTO.dat",
+    "DEFAULT_ROSTERS": "roster.dat",
+}
 
 
 def roster_source(kind, game_version):
@@ -35,7 +40,9 @@ def roster_bundle(kind, data, *, game_version="1.00"):
         raise ValueError(f"{source} has unexpected roster section versions")
 
     output = io.BytesIO()
-    member = zipfile.ZipInfo("roster.dat", (2020, 8, 25, 0, 0, 0))
+    # The 01.08 loader looks up the member name for the requested roster kind.
+    member_name = UPDATE_MEMBERS[kind] if game_version == "1.08" else "roster.dat"
+    member = zipfile.ZipInfo(member_name, (2020, 8, 25, 0, 0, 0))
     member.create_system = 0
     with zipfile.ZipFile(output, "w") as archive:
         archive.writestr(member, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=6)

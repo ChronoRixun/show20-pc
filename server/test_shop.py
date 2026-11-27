@@ -107,6 +107,25 @@ class PackShopTests(unittest.TestCase):
         for item in reveal:
             self.assertEqual(owned.find(f"items/item[@id='{item.get('id')}']").get("quantity"), "2")
 
+    def test_first_pack_management_entry_uses_the_owned_shelf(self):
+        self.open()
+        first_list = "arena_tutorial.inventory.view_packs"
+        first_open = "arena_tutorial.inventory.open_pack"
+        self.assertEqual(self.packs(first_list), [])
+        product = self.shelf()[0]
+        purchase = self.buy(product)
+        self.dispatch("show_shop_product.purchase_complete", purchase_uuid=purchase.get("uuid"))
+        first, = self.packs(first_list)
+        normal, = self.packs()
+        self.assertEqual(ET.tostring(first), ET.tostring(normal))
+        self.assertEqual(first.get("texture_name"), "PACK_THESHOW")
+        with self.assertRaisesRegex(DDRequestError, "item ID"):
+            self.dispatch(first_open)
+        revealed = self.dispatch(first_open, item_id=first.get("id"))
+        self.assertEqual(len(revealed.findall("items/item")), 4)
+        self.assertEqual(self.packs(first_list), [])
+        self.assertEqual(self.profile.wallet["stubs"], 800)
+
     def test_fresh_can_earn_first_pack_and_add_new_cards(self):
         self.open(collection="fresh", stubs=0)
         self.assertFalse(self.profile.data["inventory"])

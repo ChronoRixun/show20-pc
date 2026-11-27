@@ -16,8 +16,9 @@ from shop import grant_pack
 
 
 SINGLES = "singles_mission."
+MOMENT_SCORE = SINGLES + "score_post"
 PROGRAM_SITUATIONS = "arena_tutorial.singles_mission.view_situations"
-MOMENT_WRITE_ROUTES = {SINGLES + "view_teams", SINGLES + "reset_mission", SINGLES + "score_post", "raids.start_node"}
+MOMENT_WRITE_ROUTES = {SINGLES + "view_teams", SINGLES + "reset_mission", MOMENT_SCORE, "raids.start_node"}
 MOMENT_ROUTES = {SINGLES + method for method in (
     "get_checksum", "get_groups_list", "view_groups", "view_sets", "view_missions", "view_missions_by_ids",
     "view_situations", "view_progress", "view_group_progress", "view_set_progress",
@@ -27,6 +28,9 @@ EMPTY_TOTALS = {"winning_totals": [], "losing_totals": []}
 TEAM_CRITERION_IDS = {-1, 0, 0xffffffff}
 GROUP_NAME = "Starter Moments"
 SET_NAME = "First Steps"
+BROWSER_REVISION = 3
+AVAILABLE = 2
+COMPLETE = 4
 
 
 def encode(value):
@@ -145,7 +149,8 @@ class Moments:
         self.situation_ids = ContextVar("program_moment_situations", default=())
         self.art_large, self.art_small = ("MOM_1STINN", "MOM_1STINN_SM") if art_108 else (ART_LARGE, ART_SMALL)
         data = [asdict(moment) for moment in self.moments.values()]
-        manifest = [GROUP_ID, SET_ID, SET_STUBS, SET_XP, SET_PACK, data]
+        # The guest reuses cached group and set XML while the checksum matches.
+        manifest = [BROWSER_REVISION, GROUP_ID, SET_ID, SET_STUBS, SET_XP, SET_PACK, data]
         if art_108:
             manifest.extend((self.art_large, self.art_small))
         self.checksum = hashlib.sha256(encode(manifest).encode()).hexdigest()
@@ -164,23 +169,29 @@ class Moments:
     def definition(self, parent, moment, order):
         start = moment.start
         card = moment.card if moment.card in self.profile.catalog else 0
-        node(parent, "SinglesMission", Id=moment.id, GroupId=GROUP_ID, SetsId=SET_ID,
-             Name=moment.name, Description=moment.objective, Large_Texture=self.art_large,
-             Order=order, StartDate=0, EndDate=0, Timed="false", TimeText="", Repeatable="true", NumRepeats=0,
-             ShowBeforeStart="true", NumGames=1, BuyInCostStubs=0, BuyInCostTix=0,
-             UnlockCriteriaInitialState=0, UnlockCriteriaType=0, UnlockCriteriaDesc="", UnlockCriteriaDetail="{}",
-             WinningCriteriaType=0, WinningCriteriaDetail=criteria(moment),
-             LosingCriteriaType=0, LosingCriteriaDetail=criteria(moment, losing=True),
-             RewardsStubs=moment.stubs, RewardsXp=moment.xp, RewardsTix=0, RewardsItem=card,
-             RewardsItemQty=int(bool(card)), RewardsItemNoSell="true",
-             UserJerseyTeamId=start.user_club, OppJerseyTeamId=start.opponent,
-             UserAbbreviation=ABBREVIATIONS[start.user_club], OppAbbreviation=ABBREVIATIONS[start.opponent],
-             PerGameOptions=options(moment))
+        row = node(parent, "SinglesMission", Id=moment.id, GroupId=GROUP_ID, SetsId=SET_ID,
+                   Name=moment.name, Description=moment.objective, Large_Texture=self.art_large,
+                   Order=order, StartDate=0, EndDate=0, Timed="False", TimeText="", Repeatable="True", NumRepeats=0,
+                   ShowBeforeStart="True", NumGames=1, BuyInCostStubs=0, BuyInCostTix=0,
+                   UnlockCriteriaInitialState=AVAILABLE, UnlockCriteriaType=0,
+                   UnlockCriteriaDesc="", UnlockCriteriaDetail="{}",
+                   WinningCriteriaType=0, WinningCriteriaDetail=criteria(moment),
+                   LosingCriteriaType=0, LosingCriteriaDetail=criteria(moment, losing=True),
+                   RewardsStubs=moment.stubs, RewardsXp=moment.xp, RewardsTix=0, RewardsItem=card,
+                   RewardsItemQty=int(bool(card)), RewardsItemNoSell="True",
+                   UserJerseyTeamId=start.user_club, OppJerseyTeamId=start.opponent,
+                   UserAbbreviation=ABBREVIATIONS[start.user_club], OppAbbreviation=ABBREVIATIONS[start.opponent],
+                   PerGameOptions=options(moment))
+        if card:
+            reward = self.progression.reward_attrs("card", card)
+            record = self.profile.catalog[card][0]
+            reward.update(bat_hand=record.get("bat_hand", "0"), throw_hand=record.get("throw_hand", "0"))
+            node(row, "item", **reward)
 
     def browser(self, method, query):
         available = bool(self.moments)
-        want_group = available and GROUP_ID in id_list(query.get("group_ids"), (GROUP_ID,))
-        want_set = available and SET_ID in id_list(query.get("set_ids"), (SET_ID,))
+        groups_requested = id_list(query.get("group_ids"), (GROUP_ID,))
+        want_group = available and GROUP_ID in groups_requested
         if method == "get_checksum":
             return response(ET.Element("Checksum", value=self.checksum))
         if method == "get_groups_list":
@@ -190,7 +201,9 @@ class Moments:
             groups = ET.Element("SinglesMissionGroups")
             if want_group:
                 node(groups, "Group", id=GROUP_ID, name=GROUP_NAME, Description="Replayable club-roster challenges.",
-                     textureLarge=self.art_large, textureSmall=self.art_small, unlockCriteriaDesc="", unlockCriteriaDetail="{}",
+                     ddOnly="False", order=0, textureLarge=self.art_large, textureSmall=self.art_small,
+                     unlockCriteriaType=0, unlockCriteriaInitialState=AVAILABLE,
+                     unlockCriteriaDesc="", unlockCriteriaDetail="{}",
                      TimeText="", EndDate=0)
             self.log(f"[show20] moment_browser groups={len(groups)}")
             return response(groups)
@@ -198,18 +211,25 @@ class Moments:
             sets = ET.Element("SinglesMissionGroup")
             if want_group:
                 node(sets, "Set", Id=SET_ID, GroupId=GROUP_ID, Name=SET_NAME, Description="Win each Moment to earn a pack.",
-                     TextureLarge=self.art_large, TextureSmall=self.art_small, UnlockCriteriaDesc="", UnlockCriteriaDetail="{}",
-                     TimeText="", EndDate=0, Repeatable="true", RewardsStubs=SET_STUBS, RewardsXp=SET_XP)
+                     DdOnly="False", Order=0, NumGames=len(self.moments), TextureLarge=self.art_large,
+                     TextureSmall=self.art_small, UnlockCriteriaType=0, UnlockCriteriaInitialState=AVAILABLE,
+                     UnlockCriteriaDesc="", UnlockCriteriaDetail="{}", TimeText="", EndDate=0, Repeatable="true",
+                     RewardsStubs=SET_STUBS, RewardsXp=SET_XP, RewardsTix=0,
+                     RewardsItem=0, RewardsItemQty=0, RewardsItemNoSell="False")
             return response(sets)
         cycles = self.progress.get("set_cycles", 0)
+        state = COMPLETE if cycles else AVAILABLE
         if method == "view_group_progress":
             groups = ET.Element("SinglesGroupProgress")
-            if want_group:
-                node(groups, "Group", group_id=GROUP_ID, state=4 if cycles else 0, repeats_completed=cycles)
+            if available and (not groups_requested or want_group):
+                node(groups, "Group", group_id=GROUP_ID, state=state, repeats_completed=cycles)
             return response(groups)
         sets = ET.Element("SinglesSetProgress")
-        if want_set:
-            node(sets, "Set", set_id=SET_ID, state=4 if cycles else 0, repeats_completed=cycles)
+        # The guest constructs set_ids from the visible rows, which can be
+        # empty before the first progress reply has made the set visible.
+        if available and SET_ID in (id_list(query.get("set_ids")) or (SET_ID,)):
+            node(sets, "Set", set_id=SET_ID, state=state, repeats_completed=cycles)
+            self.log(f"[show20] moment_set_progress set={SET_ID} state={state}")
         return response(sets)
 
     def definitions(self, method, query):
@@ -227,12 +247,12 @@ class Moments:
     def view_progress(self, query):
         group = ET.Element("SinglesMissionProgress")
         active = self.progress.get("active")
-        for mid in id_list(query.get("mission_ids"), self.moments):
+        for mid in id_list(query.get("mission_ids")) or self.moments:
             if mid not in self.moments:
                 continue
             wins = self.progress.get("wins", {}).get(str(mid), 0)
             complete = wins and (active is None or active["moment"] != mid)
-            node(group, "Mission", mission_id=mid, state=4 if complete else 0, games_completed=0,
+            node(group, "Mission", mission_id=mid, state=COMPLETE if complete else AVAILABLE, games_completed=0,
                  repeats_completed=wins, data=encode(EMPTY_TOTALS))
         return response(group)
 
@@ -298,21 +318,25 @@ class Moments:
         self.arm(self.moments[mid], retry=True)
         return response(ET.Element("raid", started="1"))
 
-    def settle(self, moment, query):
+    def settle(self, moment, query, *, new_request=False):
         won, data = check_score(moment, query)
         key = str(moment.id)
-        active = self.progress.get("active")
-        saved = self.progress.get("scores", {}).get(key)
-        if not active or active["moment"] != moment.id:
-            if saved and saved["data"] == data and saved["won"] == won:
+        previous = self.progress
+        active = previous.get("active")
+        saved = previous.get("scores", {}).get(key)
+        implicit = not active or active["moment"] != moment.id
+        if not implicit:
+            if active.get("revision") != self.checksum:
+                raise DDRequestError("Reload the Moment after a local starting-situation change.")
+            attempt = active["attempt"]
+        else:
+            if not new_request and saved and saved["data"] == data and saved["won"] == won:
                 self.log(f"[show20] moment_score moment={moment.id} attempt={saved['attempt']} replay=1 stubs=0 xp=0")
                 return saved["response"]
-            raise DDRequestError("Launch this Moment before submitting its score.")
-        if active.get("revision") != self.checksum:
-            raise DDRequestError("Reload the Moment after a local starting-situation change.")
+            attempt = previous.get("sequence", 0) + 1
 
         state = copy.deepcopy(self.profile.data)
-        progress = state["moments"]
+        progress = state.setdefault("moments", {})
         wins = progress.setdefault("wins", {})
         cycle = progress.get("set_cycles", 0)
         current = wins.get(key, 0)
@@ -350,10 +374,12 @@ class Moments:
         node(result, "MomentsRewardsAchieved", item=item, item_quantity=int(bool(item)))
         node(result, "SetRewardsAchieved", item=pack, item_quantity=int(bool(pack)))
         reply = response(result)
-        attempt = active["attempt"]
         progress.setdefault("scores", {})[key] = dict(attempt=attempt, won=won, data=data, response=reply)
-        progress.update(active=None, last=moment.id)
+        progress.update(sequence=attempt, active=None, last=moment.id)
         self.profile.save(state)
+        if implicit:
+            retry = int(previous.get("last") == moment.id)
+            self.log(f"[show20] moment_attempt moment={moment.id} attempt={attempt} retry={retry} resumed=0 implicit=1")
         self.log(f"[show20] moment_score moment={moment.id} attempt={attempt} won={int(won)} replay=0 "
                  f"stubs={stubs} xp={xp} repeats={current}")
         if set_completed:
@@ -361,7 +387,7 @@ class Moments:
         self.progression.log_tiers(f"moment-{attempt}", tiers)
         return reply
 
-    def reply(self, name, query):
+    def reply(self, name, query, *, new_score_request=False):
         if name == "raids.start_node":
             return self.retry(query)
         if name == PROGRAM_SITUATIONS:
@@ -379,5 +405,5 @@ class Moments:
         if method == "reset_mission":
             return self.reset(self.lookup(query))
         if method == "score_post":
-            return self.settle(self.lookup(query), query)
+            return self.settle(self.lookup(query), query, new_request=new_score_request)
         return self.browser(method, query)

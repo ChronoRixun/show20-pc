@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 import shutil
@@ -85,9 +86,22 @@ class Show20Versions(unittest.TestCase):
         for version, root, data in (("1.00", base, stock), ("1.08", updated, live)):
             cache = self.folder / version
             replies = prepare_rosters(root, cache, version=version)
-            url = ET.fromstring(replies["LIVE_ROSTERS"]).find("content_update").get("content_url")
-            archive = (cache / url.rsplit("/", 1)[1]).read_bytes()
-            with zipfile.ZipFile(io.BytesIO(archive)) as roster:
-                self.assertEqual(roster.read("roster.dat"), data)
+            for kind, expected_data, update_member in (
+                ("LIVE_ROSTERS", data, "roster_LIVE.dat"),
+                ("MTO_ROSTERS", stock, "roster_MTO.dat"),
+                ("DEFAULT_ROSTERS", stock, "roster.dat"),
+            ):
+                with self.subTest(version=version, kind=kind):
+                    meta = ET.fromstring(replies[kind]).find("content_update")
+                    filename = meta.get("content_url").rsplit("/", 1)[1]
+                    member = update_member if version == "1.08" else "roster.dat"
+                    archive = (cache / filename).read_bytes()
+                    checksum = hashlib.md5(archive, usedforsecurity=False).hexdigest()
+                    self.assertEqual(filename, f"{kind}-{checksum}.zip")
+                    self.assertEqual(meta.get("md5"), checksum)
+                    self.assertEqual(int(meta.get("size")), len(archive))
+                    with zipfile.ZipFile(io.BytesIO(archive)) as roster:
+                        self.assertEqual(roster.namelist(), [member])
+                        self.assertEqual(roster.read(member), expected_data)
         with self.assertRaisesRegex(ValueError, "unexpected roster section versions"):
             prepare_rosters(base, self.folder / "mismatch", version="1.08")

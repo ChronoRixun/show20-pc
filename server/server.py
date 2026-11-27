@@ -20,7 +20,7 @@ from conquest import CONQUEST_ROUTES, MAP_WRITES, Conquest
 from cpu import CPU_ROUTES, CpuGames
 from dd import DD_ROUTES, PROFILE_NAME, SQUAD_WRITES, TEAM_WRITES, DDRequestError, LocalProfile, entry_reply, load_catalog
 from exchanges import EXCHANGE_ROUTES, Exchanges
-from moments import MOMENT_ROUTES, MOMENT_WRITE_ROUTES, Moments
+from moments import MOMENT_ROUTES, MOMENT_SCORE, MOMENT_WRITE_ROUTES, Moments
 from progression import PROGRESSION_ROUTES, Progression, profile_xp_fields
 from protocol import (
     ACCOUNT_ID, AUTH_CODE, CHUNK_HEADER, CIPHER_ID, FRAME_HEADER, HASH_ID, IDS, KEY_BITS,
@@ -126,6 +126,10 @@ STARTUP_RESPONSES = {
     "player.get_friend_list": "<response><Friends/></response>",
     # 0x837110 uses its local cache when players has no player rows.
     "player.batch_lookup": "<response><players/></response>",
+    # 0x807220 builds the challenge list from matching players/player rows.
+    "player.hotbar_lookup_for_challenge": "<response><players/></response>",
+    # dd_Events reads the over and rewards children before testing has_event.
+    "arena_events.view": '<response><events has_event="0"><over over="0"/><rewards/></events></response>',
     # 0x838f70 stores the response as DYNAMIC_PANELS. An empty tree gives no panels.
     "dynamic_tiles.view": "<response/>",
     # 0x7db480 and 0x7db580 iterate the games and images containers.
@@ -234,7 +238,7 @@ class LocalSession:
                 and datetime.datetime.now(datetime.timezone.utc) < self.expiry
                 and hmac.compare_digest(body, self.valid_ticket))
 
-    def service_reply(self, name, params, blobs, roster):
+    def service_reply(self, name, params, blobs, roster, *, new_score_request=False):
         if self.profile is not None:
             if self.showdown and name == SHOWDOWN_ENTER:
                 return envelope(showdown_catalogue(self.profile, self.log, art_108=self.art_108))
@@ -260,7 +264,7 @@ class LocalSession:
                 elif name in CPU_ROUTES:
                     inner = self.cpu.reply(name, query, blobs)
                 elif name in MOMENT_ROUTES:
-                    inner = self.moments.reply(name, query)
+                    inner = self.moments.reply(name, query, new_score_request=new_score_request)
                 elif name in PROGRESSION_ROUTES:
                     goals = self.moments.program_goals() if name == "program.view" else ()
                     inner = self.progression.reply(name, query, goals)
@@ -381,10 +385,14 @@ class LocalSession:
                                     label = "Moments" if mode == "moment" else "Conquest"
                                     raise DDRequestError(f"That {label} request ID was already used.")
                                 log(f"{mode}_transport_replay id={request_id} name={path}")
-                            else:
-                                reply = self.service_reply(path, params, blobs, roster) if registered else None
-                                if registered and mode and reply is not None:
+                            elif registered:
+                                # Distinct score IDs may carry identical totals for different attempts.
+                                reply = self.service_reply(path, params, blobs, roster,
+                                                           new_score_request=path == MOMENT_SCORE)
+                                if mode and reply is not None:
                                     mode_replays[request_id] = (body, reply)
+                            else:
+                                reply = None
                         except DDRequestError as error:
                             log(f"DECLINED {shown} id={request_id} {error}")
                             reply = envelope(status=1, message=str(error))

@@ -59,6 +59,83 @@ class MomentTests(unittest.TestCase):
         xp = self.request("universal_profile.update").find("universal_profile")
         return int(xp.get("xp"))
 
+    def test_legacy_browser_rows_include_every_required_attribute(self):
+        self.start()
+        group = self.request("singles_mission.view_groups", group_ids=str(GROUP)).find("SinglesMissionGroups/Group")
+        # The 01.00 cache reader walks past the attribute list if a key is missing.
+        self.assertLessEqual({
+            "id", "Description", "ddOnly", "name", "order", "textureLarge", "textureSmall",
+            "unlockCriteriaType", "unlockCriteriaInitialState", "unlockCriteriaDesc", "unlockCriteriaDetail",
+        }, group.attrib.keys())
+        self.assertEqual([group.get(key) for key in ("ddOnly", "order", "unlockCriteriaType", "unlockCriteriaInitialState")],
+                         ["False", "0", "0", "2"])
+        self.assertEqual(json.loads(group.get("unlockCriteriaDetail")), {})
+        row = self.request("singles_mission.view_sets", group_ids=str(GROUP)).find("SinglesMissionGroup/Set")
+        self.assertLessEqual({
+            "Id", "Name", "Description", "GroupId", "DdOnly", "RewardsItemNoSell", "RewardsItem", "RewardsItemQty",
+            "RewardsStubs", "RewardsXp", "RewardsTix", "Order", "NumGames", "UnlockCriteriaType",
+            "UnlockCriteriaInitialState", "UnlockCriteriaDesc", "UnlockCriteriaDetail", "TextureLarge", "TextureSmall",
+        }, row.attrib.keys())
+        self.assertEqual((row.get("GroupId"), row.get("Id"), row.get("NumGames")),
+                         (str(GROUP), str(SET), str(len(self.session.moments.moments))))
+        self.assertEqual([row.get(key) for key in ("DdOnly", "Order", "UnlockCriteriaType", "UnlockCriteriaInitialState")],
+                         ["False", "0", "0", "2"])
+        self.assertEqual(json.loads(row.get("UnlockCriteriaDetail")), {})
+
+    def test_group_and_set_progress_keep_first_selection_visible(self):
+        self.start()
+        # The guest can derive an empty set_ids string from its filtered view
+        # before the initial progress has been applied.
+        for route, path, selector, key, selected in (
+            ("view_group_progress", "SinglesGroupProgress/Group", "group_ids", "group_id", GROUP),
+            ("view_set_progress", "SinglesSetProgress/Set", "set_ids", "set_id", SET),
+        ):
+            for selection in ("", str(selected)):
+                with self.subTest(route=route, selection=selection):
+                    row = self.request(f"singles_mission.{route}", **{selector: selection}).find(path)
+                    self.assertIsNotNone(row)
+                    self.assertEqual(row.attrib, {key: str(selected), "state": "2", "repeats_completed": "0"})
+            self.assertIsNone(self.request(f"singles_mission.{route}", **{selector: "9999"}).find(path))
+
+    def test_mission_list_has_native_fields_and_reward_item(self):
+        card = next(iter(self.catalog.values()))[0]
+        self.catalog["1003011"] = (dict(card, id="1003011", bat_hand="2", throw_hand="1"), False)
+        self.start()
+        root = self.request("singles_mission.view_missions", set_ids=str(SET)).find("SinglesMissionSet")
+        self.assertEqual(root.get("set_id"), str(SET))
+        rows = root.findall("SinglesMission")
+        self.assertEqual(len(rows), 5)
+        self.assertEqual(rows[0].get("Id"), str(OPENER))
+        for row in rows:
+            self.assertLessEqual({
+                "Id", "GroupId", "SetsId", "StartDate", "EndDate", "Name", "Description", "Large_Texture",
+                "UnlockCriteriaDesc", "UnlockCriteriaDetail", "WinningCriteriaDetail", "LosingCriteriaDetail",
+                "WinningCriteriaType", "LosingCriteriaType", "PerGameOptions", "UnlockCriteriaInitialState",
+                "Order", "NumGames", "NumRepeats", "UnlockCriteriaType", "BuyInCostStubs", "BuyInCostTix",
+                "RewardsItem", "RewardsItemQty", "RewardsStubs", "RewardsXp", "RewardsTix", "Repeatable",
+                "Timed", "ShowBeforeStart", "RewardsItemNoSell", "UserJerseyTeamId", "OppJerseyTeamId",
+                "UserAbbreviation", "OppAbbreviation",
+            }, row.attrib.keys())
+            self.assertEqual((row.get("GroupId"), row.get("SetsId"), row.get("UnlockCriteriaInitialState")),
+                             (str(GROUP), str(SET), "2"))
+            self.assertEqual([row.get(key) for key in ("Repeatable", "Timed", "ShowBeforeStart", "RewardsItemNoSell")],
+                             ["True", "False", "True", "True"])
+            reward = row.find("item")
+            if row.get("RewardsItem") == "0":
+                self.assertIsNone(reward)
+            else:
+                self.assertIsNotNone(reward)
+                self.assertEqual(reward.get("id"), row.get("RewardsItem"))
+                self.assertEqual(reward.get("quantity"), row.get("RewardsItemQty"))
+                self.assertEqual([reward.get(key) for key in ("type_id", "rarity_id", "bat_hand", "throw_hand")],
+                                 ["0", "2", "2", "1"])
+        self.assertEqual(root.find("SinglesMission[@Id='61013']/item").get("id"), "1003011")
+        progress = self.request("singles_mission.view_progress", mission_ids="").findall("SinglesMissionProgress/Mission")
+        self.assertEqual([item.get("mission_id") for item in progress], [row.get("Id") for row in rows])
+        for item in progress:
+            self.assertEqual((item.get("state"), item.get("games_completed")), ("2", "0"))
+            self.assertEqual(json.loads(item.get("data")), {"winning_totals": [], "losing_totals": []})
+
     def test_browser_and_opening_situation(self):
         self.start()
         self.assertEqual(len(self.request("singles_mission.get_checksum").find("Checksum").get("value")), 64)
@@ -73,7 +150,7 @@ class MomentTests(unittest.TestCase):
         missions = self.request("singles_mission.view_missions", set_ids=str(SET))
         rows = missions.findall("SinglesMissionSet/SinglesMission")
         self.assertGreaterEqual(len(rows), 4)
-        self.assertTrue(all(e.get("Repeatable") == "true" and e.get("BuyInCostStubs") == "0" for e in rows))
+        self.assertTrue(all(e.get("Repeatable") == "True" and e.get("BuyInCostStubs") == "0" for e in rows))
         options = json.loads(rows[0].get("PerGameOptions"))["OptionsList"][0]
         self.assertEqual(options["GameplaySetupData"]["HittingDifficulty"], "0")
         target = options["StartingSituationData"]["situationId"]
@@ -135,8 +212,6 @@ class MomentTests(unittest.TestCase):
 
     def test_fail_retry_success_and_replay_after_restart(self):
         self.start()
-        with self.assertRaisesRegex(DDRequestError, "Launch"):
-            self.score(**score_payload())
         self.launch()
         fail = score_payload(won=False, value=0, lost=3)
         self.assertEqual(self.score(**fail).get("state"), "0")
@@ -161,11 +236,11 @@ class MomentTests(unittest.TestCase):
         self.assertEqual(self.score(**win).get("repeats_completed"), "2")
         self.assertEqual((self.profile.wallet["stubs"], self.xp()), (1200, 300))
 
-    def test_wrong_attempt_and_fabricated_criteria_leave_state_unchanged(self):
+    def test_unknown_mission_and_fabricated_criteria_leave_state_unchanged(self):
         self.start()
         self.launch()
         before = self.path.read_bytes()
-        for params in (score_payload(HOME_RUN), score_payload(value=0), dict(score_payload(), game_id="1")):
+        for params in (score_payload(999999), score_payload(value=0), dict(score_payload(), game_id="1")):
             with self.subTest(params=params), self.assertRaises(DDRequestError):
                 self.score(**params)
         self.assertEqual(self.path.read_bytes(), before)
@@ -174,6 +249,17 @@ class MomentTests(unittest.TestCase):
                 self.score(**score_payload())
         self.assertEqual(self.path.read_bytes(), before)
         self.assertEqual(self.score(**score_payload()).get("state"), "4")
+
+    def test_first_score_can_start_and_settle_without_roster(self):
+        self.start()
+        result = self.score(**score_payload(HOME_RUN))
+        self.assertEqual((result.get("state"), result.get("stubs_earned"), result.get("xp_earned")),
+                         ("4", "150", "200"))
+        self.assertEqual(self.profile.data["progression"]["stars"], 10)
+        saved = self.path.read_bytes()
+        self.start()
+        self.assertEqual(ET.tostring(self.score(**score_payload(HOME_RUN))), ET.tostring(result))
+        self.assertEqual(self.path.read_bytes(), saved)
 
     def test_retry_signal_and_duplicate_roster_share_the_same_attempt(self):
         self.start()
@@ -209,8 +295,10 @@ class MomentTests(unittest.TestCase):
             reward = result.find("SetRewardsAchieved").get("item")
             self.assertIn(reward, [row.get("id") for row in packs])
             self.start("all")
-            data = self.request("singles_mission.view_set_progress", set_ids=str(SET))
-            self.assertEqual(data.find("SinglesSetProgress/Set").get("repeats_completed"), str(cycle))
+            for route, path in (("view_group_progress", "SinglesGroupProgress/Group"),
+                                ("view_set_progress", "SinglesSetProgress/Set")):
+                row = self.request(f"singles_mission.{route}").find(path)
+                self.assertEqual((row.get("state"), row.get("repeats_completed")), ("4", str(cycle)))
         featured = self.request("program.view", program_id=10101).find("program")
         self.assertEqual(featured.get("tickets_earned"), "20")
         self.assertGreaterEqual(self.xp(), 1500)
