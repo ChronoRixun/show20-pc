@@ -4,7 +4,8 @@ import xml.etree.ElementTree as ET
 from collections import namedtuple
 
 from dd import face, home_panels, response
-from shop import PACK_TYPE, PRODUCTS, card_attributes, description, grant_pack
+from pack_types import BY_KEY
+from shop import PACK_TYPE, RANDOM, card_attributes, description, grant_pack
 
 
 XP_PATH = 10029
@@ -23,11 +24,35 @@ MISSIONS = (
 )
 
 Tier = namedtuple("Tier", "threshold kind value")
+
+
+def level_xp(level):
+    """Cumulative XP for a Bronze level at XP_PER_LEVEL a level (level 1 starts at 0)."""
+    return (level - 1) * XP_PER_LEVEL
+
+
+# Stand-in XP Reward Path, editable. Pack values are shop product keys. The first three
+# thresholds are the original short path; their saved claims stay valid.
+XP_LADDER = (
+    (4, "stubs", 250), (5, "pack", "show"), (6, "card", "1003011"),
+    (8, "stubs", 1000), (10, "pack", "xp-silver"), (12, "pack", "ballin"),
+    (15, "stubs", 2500), (18, "pack", "box-5"), (20, "pack", "xp-gold"),
+    (25, "stubs", 5000), (30, "pack", "headliners-choice"), (35, "pack", "box-10"),
+    (40, "pack", "xp-diamond-live"), (45, "stubs", 10000), (50, "pack", "flashbacks"),
+    (60, "pack", "xp-high-live"), (70, "stubs", 15000), (80, "pack", "xp-high"),
+    (90, "pack", "box-20"), (100, "pack", "xp-endgame"),
+)
+# After the last tier, every REPEAT_STEP XP pays the next reward in this rotation, forever.
+REPEAT_STEP = 5000
+REPEAT_REWARDS = (("pack", "box-5"), ("stubs", 5000), ("pack", "xp-reward"))
+REPEATS_PER_RESULT = 20  # bound one transaction; any remainder pays on the next result
+
 TIERS = {
-    XP_PATH: (Tier(1500, "stubs", 250), Tier(2000, "pack", 0), Tier(2500, "card", "1003011")),
-    FIRST_INNING: (Tier(100, "pack", 0), Tier(150, "card", "1001085"),
-                   Tier(200, "pack", 1), Tier(300, "card", "486221200")),
+    XP_PATH: tuple(Tier(level_xp(level), kind, value) for level, kind, value in XP_LADDER),
+    FIRST_INNING: (Tier(100, "pack", "show"), Tier(150, "card", "1001085"),
+                   Tier(200, "pack", "ballin"), Tier(300, "card", "486221200")),
 }
+REPEAT_START = TIERS[XP_PATH][-1].threshold
 TITLES = {
     XP_PATH: ("XP Reward Path", "Earn XP in Diamond Dynasty Play vs. CPU.", "ANN_XPREWARDPATH"),
     FIRST_INNING: ("1st Inning Program", "Finish CPU games and complete missions to earn Program Stars.", "PRO_1STINN"),
@@ -83,9 +108,21 @@ class Progression:
     def prize(self, tier):
         if tier.kind == "card" and tier.value not in self.profile.catalog:
             return "stubs", 250
-        if tier.kind == "pack" and not self.shop.available(PRODUCTS[tier.value]):
+        if tier.kind == "pack" and not self.shop.available(BY_KEY[tier.value]):
             return "stubs", 250
         return tier.kind, tier.value
+
+    def repeats(self, state=None):
+        """Repeatable XP tiers paid so far and earned by the current XP total."""
+        data = self.profile.data if state is None else state
+        xp = data.get("cpu", {}).get("xp", 0)
+        earned = max(0, xp - REPEAT_START) // REPEAT_STEP
+        return data.get("progression", {}).get("xp_repeats", 0), earned
+
+    @staticmethod
+    def repeat_tier(index):
+        kind, value = REPEAT_REWARDS[index % len(REPEAT_REWARDS)]
+        return Tier(REPEAT_START + (index + 1) * REPEAT_STEP, kind, value)
 
     def reward_attrs(self, kind, value, *, quantity=1, pack_instance=0, preview=False):
         if kind == "card":
@@ -97,7 +134,7 @@ class Progression:
                 return fields
             return face(card, name=name, type_id=0, quantity=quantity, no_sell=1)
         if kind == "pack":
-            pack = PRODUCTS[value]
+            pack = BY_KEY[value]
             fields = attrs(id=pack_instance, item_id=pack_instance, type_id=PACK_TYPE, quantity=quantity, no_sell=1,
                            name=pack["name"], texture_name=self.shop.pack_texture(pack), rank=0, rarity_id=0,
                            odds_valid=0, anim_index=0, item_draft_pack_id=0)
@@ -143,6 +180,12 @@ class Progression:
                 if points >= tier.threshold and key not in claims:
                     receipts.append(self.grant(state, program_id, tier))
                     claims.append(key)
+        paid, earned = self.repeats(state)
+        for index in range(paid, min(earned, paid + REPEATS_PER_RESULT)):
+            receipt = self.grant(state, XP_PATH, self.repeat_tier(index))
+            receipt["repeat"] = index + 1
+            receipts.append(receipt)
+            progression["xp_repeats"] = index + 1
         return xp, receipts
 
     def grant(self, state, program_id, tier):
@@ -153,7 +196,14 @@ class Progression:
             receipt["amount"] = min(value, WALLET_LIMIT - wallet["stubs"])
             wallet["stubs"] += receipt["amount"]
         elif kind == "pack":
-            receipt["item"] = grant_pack(state, PRODUCTS[value])
+            pack = BY_KEY[value]
+            if "children" in pack:
+                # A box arrives as its separate packs, as it does when bought from the shop.
+                items = [grant_pack(state, RANDOM.choice(self.shop.child_candidates(child)))
+                         for child in pack["children"]]
+                receipt.update(item=items[0], amount=len(items))
+            else:
+                receipt["item"] = grant_pack(state, pack)
         else:
             inventory = state["inventory"]
             inventory[value] = inventory.get(value, 0) + 1
@@ -167,7 +217,8 @@ class Progression:
 
     def log_tiers(self, key, receipts):
         for reward in receipts:
-            name = "xp_tier" if reward["program"] == XP_PATH else "program_tier"
+            name = ("xp_repeat" if "repeat" in reward else
+                    "xp_tier" if reward["program"] == XP_PATH else "program_tier")
             item = reward.get("item", reward["value"] if reward["kind"] == "card" else "-")
             self.log(f"[show20] {name} uuid={key} program={reward['program']} threshold={reward['threshold']} "
                      f"reward={reward['kind']} amount={reward['amount']} item={item}")
@@ -195,31 +246,37 @@ class Progression:
             return self.profile.data.get("cpu", {}).get("xp", 0)
         return self.state.get("stars", 0)
 
+    def maximum(self, program_id):
+        if program_id == XP_PATH and self.points(program_id) >= REPEAT_START:
+            return self.repeat_tier(self.repeats()[0]).threshold
+        return TIERS[program_id][-1].threshold
+
     def program_fields(self, program_id):
         name, desc, texture = TITLES[program_id]
         tile = "COLLECT_1STINNING" if self.art_108 and program_id == FIRST_INNING else texture
         points = self.points(program_id)
-        maximum = TIERS[program_id][-1].threshold
+        maximum = self.maximum(program_id)
         return attrs(id=program_id, name=name, name_short=name, subtitle=desc, description=desc,
                      texture_name=tile, texture_name_bkg=texture, current_stage=0, remaining_time=0,
                      tickets_earned=min(points, maximum), max_program_tickets=maximum,
                      total_program_tickets=maximum, percent_complete=100 * min(points, maximum) // maximum,
-                     is_complete=int(points >= maximum), ui_type=0, is_xp=int(program_id == XP_PATH),
+                     is_complete=int(program_id != XP_PATH and points >= maximum), ui_type=0,
+                     is_xp=int(program_id == XP_PATH),
                      is_prestige=0, has_unlimited_reward="False", just_completed_program="False")
 
     def program_view(self, program_id, moment_goals=()):
         program = ET.Element("program", self.program_fields(program_id))
         points = self.points(program_id)
-        maximum = TIERS[program_id][-1].threshold
+        maximum = self.maximum(program_id)
         stage = node(node(program, "stages"), "stage", stage=0, is_unlocked=1, name=program.get("name"),
                      current_tickets=min(points, maximum), max_tickets=maximum)
         if program_id == XP_PATH:
             program.set("xp_earned", str(points))
             program.set("level_prog", profile_xp_fields(points)["level_prog"])
-            goals = node(stage, "goals", id=1, type=10, is_group=0, is_complete=int(points >= maximum), type_tab=0,
+            goals = node(stage, "goals", id=1, type=10, is_group=0, is_complete=0, type_tab=0,
                          name="Earn XP", description="Finish games and complete missions.", tickets=0, mode_name="")
             goal = node(goals, "goal", id=1, type=10, name="Earn XP", description=goals.get("description"),
-                        progress_current=min(points, maximum), progress_max=maximum, is_complete=int(points >= maximum),
+                        progress_current=min(points, maximum), progress_max=maximum, is_complete=0,
                         tickets=0, type_tab=0, stat="XP", mission_criteria_id=0, preview_count=0)
             node(goal, "items")
         else:
@@ -235,12 +292,17 @@ class Progression:
 
         rewards = node(program, "rewards")
         claims = self.state.get("claimed", ())
-        for index, tier in enumerate(TIERS[program_id], 1):
+        tiers = [(tier, int(tier_key(program_id, tier) in claims)) for tier in TIERS[program_id]]
+        if program_id == XP_PATH:
+            # The repeatable last row always shows the next unpaid repeat.
+            tiers.append((self.repeat_tier(self.repeats()[0]), 0))
+        for index, (tier, unlocked) in enumerate(tiers, 1):
             kind, value = self.prize(tier)
-            unlocked = int(tier_key(program_id, tier) in claims)
             item_attrs = self.reward_attrs(kind, value, preview=True)
             level = 1 + tier.threshold // XP_PER_LEVEL if program_id == XP_PATH else index
-            row = node(rewards, "reward", id=item_attrs["id"], level=level, name=item_attrs["name"],
+            repeat = program_id == XP_PATH and tier.threshold > REPEAT_START
+            label = f"Repeatable every {REPEAT_STEP:,} XP: {item_attrs['name']}" if repeat else item_attrs["name"]
+            row = node(rewards, "reward", id=item_attrs["id"], level=level, name=label,
                        type_id=item_attrs["type_id"], tickets_required=tier.threshold, cur_val=min(points, maximum),
                        is_claimed=unlocked, status_index=unlocked, display_index=2 if kind == "stubs" else 1,
                        label_index=2 if kind == "stubs" else 1, start_of_stage=0, is_featured=0, no_sell=1)
@@ -286,8 +348,9 @@ class Progression:
                 return response()
             event = "xp_path" if program_id == XP_PATH else "program_view"
             unit = "xp" if program_id == XP_PATH else "stars"
+            repeats = f" repeats={self.repeats()[0]}" if program_id == XP_PATH else ""
             self.log(f"[show20] {event} program={program_id} {unit}={self.points(program_id)} "
-                     f"tiers={len(TIERS[program_id])}")
+                     f"tiers={len(TIERS[program_id])}{repeats}")
             return self.program_view(program_id, moment_goals)
         if name == "mission.view_groups":
             groups = ET.Element("mission_groups")

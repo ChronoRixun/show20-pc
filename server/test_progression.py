@@ -1,3 +1,4 @@
+import copy
 import json
 import unittest
 import uuid
@@ -8,6 +9,7 @@ from unittest.mock import patch
 from cards import DISC_ITEM_OFFSET
 from cpu import decode_result
 from dd import TEAM_ID, LocalProfile, load_catalog
+from progression import REPEAT_START, REPEAT_STEP, XP_LADDER
 from server import LocalSession
 from test_cpu import catalogue, game_data
 
@@ -58,10 +60,14 @@ class ProgressionTests(unittest.TestCase):
         path = self.request("program.view", program_id=10029).find("program")
         self.assertEqual((path.get("current_stage"), path.get("tickets_earned")), ("0", "0"))
         rewards = path.findall("rewards/reward")
-        self.assertEqual([row.get("tickets_required") for row in rewards], ["1500", "2000", "2500"])
-        self.assertEqual([row.get("type_id") for row in rewards], ["-1", "4", "0"])
-        self.assertEqual([row.get("display_index") for row in rewards], ["2", "1", "1"])
+        ladder = [str((level - 1) * 500) for level, _, _ in XP_LADDER] + [str(REPEAT_START + REPEAT_STEP)]
+        self.assertEqual([row.get("tickets_required") for row in rewards], ladder)
+        self.assertEqual(ladder[:3] + ladder[-2:], ["1500", "2000", "2500", "49500", "54500"])
+        self.assertEqual([row.get("type_id") for row in rewards[:3]], ["-1", "4", "0"])
+        self.assertEqual([row.get("display_index") for row in rewards[:3]], ["2", "1", "1"])
         self.assertTrue(all(row.find("item") is not None for row in rewards))
+        self.assertEqual(rewards[-1].get("name"), "Repeatable every 5,000 XP: The Show 5-Pack Box")
+        self.assertEqual((path.get("max_program_tickets"), path.get("is_complete")), ("49500", "0"))
         featured = self.request("program.view", program_id=panel.get("id")).find("program")
         stage = featured.find("stages/stage")
         self.assertEqual((stage.get("current_tickets"), stage.get("max_tickets")), ("0", "300"))
@@ -101,7 +107,7 @@ class ProgressionTests(unittest.TestCase):
         self.open()
         self.request("mlb_game.create", blob=payload)
         rewards = self.request("program.view", program_id=10029).findall("program/rewards/reward")
-        self.assertEqual([row.get("is_claimed") for row in rewards], ["1"] * 3)
+        self.assertEqual([row.get("is_claimed") for row in rewards], ["1"] * 3 + ["0"] * (len(rewards) - 3))
         self.request("mlb_game.view_post_game", uuid=identifier)
         self.assertEqual(self.path.read_bytes(), snapshot)
         self.assertEqual(len(self.request("inventory.view_packs").findall("items/item")), 1)
@@ -125,7 +131,9 @@ class ProgressionTests(unittest.TestCase):
                          ["1", "1", "0", "0"])
         self.assertEqual(self.profile.data["inventory"]["1003011"], 2)
         self.assertEqual(self.profile.data["inventory"]["1001085"], 2)
-        self.assertEqual(len(self.request("inventory.view_packs").findall("items/item")), 2)
+        packs = [row.get("name") for row in self.request("inventory.view_packs").findall("items/item")]
+        # The Show Pack (XP 2,000), XP Silver (4,500), First Inning's pack (100 stars), five packs from the 8,500 box.
+        self.assertEqual(sorted(packs), sorted(["The Show Pack"] * 7 + ["XP Silver Player Choice"]))
         self.assertEqual(self.profile_xp(), 8500)
 
     def test_quit_and_failed_save_leave_awards_unpaid(self):
@@ -178,7 +186,7 @@ class ProgressionTests(unittest.TestCase):
                 self.catalog = load_catalog(path)
                 self.open()
                 track = self.request("program.view", program_id=10029).find("program")
-                stubs, pack, card = track.findall("rewards/reward")
+                stubs, pack, card = track.findall("rewards/reward")[:3]
                 self.assertEqual([row.get("display_index") for row in (stubs, pack, card)], ["2", "1", "1"])
                 self.assertEqual(stubs.find("extras/extra").get("amount"), "250")
                 pack = pack.find("item")
@@ -195,12 +203,52 @@ class ProgressionTests(unittest.TestCase):
         del self.catalog["1003011"]
         self.open()
         self.request("arena_team.create", name="Tester")
-        card_tier = self.request("program.view", program_id=10029).findall("program/rewards/reward")[-1]
+        card_tier = self.request("program.view", program_id=10029).findall("program/rewards/reward")[2]
         self.assertEqual(card_tier.find("item").get("name"), "Stubs")
         self.assertEqual(card_tier.find("extras/extra").get("amount"), "250")
         self.matches(game_data(str(uuid.uuid4()), hits=20, home_runs=3, strikeouts=6))
         self.assertEqual(self.profile.wallet["stubs"], 1700)
         self.assertNotIn("1003011", self.profile.data["inventory"])
+
+    def test_last_tier_repeats_every_step_without_end_or_double_pay(self):
+        self.open()
+        # The small fixture catalogue cannot fill choice packs; the real catalogues can.
+        self.enterContext(patch.object(self.session.shop, "available", return_value=True))
+        self.request("arena_team.create", name="Tester")
+        state = self.profile.data
+        state["cpu"] = {"xp": REPEAT_START - 1}
+        state["progression"] = {"claimed": [f"10029:{(level - 1) * 500}" for level, _, _ in XP_LADDER[:-1]]}
+        self.profile.save(state)
+        stubs = self.profile.wallet["stubs"]
+        packs = len(self.request("inventory.view_packs").findall("items/item"))
+        # 1 XP finishes the ladder; 3 * REPEAT_STEP more pays three repeats in rotation.
+        with self.subTest("capstone"):
+            self.profile.save(self.with_award(1))
+            self.assertEqual(self.profile.data["progression"].get("xp_repeats", 0), 0)
+        self.profile.save(self.with_award(3 * REPEAT_STEP))
+        self.assertEqual(self.profile.data["progression"]["xp_repeats"], 3)
+        self.assertEqual(self.profile.wallet["stubs"], stubs + 5000)
+        names = [row.get("name") for row in self.request("inventory.view_packs").findall("items/item")]
+        self.assertEqual(len(names), packs + 1 + 5 + 1)  # Endgame choice, a 5-pack box, an XP Reward Choice
+        self.assertIn("XP Endgame Choice", names)
+        self.assertIn("XP Reward Choice", names)
+        self.assertEqual(sum(1 for line in self.logs if "xp_repeat " in line), 3)
+        path = self.request("program.view", program_id=10029).find("program")
+        last = path.findall("rewards/reward")[-1]
+        nxt = str(REPEAT_START + 4 * REPEAT_STEP)
+        self.assertEqual((last.get("tickets_required"), last.get("is_claimed")), (nxt, "0"))
+        self.assertEqual(last.get("name"), "Repeatable every 5,000 XP: The Show 5-Pack Box")
+        self.assertEqual((path.get("max_program_tickets"), path.get("is_complete")), (nxt, "0"))
+        # Re-settling with no new XP pays nothing more.
+        self.profile.save(self.with_award(0))
+        self.assertEqual(self.profile.data["progression"]["xp_repeats"], 3)
+        self.assertEqual(self.profile.wallet["stubs"], stubs + 5000)
+
+    def with_award(self, xp):
+        state = copy.deepcopy(self.profile.data)
+        _, receipts = self.session.progression.award_progress(state, xp)
+        self.session.progression.log_tiers("test", receipts)
+        return state
 
 
 if __name__ == "__main__":
