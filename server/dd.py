@@ -8,8 +8,10 @@ import re
 import uuid
 import xml.etree.ElementTree as ET
 from collections import defaultdict
+from dataclasses import dataclass
 
 from cards import GROUP_SIZES, HANDS, POSITIONS, RATINGS, pick_squad
+from collection_content import CLUB_REWARDS, DIVISIONS, LEAGUE_REWARDS, MLB_REWARD
 
 TEAM_ID = 10001
 NO_DH_GROUP_SIZES = dict(GROUP_SIZES, lineup=8, bench=5)
@@ -390,15 +392,20 @@ def average_rating(cards, *fields):
 
 
 def lineup_response(profile):
-    attrs = {"id": "0", "name": profile.data["squad_name"], "is_dd": "1",
-             "has_dh": str(int(profile.has_dh)),
+    groups = {group: list(profile.lineup_cards(group)) for group in GROUP_SIZES}
+    return response(lineup_element(groups, profile.data["squad_name"], profile.has_dh))
+
+
+def lineup_element(groups, name, has_dh):
+    attrs = {"id": "0", "name": name, "is_dd": "1",
+             "has_dh": str(int(has_dh)),
              "draft_state": "0", "wins": "0", "losses": "0"}
     lineup = ET.Element("arena_lineups", attrs)
     stats = ET.SubElement(lineup, "stats")
     players = []
     for group in GROUP_SIZES:
         group_node = ET.SubElement(lineup, group)
-        for card, position, order in profile.lineup_cards(group):
+        for card, position, order in groups[group]:
             ET.SubElement(group_node, "position", squad_face(card, position, order, group))
             players.append(card)
     hitters = [card for card in players if card["position"] != "0"]
@@ -410,7 +417,7 @@ def lineup_response(profile):
         "spd": str(average_rating(hitters, "speed")), "def": str(average_rating(hitters, "fielding_ability")),
         "pit": str(average_rating(pitchers, "rank")),
     })
-    return response(lineup)
+    return lineup
 
 
 def home_panels(profile, program=None):
@@ -527,47 +534,143 @@ def inventory_collection(profile, params):
     return response(items, filters)
 
 
-def collections(profile, name, params):
+@dataclass(frozen=True)
+class LiveCollection:
+    name: str
+    texture: str
+    members: tuple[str, ...]
+    reward: tuple[str, int, str]
+    children: tuple[int, ...] = ()
+
+
+LIVE_ART = "COLLECT_LIVESERIES"
+
+
+def live_collections(catalog):
     clubs = defaultdict(list)
     seen = set()
     # The catalogue lists disc rows first. A verified archived Live row can fill a missing MLB slot.
-    for card, _ in profile.catalog.values():
+    for card, _ in catalog.values():
         club, pid = int(card["team_id"]), card["roster_player_id"]
-        if card.get("series") == "Live" and club < 30 and pid not in seen:
+        if card.get("series") == "Live" and 0 <= club < 30 and pid not in seen:
             clubs[club].append(card)
             seen.add(pid)
-    inventory = profile.data["inventory"]
+    entries = {}
+    for club, cards in sorted(clubs.items()):
+        entries[101 + club] = LiveCollection(
+            cards[0].get("team_name", ""), cards[0].get("collection_texture", LIVE_ART),
+            tuple(card["id"] for card in ordered_cards(cards)), CLUB_REWARDS[club])
+
+    def add(cid, title, children, reward):
+        if all(child in entries and entries[child].reward[2] in catalog for child in children):
+            members = tuple(entries[child].reward[2] for child in children)
+            entries[cid] = LiveCollection(title, LIVE_ART, members, reward, children)
+
+    # INFERRED local IDs and texture for division, league and MLB tiles.
+    for cid, (title, club_ids, reward) in enumerate(DIVISIONS, 131):
+        add(cid, title, tuple(101 + club for club in club_ids), reward)
+    for index, (title, reward) in enumerate(LEAGUE_REWARDS):
+        add(137 + index, title, tuple(range(131 + 3 * index, 134 + 3 * index)), reward)
+    add(139, "MLB", (137, 138), MLB_REWARD)
+    return entries
+
+
+def collection_quantities(entry, state):
+    inventory = state["inventory"]
+    if not entry.children:
+        return {item: inventory.get(item, 0) for item in entry.members}
+    saved = state.get("collections", {})
+    return {item: inventory.get(item, 0) if saved.get(str(child), {}).get("receipt") else 0
+            for item, child in zip(entry.members, entry.children)}
+
+
+def collection_detail(profile, cid, entry, state, gained=""):
+    saved = state.get("collections", {}).get(str(cid), {})
+    locked = set(saved.get("locked", ()))
+    title = entry.name if entry else ""
+    result = ET.Element("collection", id=str(cid) if entry else "0", name=title,
+                        description=f"Live Series {title}. Local catalogue membership." if entry else "",
+                        is_complete=str(bool(saved.get("receipt"))).lower(), gained_item_ids=gained)
+    items = ET.SubElement(result, "items")
+    quantities = collection_quantities(entry, state) if entry else {}
+    for item, quantity in quantities.items():
+        # INFERRED Show 23 stand-in: 0 unlocked, 1 locked, 2 selected by the client.
+        card = profile.catalog[item][0]
+        ET.SubElement(items, "item", face(card, quantity=quantity, collection_index=int(item in locked),
+                                        type_id=0, slot_type_id=0, sub_category_id=0, seq_level=0,
+                                        no_sell=int(item in locked), short_description="Player card"))
+    rewards = ET.SubElement(result, "rewards", progress_current=str(len(locked & quantities.keys())),
+                            progress_max=str(max(1, len(quantities))), owned_current=str(sum(q > 0 for q in quantities.values())))
+    if entry:
+        name, rating, reward_id = entry.reward
+        card = profile.catalog.get(reward_id)
+        if card:
+            row = ET.SubElement(rewards, "reward", item_id=reward_id, qty_required="0", xp="0", stubs="0",
+                                has_collected=str(bool(saved.get("receipt"))).lower())
+            label = name if int(card[0]["rank"]) == rating else f"{name} (local edition)"
+            ET.SubElement(row, "item", face(card[0], name=label, quantity=1, type_id=0, no_sell=1,
+                                            short_description=label))
+    return response(result)
+
+
+def advance_collection(profile, cid, entry, params):
+    if entry is None:
+        raise DDRequestError("That local collection is unavailable.")
+    raw = params.get("item_ids")
+    if not isinstance(raw, str) or len(raw) > 11 * len(entry.members):
+        raise DDRequestError("Select eligible local cards to collect.")
+    selected = set(raw.split(","))
+    prior = profile.data.get("collections", {}).get(str(cid), {})
+    eligible = collection_quantities(entry, profile.data)
+    if any(not eligible.get(item, 0) for item in selected):
+        raise DDRequestError("Every selected card must be owned and eligible.")
+    locked = set(prior.get("locked", ()))
+    if selected <= locked:
+        return collection_detail(profile, cid, entry, profile.data)
+
+    state = copy.deepcopy(profile.data)
+    saved = state.setdefault("collections", {}).setdefault(str(cid), {})
+    locked.update(selected)
+    saved["locked"] = sorted(locked, key=int)
+    gained = ""
+    if not saved.get("receipt") and locked.issuperset(entry.members):
+        reward_id = entry.reward[2]
+        if reward_id not in profile.catalog:
+            raise DDRequestError("The reward for that local collection is unavailable.")
+        inventory = state["inventory"]
+        inventory[reward_id] = inventory.get(reward_id, 0) + 1
+        saved["receipt"] = {"item": reward_id, "quantity": 1}
+        gained = reward_id
+    reply = collection_detail(profile, cid, entry, state, gained)
+    profile.save(state)
+    return reply
+
+
+def collections(profile, name, params):
+    entries = live_collections(profile.catalog)
+    state = profile.data
     if name == "collection.view_groups":
         groups = ET.Element("collection_groups")
-        if clubs:
-            ET.SubElement(groups, "collection_group", id="1", name="Live Series", texture_name="COLLECT_LIVESERIES")
+        if entries:
+            ET.SubElement(groups, "collection_group", id="1", name="Live Series", texture_name=LIVE_ART)
         return response(groups)
     if name == "collection.view_collections":
         items = ET.Element("collections")
         if str(params.get("collection_group_id", 1)) == "1":
-            for club, cards in sorted(clubs.items()):
-                title = cards[0].get("team_name", "")
-                owned = sum(card["id"] in inventory for card in cards)
-                ET.SubElement(items, "collection", id=str(101 + club), name=title,
-                              is_complete="true" if owned == len(cards) else "false",
-                              progress_current=str(owned), progress_max=str(len(cards)),
-                              texture_name=cards[0].get("collection_texture", "COLLECT_LIVESERIES"))
+            for cid, entry in entries.items():
+                saved = state.get("collections", {}).get(str(cid), {})
+                locked = len(set(saved.get("locked", ())).intersection(entry.members))
+                owned = sum(q > 0 for q in collection_quantities(entry, state).values())
+                ET.SubElement(items, "collection", id=str(cid), name=entry.name,
+                              is_complete=str(bool(saved.get("receipt"))).lower(),
+                              progress_current=str(locked), progress_max=str(len(entry.members)),
+                              owned_current=str(owned), texture_name=entry.texture)
         return response(items)
-    club = request_number(params, "collection_id", 0, 130) - 101
-    cards = ordered_cards(clubs[club])
-    title = cards[0].get("team_name", "") if cards else ""
-    result = ET.Element("collection", id=str(101 + club) if cards else "0", name=title,
-                        description=f"Live Series {title}" if cards else "")
-    items = ET.SubElement(result, "items")
-    owned = 0
-    for card in cards:
-        quantity = inventory.get(card["id"], 0)
-        collected = int(quantity > 0)
-        owned += collected
-        ET.SubElement(items, "item", face(card, quantity=quantity, collection_index=collected, type_id=0,
-                                        slot_type_id=0, sub_category_id=0, seq_level=0, short_description="Player card"))
-    ET.SubElement(result, "rewards", progress_current=str(owned), progress_max=str(max(1, len(cards))))
-    return response(result)
+    cid = request_number(params, "collection_id", 0, 139)
+    entry = entries.get(cid)
+    if name == "collection.advance":
+        return advance_collection(profile, cid, entry, params)
+    return collection_detail(profile, cid, entry, state)
 
 
 # The outer status and response are supplied by the listener.
@@ -615,11 +718,11 @@ TEAM_WRITES = {
 LINEUP_READS = {"arena_squad.view_lineup", "arena_squad.generate_lineup", "arena_squad.change"}
 SQUAD_WRITES = {"arena_squad.assign_player", "arena_squad.swap_player", "arena_squad.swap_position",
                 "arena_squad.rename"}
-COLLECTION_ROUTES = {"collection.view_groups", "collection.view_collections", "collection.view"}
+COLLECTION_ROUTES = {"collection.view_groups", "collection.view_collections", "collection.view", "collection.advance"}
 CONTENT_ACTIONS = {
     "arena_squad.creation_pick_a_card", "arena_squad.delete", "arena_squad.dupe",
     "arena_tutorial.debug.advance", "arena_tutorial.debug.complete", "arena_tutorial.debug.reset",
-    "collection.advance", "mission.advance",
+    "mission.advance",
     "mission.discard", "mlb_master.debug_operation",
     "singles_mission.reset_mission",
 }

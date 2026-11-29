@@ -244,8 +244,9 @@ REWARD_CHOICES = (
     ("xp-diamond-live", "XP Diamond Live Series Choice", "CPACK_XP_DIAMONDLIVESERIES", 4800, 4, LIVE),
     ("xp-high-live", "XP High Diamond Live Series Choice", "CPACK_XP_HIGHDIAMONDLIVESERIES", 5900, 4,
      dict(LIVE, minimum=90)),
+    # CONFIRMED Level 80 names (content-extract.md §2). The local catalogue supplies the available editions.
     ("xp-high", "XP Level 80 High Diamond Choice", "CPACK_XP_HIGHDIAMOND", 7000, 4,
-     named("Hal Newhouser|Corey Kluber|Rollie Fingers|Willie McCovey|Reggie Jackson", non_live=True, minimum=90)),
+     named("Hal Newhouser|Corey Kluber|Rollie Fingers|Willie McCovey|Rickey Henderson", non_live=True, minimum=90)),
     ("xp-nostalgia", "XP Nostalgia Choice", "CPACK_XP_NOSTALGIA", 5500, 4, special_diamonds(88)),
     ("xp-endgame", "XP Endgame Choice", "CPACK_XP_NOSTALGIA_ENDGAME", 8500, 4, special_diamonds(98)),
     ("xp-starter", "XP Program Starter Choice", "CPACK_XP_PROGRAMSTARTER", 1900, 4, special_diamonds(85, 89)),
@@ -304,6 +305,16 @@ for code, name, art, rank in (
 BY_KEY = {product["key"]: product for product in PRODUCTS}
 if len(BY_KEY) != len(PRODUCTS):
     raise ValueError("Duplicate pack product key.")
+
+# CONFIRMED choose two from the six named August 17–23 players (content-extract.md §3).
+# INFERRED catalogue fallback stays within Topps Now editions. This is earned only.
+AUGUST_TOPPS_REWARD = choice(
+    "topps-august-17-23", "August 17–23 Topps Now Choice Pack", "CPACK_DIAMOND", 0, 6,
+    [tier(100, named("Lucas Giolito|Jose Abreu|Kenta Maeda|Trent Grisham|Dansby Swanson|Triston McKenzie",
+                     series=["Topps Now"]), {"series": ["Topps Now"]})],
+    picks=2, detail="Choose two Topps Now cards. The local pool fills missing weekly editions from the same series.",
+)
+BY_KEY[AUGUST_TOPPS_REWARD["key"]] = AUGUST_TOPPS_REWARD
 
 PACK_ART_108 = {
     **{f"headliners-{number}": f"PACK_SET{number}" for number in range(2, 26)},

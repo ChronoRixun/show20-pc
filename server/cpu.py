@@ -14,7 +14,7 @@ from dd import (
     DDRequestError, NO_DH_GROUP_SIZES, TEAM_ID, average_rating, bounded_int, card_team, face, request_number,
     response, team_response,
 )
-from progression import WALLET_LIMIT
+from progression import GRANDERSON_CPU_GOAL, GRANDERSON_CPU_POINTS, GRANDERSON_PROGRAM, WALLET_LIMIT
 from protocol import ACCOUNT_ID, PROFILE, Reader, WireError
 
 
@@ -167,13 +167,15 @@ def arena_roster(groups):
 
 
 class CpuGames:
-    def __init__(self, profile, log, progression, *, uniform="boston", innings=None, version="1.00"):
+    def __init__(self, profile, log, progression, *, uniform="boston", innings=None, difficulty=None, version="1.00"):
         self.profile = profile
         self.version = version
         self.log = log
         self.progression = progression
         self.uniform = uniform
         self.innings = innings
+        self.difficulty = difficulty
+        self.preset_served = False
         stock = defaultdict(list)
         for card, _ in profile.catalog.values():
             club = int(card["team_id"])
@@ -289,6 +291,10 @@ class CpuGames:
             state = copy.deepcopy(self.profile.data)
             game = self.pending(state)
             game["teams"] = teams
+            if self.difficulty and self.preset_served:
+                game["difficulty"] = self.difficulty
+            else:
+                game.pop("difficulty", None)
             self.profile.save(state)
             self.log(f"[show20] cpu_loading id={game['id']} home={teams['home']} away={teams['away']} cards={len(cards)}")
         uniforms = ET.Element("uniforms")
@@ -327,6 +333,12 @@ class CpuGames:
         state = copy.deepcopy(self.profile.data)
         game = self.pending(state)
         record = self.record_match(state, result, mine, rival, club, game["id"])
+        # INFERRED local verification: native requests do not transmit the
+        # selected difficulty in the known fields. Credit the preset only.
+        if (result["sub_mode"] == 3 and record["finished"] and result["totals"][mine]["runs"] >
+                result["totals"][rival]["runs"] and club == 2 and game.get("difficulty") == "All-Star"):
+            record["tier_rewards"].extend(self.progression.award_player_program(
+                state, GRANDERSON_PROGRAM, GRANDERSON_CPU_GOAL, GRANDERSON_CPU_POINTS))
         cpu = state["cpu"]
         cpu.setdefault("games", {})[key] = record
         cpu["last"] = key
@@ -424,10 +436,14 @@ class CpuGames:
         if name == "arena_squad.get_loading_screen":
             return self.loading(params)
         if name == "game_option.view":
-            if self.innings is None or params.get("game_type") != "ARENA":
+            if (self.innings is None and self.difficulty is None) or params.get("game_type") != "ARENA":
                 return response()
-            options = ET.Element("game_options", SHORT_GAME_OPTIONS, innings=str(self.innings))
-            self.log(f"[show20] cpu_game_options game_type=ARENA innings={self.innings}")
+            innings = self.innings or 9
+            options = ET.Element("game_options", SHORT_GAME_OPTIONS, innings=str(innings))
+            if self.difficulty:
+                options.attrib.update(hitting_difficulty=self.difficulty, pitching_difficulty=self.difficulty)
+                self.preset_served = True
+            self.log(f"[show20] cpu_game_options game_type=ARENA innings={innings}")
             return response(options)
         if name == "player.set_player_settings":
             return response()

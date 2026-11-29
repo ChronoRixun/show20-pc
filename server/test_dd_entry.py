@@ -3,11 +3,20 @@ import unittest
 import uuid
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from unittest.mock import patch
 
 from cards import GROUP_SIZES
 from dd import DDRequestError, LocalProfile, load_catalog
 from server import LocalSession
 
+
+
+def installed_catalogue(test, name):
+    """A catalogue built from the player's own game files; a fresh checkout has none, so skip."""
+    path = Path(__file__).with_name(name)
+    if not path.is_file():
+        test.skipTest(f"{name} has not been built from the game files")
+    return load_catalog(path)
 
 class DDEntryTests(unittest.TestCase):
     def setUp(self):
@@ -228,17 +237,67 @@ class DDEntryTests(unittest.TestCase):
         clubs = self.reply(profile, "collection.view_collections", {"collection_group_id": 1})
         tile = clubs.find("collections/collection")
         self.assertEqual((tile.get("is_complete"), tile.get("progress_current"), tile.get("progress_max")),
-                         ("true", "28", "28"))
+                         ("false", "0", "28"))
+        self.assertEqual(tile.get("owned_current"), "28")
         club = self.reply(profile, "collection.view", {"collection_id": 102}).find("collection")
         self.assertEqual(len(club.findall("items/item")), 28)
         self.assertIsNone(club.find("items/item[@id='30']"))
-        self.assertEqual(club.find("rewards").attrib, {"progress_current": "28", "progress_max": "28"})
+        self.assertEqual(club.find("rewards").attrib,
+                         {"progress_current": "0", "progress_max": "28", "owned_current": "28"})
         card = club.find("items/item[@id='1']")
-        self.assertEqual((card.get("quantity"), card.get("collection_index")), ("1", "1"))
+        self.assertEqual((card.get("quantity"), card.get("collection_index")), ("1", "0"))
         self.assertEqual((card.get("bat_hand"), card.get("throw_hand")), ("L", "R"))
         self.assertEqual((card.get("has_actionshot"), card.get("actionshot_handle")), ("true", "CATCHER_CASEY"))
         detail = self.reply(profile, "inventory.view_item", {"item_id": 1}).find("player")
         self.assertEqual((detail.get("quantity"), detail.get("bat_hand"), detail.get("throw_hand")), ("1", "1", "0"))
+
+    def test_live_series_collection_ladder_locks_and_pays_once(self):
+        catalog = installed_catalogue(self, "catalogue-local.json")
+        profile = self.open_profile(catalog=catalog)
+        entries = self.reply(profile, "collection.view_collections").findall("collections/collection")
+        self.assertEqual([int(row.get("id")) for row in entries], list(range(101, 140)))
+
+        def detail(cid):
+            return self.reply(profile, "collection.view", {"collection_id": cid}).find("collection")
+
+        def claim(cid, selection):
+            return self.reply(profile, "collection.advance", {"collection_id": cid, "item_ids": selection}).find(
+                "collection")
+
+        mantle = detail(139)
+        self.assertEqual([row.get("quantity") for row in mantle.findall("items/item")], ["0", "0"])
+        with self.assertRaises(DDRequestError):
+            claim(139, mantle.find("items/item").get("id"))
+
+        orioles = detail(101)
+        cards = [row.get("id") for row in orioles.findall("items/item")]
+        self.assertIn("Local catalogue membership", orioles.get("description"))
+        self.assertEqual(len(cards), 27)
+        claim(101, cards[0])
+        self.assertEqual(detail(101).find("rewards").get("progress_current"), "1")
+        snapshot = profile.path.read_bytes()
+        with patch.object(profile, "save", side_effect=OSError("test write failure")):
+            with self.assertRaisesRegex(OSError, "test write failure"):
+                claim(101, ",".join(cards[1:]))
+        self.assertEqual(profile.path.read_bytes(), snapshot)
+        self.assertEqual(profile.data["inventory"]["1014236"], 1)
+
+        for cid in range(101, 140):
+            prior = detail(cid)
+            selection = ",".join(row.get("id") for row in prior.findall("items/item"))
+            reward = prior.find("rewards/reward/item").get("id")
+            quantity = profile.data["inventory"][reward]
+            collected = claim(cid, selection)
+            self.assertEqual((collected.get("is_complete"), collected.get("gained_item_ids")), ("true", reward))
+            self.assertTrue(all(row.get("collection_index") == "1" for row in collected.findall("items/item")))
+            self.assertEqual(profile.data["inventory"][reward], quantity + 1)
+            self.assertEqual(claim(cid, selection).get("gained_item_ids"), "")
+            self.assertEqual(profile.data["inventory"][reward], quantity + 1)
+        profile = self.open_profile(catalog=catalog)
+        self.assertEqual(len([row for row in profile.data["collections"].values() if row.get("receipt")]), 39)
+        self.assertEqual(detail(139).find("rewards/reward/item").get("name"), "Mickey Mantle")
+        self.assertEqual(claim(139, "1017148,1017302").get("gained_item_ids"), "")
+        self.assertEqual(profile.data["inventory"]["259886942"], 2)
 
     def test_no_dh_squad_keeps_its_five_bench_players(self):
         catalog = self.squad_catalogue()

@@ -8,8 +8,8 @@
     "9e905fe75122fe3bf4d159b589efa31e3b11ed24b9c13cf76fea2710917d3fa8"
   ],
   "arena_home.panels": [
-    10132,
-    "4d1ffbf2d6c35182ffc4cbecc3a5fe6a8173b8e7e67e5601393f910e614ae31f"
+    10134,
+    "84fe8050d2b72f626ba9035bfe4f873ab1f7bc84d7cc220c08585240566116ba"
   ],
   "player.hotbar_lookup_for_challenge": [
     136,
@@ -68,12 +68,12 @@
     "9d9c5b2dbaec30bd52e45eb0653766e9de60731a9eb8167b6f6abaec09f99a32"
   ],
   "program.list": [
-    1231,
-    "cef56798ed59e75c0909ae357ec5fff248ec16026f4286a5e4fd5a5b627f9e99"
+    1235,
+    "3da69d35ac0e8aa93b85d45b3fecd46192bad9db74005d4f4fa35bcf5f71dbca"
   ],
   "Player programs": [
-    1231,
-    "cef56798ed59e75c0909ae357ec5fff248ec16026f4286a5e4fd5a5b627f9e99"
+    267,
+    "97945b47ae4b2b20d008469b801e3b7f322a877b5c32abf30df259153fcc624c"
   ],
   "Monthly programs": [
     267,
@@ -81,11 +81,11 @@
   ],
   "XP reward path": [
     11235,
-    "c4a544f5f59cf9e95bef0d3fbd2157fa423e02d472b8c4626948a2b0f0416df8"
+    "e38a1082e40c89912278106d7fd850206a56cf4cb92de2a123af482d749c24b5"
   ],
   "First Inning": [
-    4557,
-    "8295ffdfb537b89d04552dc2c3de9525d20b712d53762a8ee694ddec99b45fdd"
+    8619,
+    "83823c9bd016d9286b99249f833f02bbaffd693beb08e0fae04087a204af7d91"
   ],
   "mission.view_slots": [
     1766,
@@ -93,7 +93,7 @@
   ],
   "singles_mission.get_checksum": [
     211,
-    "22c75cda4f5b61ff004e209ab5213c80328a76e2c5f94833a058e5ca4dd29233"
+    "55ff4b44b958c2004f917ed6e316012301fb5c0ebabe9be14f38b100f792f421"
   ],
   "singles_mission.get_groups_list": [
     162,

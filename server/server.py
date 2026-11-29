@@ -16,7 +16,7 @@ from Crypto.PublicKey import RSA
 
 from cards import CATALOGUE, CATALOGUE_108
 from conquest import CONQUEST_ROUTES, MAP_WRITES, Conquest
-from cpu import CPU_ROUTES, CpuGames
+from cpu import CPU_ROUTES, DIFFICULTIES, CpuGames
 from dd import DD_ROUTES, PROFILE_NAME, SQUAD_WRITES, TEAM_WRITES, DDRequestError, LocalProfile, entry_reply, load_catalog
 from exchanges import EXCHANGE_ROUTES, Exchanges
 from moments import MOMENT_ROUTES, MOMENT_SCORE, MOMENT_WRITE_ROUTES, Moments
@@ -28,7 +28,7 @@ from protocol import (
 )
 from rosters import prepare_rosters
 from shop import SHOP_ROUTES, PackShop
-from showdown_entry import ENTER as SHOWDOWN_ENTER, catalogue as showdown_catalogue
+from showdown_entry import SHOWDOWN_ROUTES, SHOWDOWN_WRITES, Showdown
 
 
 DEFAULT_KEYS = Path(__file__).resolve().parent / "keys"
@@ -200,7 +200,7 @@ def parse_enabled(text):
 class LocalSession:
     def __init__(self, exchange, port, ping=10, log=print, *,
                  starting_stubs=DEFAULT_STUBS, starting_tickets=DEFAULT_TICKETS, rosters=None, profile=None,
-                 uniform="boston", innings=None, enabled=(), art_108=False, version="1.00"):
+                 uniform="boston", innings=None, cpu_difficulty=None, enabled=(), art_108=False, version="1.00"):
         self.exchange = exchange
         self.port = port
         self.ping = ping
@@ -212,13 +212,14 @@ class LocalSession:
         self.art_108 = art_108 or version == "1.08"
         self.shop = PackShop(profile, log, art_108=self.art_108) if profile is not None else None
         self.progression = Progression(profile, self.shop, log, art_108=self.art_108) if profile is not None else None
-        self.cpu = (CpuGames(profile, log, self.progression, uniform=uniform, innings=innings, version=version)
-                    if profile is not None else None)
+        self.cpu = (CpuGames(profile, log, self.progression, uniform=uniform, innings=innings,
+                             difficulty=cpu_difficulty, version=version) if profile is not None else None)
         self.moments = Moments(profile, self.cpu, self.progression, log, art_108=self.art_108) if profile is not None else None
-        self.conquest = (Conquest(profile, self.cpu, log, art_108=self.art_108)
+        self.conquest = (Conquest(profile, self.cpu, self.shop, log, art_108=self.art_108)
                          if profile is not None and "conquest" in enabled else None)
         self.exchanges = Exchanges(profile, self.shop, log) if profile is not None and "exchanges" in enabled else None
-        self.showdown = "showdown" in enabled
+        self.showdown = (Showdown(profile, self.cpu, self.progression, log, art_108=self.art_108)
+                         if profile is not None and "showdown" in enabled else None)
         self.counter = itertools.count(1)
         self.valid_ticket = None
         self.expiry = None
@@ -237,9 +238,8 @@ class LocalSession:
 
     def service_reply(self, name, params, blobs, roster, *, new_score_request=False):
         if self.profile is not None:
-            if self.showdown and name == SHOWDOWN_ENTER:
-                return envelope(showdown_catalogue(self.profile, self.log, art_108=self.art_108))
-            if name in PROFILE_ROUTES or (self.conquest is not None and name in CONQUEST_ROUTES):
+            if (name in PROFILE_ROUTES or (self.conquest is not None and name in CONQUEST_ROUTES)
+                    or (self.showdown is not None and name in SHOWDOWN_ROUTES)):
                 try:
                     query = json.loads(params) if params else {}
                 except (ValueError, RecursionError):
@@ -248,6 +248,10 @@ class LocalSession:
                     if name in TEAM_WRITES or name in SQUAD_WRITES:
                         raise DDRequestError("Invalid team or squad settings.")
                     query = {}
+                if self.showdown is not None and name in SHOWDOWN_ROUTES:
+                    inner = self.showdown.reply(name, query)
+                    if inner is not None:
+                        return envelope(inner)
                 if self.conquest is not None and name in CONQUEST_ROUTES:
                     inner = self.conquest.reply(name, query, blobs)
                     if inner is not None:
@@ -263,11 +267,11 @@ class LocalSession:
                 elif name in MOMENT_ROUTES:
                     inner = self.moments.reply(name, query, new_score_request=new_score_request)
                 elif name in PROGRESSION_ROUTES:
-                    goals = self.moments.program_goals() if name == "program.view" else ()
-                    inner = self.progression.reply(name, query, goals)
-                else:
+                    inner = self.progression.reply(name, query, self.moments)
+                elif name in PROFILE_ROUTES:
                     inner = entry_reply(self.profile, name, query, blobs)
-                return envelope(inner) if inner is not None else None
+                if name in PROFILE_ROUTES:
+                    return envelope(inner) if inner is not None else None
             stubs = self.profile.wallet["stubs"]
             tickets = self.profile.wallet["tickets"]
             xp = self.profile.data.get("cpu", {}).get("xp", 0)
@@ -369,7 +373,10 @@ class LocalSession:
                             source = "disc" if roster is not None else "empty"
                             log(f"content_update id={request_id} kind={kind_name} source={source}")
                         try:
-                            if path in MOMENT_WRITE_ROUTES:
+                            if self.showdown is not None and path in SHOWDOWN_WRITES and (path != "raids.start_node"
+                                    or params and params != "{}"):
+                                mode = "showdown"
+                            elif path in MOMENT_WRITE_ROUTES:
                                 mode = "moment"
                             elif self.conquest is not None and path in MAP_WRITES:
                                 mode = "conquest"
@@ -379,7 +386,7 @@ class LocalSession:
                             if cached is not None:
                                 previous, reply = cached
                                 if previous != body:
-                                    label = "Moments" if mode == "moment" else "Conquest"
+                                    label = {"moment": "Moments", "conquest": "Conquest", "showdown": "Showdown"}[mode]
                                     raise DDRequestError(f"That {label} request ID was already used.")
                                 log(f"{mode}_transport_replay id={request_id} name={path}")
                             elif registered:
@@ -422,11 +429,11 @@ class LocalSession:
                 pass
 
 
-async def serve(exchange, port, ping, *, rosters, profile, uniform="boston", innings=None, enabled=(), art_108=False,
-                version="1.00"):
+async def serve(exchange, port, ping, *, rosters, profile, uniform="boston", innings=None, cpu_difficulty=None,
+                enabled=(), art_108=False, version="1.00"):
     session = LocalSession(exchange, port, ping, lambda line: print(line, flush=True),
-                           rosters=rosters, profile=profile, uniform=uniform, innings=innings, enabled=enabled,
-                           art_108=art_108, version=version)
+                           rosters=rosters, profile=profile, uniform=uniform, innings=innings,
+                           cpu_difficulty=cpu_difficulty, enabled=enabled, art_108=art_108, version=version)
     server = await asyncio.start_server(session.handle, "127.0.0.1", port)
     async with server:
         if version == "1.08":
@@ -456,6 +463,8 @@ def main():
                         help="Field uniform for the local Diamond Dynasty team")
     parser.add_argument("--innings", metavar="N", type=int, choices=range(1, 10),
                         help="Use an N-inning Play vs CPU test preset (1 to 9, omitted uses native defaults)")
+    parser.add_argument("--cpu-difficulty", choices=DIFFICULTIES,
+                        help="Set Play vs CPU difficulty (All-Star enables the Granderson CPU goal)")
     parser.add_argument("--card-catalog", type=Path, help="Override the selected version's card catalogue")
     parser.add_argument("--roster-source", type=Path, help="FRONTEND/STATS directory for the selected version")
     args = parser.parse_args()
@@ -488,7 +497,8 @@ def main():
                 print(f"[show20] {len(rosters)} roster bundles ready in {cache}", flush=True)
             asyncio.run(serve(KeyExchange(args.keys), args.port, args.ping,
                               rosters=rosters, profile=profile, uniform=args.uniform, innings=args.innings,
-                              enabled=args.enable, art_108=args.art_108, version=args.version))
+                              cpu_difficulty=args.cpu_difficulty, enabled=args.enable, art_108=args.art_108,
+                              version=args.version))
     except KeyboardInterrupt:
         pass
     except (OSError, ValueError) as error:

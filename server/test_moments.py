@@ -5,7 +5,8 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from unittest.mock import patch
 
-from dd import DDRequestError, LocalProfile
+from dd import DDRequestError, LocalProfile, load_catalog
+from moment_content import TOPPS_GROUP, TOPPS_SET
 from server import LocalSession
 from test_cpu import catalogue
 
@@ -21,6 +22,14 @@ def score_payload(moment=OPENER, *, won=True, value=1, lost=0):
     return dict(mission_id=str(moment), game_id="0", data=json.dumps(stats),
                 winning_criteria_achieved="-1" if won else "", losing_criteria_achieved="-1" if lost else "")
 
+
+
+def installed_catalogue(test, name):
+    """A catalogue built from the player's own game files; a fresh checkout has none, so skip."""
+    path = Path(__file__).with_name(name)
+    if not path.is_file():
+        test.skipTest(f"{name} has not been built from the game files")
+    return load_catalog(path)
 
 class MomentTests(unittest.TestCase):
     def setUp(self):
@@ -164,6 +173,53 @@ class MomentTests(unittest.TestCase):
         self.assertEqual(len(roster.findall("arena_players/arena_player")), 26)
         opp = self.request("arena_team.view", team_id=0, squad_type=4)
         self.assertEqual(len(opp.findall("arena_players/arena_player")), 26)
+
+    def test_august_topps_set_grants_two_series_choices_once(self):
+        self.catalog = installed_catalogue(self, "catalogue-108.json")
+        self.start()
+        group = self.request("singles_mission.view_groups", group_ids=TOPPS_GROUP).find("SinglesMissionGroups/Group")
+        self.assertEqual(group.get("name"), "Topps Now")
+        entry = self.request("singles_mission.view_sets", group_ids=TOPPS_GROUP).find("SinglesMissionGroup/Set")
+        self.assertEqual((entry.get("Name"), entry.get("NumGames"), entry.get("Repeatable")), ("August 17–23", "6", "false"))
+        rows = self.request("singles_mission.view_missions", set_ids=TOPPS_SET).findall("SinglesMissionSet/SinglesMission")
+        self.assertEqual([row.get("Name") for row in rows],
+                         ["Lieutenant Dansby", "King Kenta", "Welcome to Slam Diego",
+                          "Dr. Sticks Shoves", "Grish for Three", "Bombs Away"])
+
+        def post(row, *, hit_limit=False):
+            criteria = json.loads(row.get("WinningCriteriaDetail"))["stat_conditions"]
+            totals = [{"id": c["id"], "value": c["value"], "success": 1} for c in criteria]
+            return self.score(mission_id=row.get("Id"), game_id=0,
+                              winning_criteria_achieved=",".join(str(c["id"]) for c in criteria),
+                              losing_criteria_achieved="-1" if hit_limit else "",
+                              data={"winning_totals": totals,
+                                    "losing_totals": [{"id": -1, "value": 2, "success": 1}] if hit_limit else []})
+
+        self.assertEqual(post(rows[1], hit_limit=True).get("state"), "0")
+        for row in rows[:-1]:
+            self.assertEqual(post(row).find("SetRewardsAchieved").get("item"), "0")
+        with patch.object(self.profile, "save", side_effect=OSError("test write failure")):
+            with self.assertRaisesRegex(OSError, "test write failure"):
+                post(rows[-1])
+        self.assertFalse(self.request("inventory.view_packs").findall("items/item"))
+        reply = post(rows[-1]).find("SetRewardsAchieved")
+        pack = reply.get("item")
+        self.assertNotEqual(pack, "0")
+        self.assertEqual(reply.get("item_quantity"), "1")
+        self.start()
+        self.assertEqual(post(rows[-1]).find("SetRewardsAchieved").get("item"), pack)
+        owned = self.request("inventory.view_packs").findall("items/item")
+        self.assertEqual([(item.get("id"), item.get("type_id")) for item in owned], [(pack, "6")])
+        opened = self.request("inventory.draft_pack_open", item_id=pack).find("draft")
+        self.assertEqual(opened.get("picks_total"), "2")
+        options = [item.get("id") for item in opened.findall("picks_current/item")]
+        self.assertCountEqual(options, ["394739980", "929053102", "137951794", "937400671"])
+        picks = dict(item_draft_pack_id=pack, current_round=0, item_pick_ids=",".join(options[:2]))
+        self.request("inventory.draft_pack_submit_picks", **picks)
+        self.start()
+        self.request("inventory.draft_pack_submit_picks", **picks)
+        self.assertEqual({item: self.profile.data["inventory"].get(item) for item in options},
+                         {item: 1 if item in options[:2] else None for item in options})
 
     def test_starter_moments_publish_live_stats_in_the_correct_lanes(self):
         self.start()

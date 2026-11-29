@@ -4,8 +4,9 @@ import xml.etree.ElementTree as ET
 from collections import namedtuple
 
 from dd import face, home_panels, response
+from moment_content import GRANDERSON_CARD, GRANDERSON_PROGRAM, GRANDERSON_SET
 from pack_types import BY_KEY
-from shop import PACK_TYPE, RANDOM, card_attributes, description, grant_pack
+from shop import CHOICE_TYPE, RANDOM, card_attributes, description, grant_pack, pack_type
 
 
 XP_PATH = 10029
@@ -24,6 +25,11 @@ MISSIONS = (
 )
 
 Tier = namedtuple("Tier", "threshold kind value")
+# CONFIRMED offline reward path (content-extract.md §§1, 3). The catalogue
+# supplies a local archived Diamond edition for the historical player reward.
+GRANDERSON_THRESHOLD = 50
+GRANDERSON_CPU_POINTS = 8
+GRANDERSON_CPU_GOAL = "yankees_all_star"
 
 
 def level_xp(level):
@@ -49,13 +55,24 @@ REPEATS_PER_RESULT = 20  # bound one transaction; any remainder pays on the next
 
 TIERS = {
     XP_PATH: tuple(Tier(level_xp(level), kind, value) for level, kind, value in XP_LADDER),
-    FIRST_INNING: (Tier(100, "pack", "show"), Tier(150, "card", "1001085"),
-                   Tier(200, "pack", "ballin"), Tier(300, "card", "486221200")),
+    # PARTIAL historical ladder (content-extract.md §1). The unspecific Prospect tiers
+    # use Set 1 (INFERRED). The player-only catalogue substitutes 250 Stubs (INFERRED)
+    # at 700 for the historical Classic Stadium choice.
+    FIRST_INNING: (
+        Tier(100, "pack", "headliners-1"), Tier(150, "pack", "inning-1-henchman"),
+        Tier(200, "pack", "ballin"), Tier(300, "pack", "inning-1-boss"),
+        Tier(400, "pack", "box-5"), Tier(600, "pack", "prospect-1"), Tier(700, "stubs", 250),
+        Tier(750, "pack", "box-10"), Tier(800, "pack", "ballin"), Tier(900, "pack", "box-10"),
+        Tier(950, "pack", "prospect-1"), Tier(1000, "pack", "box-20"),
+    ),
+    GRANDERSON_PROGRAM: (Tier(GRANDERSON_THRESHOLD, "card", GRANDERSON_CARD),),
 }
 REPEAT_START = TIERS[XP_PATH][-1].threshold
 TITLES = {
     XP_PATH: ("XP Reward Path", "Earn XP in Diamond Dynasty Play vs. CPU.", "ANN_XPREWARDPATH"),
     FIRST_INNING: ("1st Inning Program", "Finish CPU games and complete missions to earn Program Stars.", "PRO_1STINN"),
+    GRANDERSON_PROGRAM: ("Curtis Granderson", "Clear seven Moments and defeat the Yankees on All-Star in Play vs. CPU.",
+                         "PRO_1STINN"),  # INFERRED local art.
 }
 PROGRESSION_ROUTES = {
     "arena_home.panels", "program.list", "program.view", "mission.view_client",
@@ -135,9 +152,11 @@ class Progression:
             return face(card, name=name, type_id=0, quantity=quantity, no_sell=1)
         if kind == "pack":
             pack = BY_KEY[value]
-            fields = attrs(id=pack_instance, item_id=pack_instance, type_id=PACK_TYPE, quantity=quantity, no_sell=1,
-                           name=pack["name"], texture_name=self.shop.pack_texture(pack), rank=0, rarity_id=0,
-                           odds_valid=0, anim_index=0, item_draft_pack_id=0)
+            item_type = pack_type(pack)
+            fields = attrs(id=pack_instance, item_id=pack_instance, type_id=item_type, quantity=quantity, no_sell=1,
+                           name=pack["name"], texture_name=self.shop.pack_texture(pack), rank=0,
+                           rarity_id=4 if item_type == CHOICE_TYPE else 0, odds_valid=0, anim_index=0,
+                           item_draft_pack_id=pack_instance if item_type == CHOICE_TYPE else 0)
             if preview:
                 fields["description"] = description(pack)
             return fields
@@ -187,6 +206,24 @@ class Progression:
             receipts.append(receipt)
             progression["xp_repeats"] = index + 1
         return xp, receipts
+
+    def award_player_program(self, state, program_id, goal, points):
+        if program_id != GRANDERSON_PROGRAM or GRANDERSON_CARD not in self.profile.catalog:
+            return []
+        progression = state.setdefault("progression", {})
+        program = progression.setdefault("player_programs", {}).setdefault(str(program_id), {})
+        goals = program.setdefault("goals", [])
+        if goal in goals:
+            return []
+        goals.append(goal)
+        program["points"] = min(GRANDERSON_THRESHOLD, program.get("points", 0) + points)
+        claims = progression.setdefault("claimed", [])
+        tier, = TIERS[program_id]
+        key = tier_key(program_id, tier)
+        if program["points"] >= tier.threshold and key not in claims:
+            claims.append(key)
+            return [self.grant(state, program_id, tier)]
+        return []
 
     def grant(self, state, program_id, tier):
         kind, value = self.prize(tier)
@@ -244,6 +281,8 @@ class Progression:
     def points(self, program_id):
         if program_id == XP_PATH:
             return self.profile.data.get("cpu", {}).get("xp", 0)
+        if program_id == GRANDERSON_PROGRAM:
+            return self.state.get("player_programs", {}).get(str(program_id), {}).get("points", 0)
         return self.state.get("stars", 0)
 
     def maximum(self, program_id):
@@ -287,10 +326,15 @@ class Progression:
                         tickets=0, type_tab=0, stat="Level", mission_criteria_id=0, preview_count=0)
             node(goal, "items")
         else:
-            self.program_goals(stage)
+            if program_id == FIRST_INNING:
+                self.program_goals(stage)
+            else:
+                self.granderson_cpu_goal(stage)
             if moment_goals:
+                desc = ("Play the linked Moment to earn Program Stars." if program_id == FIRST_INNING
+                        else "Complete each linked Moment once for six Program points.")
                 group = node(stage, "goals", id=3, type=1, is_group=1, name="Moments",
-                             description="Play the linked Moment to earn Program Stars.",
+                             description=desc,
                              mode_name="Moments", is_complete=0, type_tab=0, tickets=0)
                 for fields in moment_goals:
                     goal = node(group, "goal", type=1, type_tab=0, is_complete=int(fields["progress_current"] > 0),
@@ -320,6 +364,19 @@ class Progression:
                  type_index=0, label="Stubs")
         return response(program)
 
+    def granderson_cpu_goal(self, stage):
+        saved = self.state.get("player_programs", {}).get(str(GRANDERSON_PROGRAM), {})
+        complete = int(GRANDERSON_CPU_GOAL in saved.get("goals", ()))
+        # INFERRED local goal ID and reuse of the known CPU goal view shape.
+        name = "Defeat the Yankees on All-Star"
+        desc = "Win a completed Play vs. CPU game against the Yankees on All-Star (local All-Star preset)."
+        group = node(stage, "goals", id=2, type=2, name="Play vs. CPU", description=desc, mode_name="Play vs. CPU",
+                     is_group=1, is_complete=complete, tickets=0, type_tab=0)
+        goal = node(group, "goal", id=50201, type=2, name=name, description=desc, mode_name="Play vs. CPU",
+                    tickets=GRANDERSON_CPU_POINTS, type_tab=0, is_complete=complete, mission_criteria_id=0,
+                    progress_current=complete, progress_max=1, preview_count=0, stat="Wins")
+        node(goal, "items")
+
     def program_goals(self, stage):
         group = node(stage, "goals", id=2, type=2, name="Play vs. CPU Missions",
                      description="Repeat these missions to earn XP and Program Stars.", mode_name="Play vs. CPU",
@@ -332,18 +389,20 @@ class Progression:
                         preview_count=0, stat=mission.key.replace("_", " ").title())
             node(goal, "items")
 
-    def reply(self, name, query, moment_goals=()):
+    def reply(self, name, query, moments):
+        granderson = GRANDERSON_SET in moments.sets
         if name == "arena_home.panels":
             return home_panels(self.profile, ET.Element("program", self.program_fields(FIRST_INNING)))
         if name == "program.list":
             group = str(query.get("program_group_id", 10000))
-            available = group in ("10000", "10001", "10005")
-            active = (self.program_fields(FIRST_INNING) if available else
+            program_id = (FIRST_INNING if group in ("10000", "10001") else
+                          GRANDERSON_PROGRAM if group == "10005" and granderson else 0)
+            active = (self.program_fields(program_id) if program_id else
                       attrs(id=0, name="", name_short="", subtitle="", texture_name="",
                             is_complete=0, percent_complete=0))
             # The entry script switches on numeric modes, then passes "list" to the row selector.
             programs = ET.Element("programs", display_mode="0")
-            if available:
+            if program_id:
                 ET.SubElement(programs, "program", active)
             self.log(f"[show20] program_list group={group!r} count={len(programs)}")
             return response(ET.Element("active_program", active), programs)
@@ -353,14 +412,16 @@ class Progression:
                 program_id = FIRST_INNING
             elif requested == str(XP_PATH):
                 program_id = XP_PATH
+            elif requested == str(GRANDERSON_PROGRAM) and granderson:
+                program_id = GRANDERSON_PROGRAM
             else:
                 return response()
             event = "xp_path" if program_id == XP_PATH else "program_view"
-            unit = "xp" if program_id == XP_PATH else "stars"
+            unit = "xp" if program_id == XP_PATH else "points" if program_id == GRANDERSON_PROGRAM else "stars"
             repeats = f" repeats={self.repeats()[0]}" if program_id == XP_PATH else ""
             self.log(f"[show20] {event} program={program_id} {unit}={self.points(program_id)} "
                      f"tiers={len(TIERS[program_id])}{repeats}")
-            return self.program_view(program_id, moment_goals)
+            return self.program_view(program_id, moments.program_goals(program_id))
         if name == "mission.view_groups":
             groups = ET.Element("mission_groups")
             if query.get("mission_group_category", "") in ("", "mission"):

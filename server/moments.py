@@ -9,9 +9,9 @@ from dataclasses import asdict
 
 from cpu import ABBREVIATIONS, arena_roster
 from dd import DDRequestError, request_number, response, team_response
-from moment_content import ART_LARGE, ART_SMALL, GROUP_ID, MOMENTS, SET_ID, SET_PACK, SET_STUBS, SET_XP
+from moment_content import ART_LARGE, ART_SMALL, MOMENTS, SET_ID, SETS
 from pack_types import BY_KEY
-from progression import WALLET_LIMIT, node
+from progression import FIRST_INNING, WALLET_LIMIT, node
 from shop import grant_pack
 
 
@@ -26,9 +26,7 @@ MOMENT_ROUTES = {SINGLES + method for method in (
 
 EMPTY_TOTALS = {"winning_totals": [], "losing_totals": []}
 TEAM_CRITERION_IDS = {-1, 0, 0xffffffff}
-GROUP_NAME = "Starter Moments"
-SET_NAME = "First Steps"
-BROWSER_REVISION = 3
+BROWSER_REVISION = 4
 AVAILABLE = 2
 COMPLETE = 4
 
@@ -49,35 +47,47 @@ def id_list(value, default=()):
     return tuple(dict.fromkeys(map(int, fields)))
 
 
-def criteria(moment, losing=False):
-    field = moment.loss_field if losing else moment.field
-    target = moment.loss_target if losing else moment.target
-    label = {
-        "batting": {"R": "runs", "HR": "home runs", "H": "hits", "OUTS": "outs made"},
-        "pitching": {"K": "strikeouts", "RUNS": "runs allowed"},
-    }[moment.mode][field]
+def conditions(moment, actor, losing=False):
+    if losing:
+        return ((-1, moment.loss_field, moment.loss_target),) if moment.loss_field else ()
+    primary = ((actor, moment.field, moment.target),)
+    return primary + ((-1, *moment.additional),) if moment.additional else primary
+
+
+def criteria(moment, actor, losing=False):
+    labels = {
+        "batting": {"R": "runs", "HR": "home runs", "H": "hits", "OUTS": "outs made",
+                    "XBH": "extra-base hits", "RBI": "runs batted in"},
+        "pitching": {"K": "strikeouts", "RUNS": "runs allowed", "HITS": "hits allowed", "IP": "innings pitched"},
+    }[moment.mode]
     return encode({"stat_binder": 0, "stat_conditions": [
-        {"mode": moment.mode, "field": field, "condition": ">=", "value": target, "id": -1,
-         "pre": "Reach " if not losing else "Avoid ", "post": f" {label}", "post_singular": f" {label}"},
+        {"mode": moment.mode, "field": field, "condition": ">=", "value": target, "id": subject,
+         "pre": "Avoid " if losing else "Reach ", "post": f" {labels[field]}", "post_singular": f" {labels[field]}"}
+        for subject, field, target in conditions(moment, actor, losing)
     ]})
 
 
-def options(moment):
+def options(moment, actor, slot, *, user_team=None):
     start = moment.start
     gameplay = dict(Balks="Off", Ejections="Off", GuessPitch="Off", HittingDifficulty=start.difficulty,
                     PitchingDifficulty=start.difficulty, Injuries="Off", NumInnings=9, PresMode="Fast Play",
                     QuickCounts="Off", Stadium=str(start.stadium), Time="1100", UmpireClosePlays="On",
                     UmpiringAccuracy="Perfect", Weather="0", BlackAndWhiteMode=False, VideoName="",
                     StrikeZone="On", HotZones="Off")
-    initial = dict(situationId=moment.id, userCurrentBatter=start.user_batter, cpuCurrentBatter=start.cpu_batter,
+    initial = dict(situationId=moment.id, userCurrentBatter=slot if actor > 0 and moment.mode == "batting"
+                   else start.user_batter, cpuCurrentBatter=start.cpu_batter,
                    userCurrentPitcher=start.user_pitcher, cpuCurrentPitcher=start.cpu_pitcher,
                    userCurrentPitcherIsStarter=True, cpuCurrentPitcherIsStarter=True,
                    firstBase=start.runners[0], secondBase=start.runners[1], thirdBase=start.runners[2])
-    return encode({"OptionsList": [
-        dict(GameplaySetupData=gameplay, OpponentTeamData=dict(TeamType="mlb_team", TeamId=start.opponent),
-             UsersTeamData=dict(TeamType="custom_team", TeamId=moment.team_id, allowLineupEditing=False),
-             StartingSituationData=initial, DurationData=dict(Type="outs", Value=moment.duration)),
-    ]})
+    user = dict(user_team or dict(TeamType="custom_team", TeamId=moment.team_id), allowLineupEditing=False)
+    if actor > 0:
+        # INFERRED Player / PlayerLocation placement, with fields read by 0x14807c6–0x1480891.
+        user.update(isPlayerLock=True, Player=actor, PlayerLocation=slot,
+                    isBaserunningOn=True, isFieldingOn=False)
+    option = dict(GameplaySetupData=gameplay, OpponentTeamData=dict(TeamType="mlb_team", TeamId=start.opponent),
+                  UsersTeamData=user, StartingSituationData=initial,
+                  DurationData=dict(Type=moment.duration_type, Value=moment.duration))
+    return encode({"OptionsList": [option] * moment.games})
 
 
 def situation(moment):
@@ -99,9 +109,10 @@ def criterion_hint(value):
     raise DDRequestError("The Moment criterion marker is invalid.")
 
 
-def check_score(moment, query):
-    if request_number(query, "game_id", -1, 0) != 0:
-        raise DDRequestError("This Moment has one game option, at index zero.")
+def check_score(moment, query, actor):
+    game = request_number(query, "game_id", -1, moment.games - 1)
+    if not 0 <= game < moment.games:
+        raise DDRequestError("Invalid Moment game option.")
     data = query.get("data")
     if isinstance(data, str):
         if len(data) > 4096:
@@ -113,28 +124,47 @@ def check_score(moment, query):
     if not isinstance(data, dict) or data.keys() != EMPTY_TOTALS.keys():
         raise DDRequestError("Expected winning and losing totals for this Moment.")
 
-    def tally(name, threshold):
+    def tally(name, expected):
         rows = data[name]
-        if not isinstance(rows, list) or len(rows) > 1:
-            raise DDRequestError("Expected one team criterion for this Moment.")
-        if not rows:
-            return False
-        row, = rows
-        if (not isinstance(row, dict) or row.keys() != {"id", "value", "success"}
-                or type(row["id"]) is not int or row["id"] not in TEAM_CRITERION_IDS
-                or type(row["value"]) is not int or not 0 <= row["value"] <= 0x7fffffff
-                or type(row["success"]) not in (bool, int) or row["success"] not in (0, 1)):
-            raise DDRequestError("The Moment criterion row is invalid.")
-        if bool(row["success"]) != (row["value"] >= threshold):
-            raise DDRequestError("The Moment criterion and its stat total disagree.")
-        return bool(row["success"])
+        thresholds = {subject: threshold for subject, _, threshold in expected}
+        achieved = set()
+        seen = set()
+        if not isinstance(rows, list) or len(rows) > len(thresholds):
+            raise DDRequestError("Unexpected number of Moment criteria.")
+        for row in rows:
+            if not isinstance(row, dict) or row.keys() != {"id", "value", "success"} or type(row["id"]) is not int:
+                raise DDRequestError("The Moment criterion row is invalid.")
+            subject = -1 if row["id"] in TEAM_CRITERION_IDS else row["id"]
+            if (subject not in thresholds or subject in seen
+                    or type(row["value"]) is not int or not 0 <= row["value"] <= 0x7fffffff
+                    or type(row["success"]) not in (bool, int) or row["success"] not in (0, 1)):
+                raise DDRequestError("The Moment criterion row is invalid.")
+            seen.add(subject)
+            if bool(row["success"]) != (row["value"] >= thresholds[subject]):
+                raise DDRequestError("The Moment criterion and its stat total disagree.")
+            if row["success"]:
+                achieved.add(subject)
+        return achieved
 
-    won = tally("winning_totals", moment.target)
-    lost = tally("losing_totals", moment.loss_target)
-    flags = ("winning_criteria_achieved", won), ("losing_criteria_achieved", lost)
-    if (won and lost) or any(name in query and criterion_hint(query[name]) != result for name, result in flags):
+    winning = conditions(moment, actor)
+    winners = tally("winning_totals", winning)
+    losers = tally("losing_totals", conditions(moment, actor, True))
+    won, lost = len(winners) == len(winning), bool(losers)
+    flags = ("winning_criteria_achieved", winners), ("losing_criteria_achieved", losers)
+    for name, achieved in flags:
+        if name not in query:
+            continue
+        raw = str(query[name]).lower()
+        if actor < 0:
+            agree = criterion_hint(raw) == bool(achieved)
+        else:
+            expected_ids = sorted(str(subject) for subject in achieved)
+            agree = sorted(raw.split(",")) == expected_ids if raw else not achieved
+        if not agree:
+            raise DDRequestError("The Moment result flags disagree with its criteria.")
+    if won and lost and moment.set_id == SET_ID:
         raise DDRequestError("The Moment result flags disagree with its criteria.")
-    return won, encode(data)
+    return game, won and not lost, lost, encode(data)
 
 
 class Moments:
@@ -143,14 +173,25 @@ class Moments:
         self.cpu = cpu
         self.progression = progression
         self.log = log
-        self.moments = {moment.id: moment for moment in MOMENTS
-                        if moment.start.user_club in cpu.clubs and moment.start.opponent in cpu.clubs}
+        self.sets = {}
+        self.set_moments = {}
+        for entry in SETS:
+            members = [moment for moment in MOMENTS if moment.set_id == entry.id]
+            if not all(moment.start.user_club in cpu.clubs and moment.start.opponent in cpu.clubs
+                       and (not moment.featured_card or moment.featured_card in profile.catalog)
+                       for moment in members):
+                continue
+            if entry.pack and not entry.repeatable and not progression.shop.available(BY_KEY[entry.pack]):
+                continue
+            self.sets[entry.id] = entry
+            self.set_moments[entry.id] = members
+        self.moments = {moment.id: moment for members in self.set_moments.values() for moment in members}
         self.teams = {moment.team_id: moment for moment in self.moments.values()}
         self.situation_ids = ContextVar("program_moment_situations", default=())
         self.art_large, self.art_small = ("MOM_1STINN", "MOM_1STINN_SM") if art_108 else (ART_LARGE, ART_SMALL)
         data = [asdict(moment) for moment in self.moments.values()]
         # The guest reuses cached group and set XML while the checksum matches.
-        manifest = [BROWSER_REVISION, GROUP_ID, SET_ID, SET_STUBS, SET_XP, SET_PACK, data]
+        manifest = [BROWSER_REVISION, [asdict(entry) for entry in self.sets.values()], data]
         if art_108:
             manifest.extend((self.art_large, self.art_small))
         self.checksum = hashlib.sha256(encode(manifest).encode()).hexdigest()
@@ -168,20 +209,22 @@ class Moments:
 
     def definition(self, parent, moment, order):
         start = moment.start
+        entry = self.sets[moment.set_id]
+        actor, slot, _ = self.featured_roster(moment)
         card = moment.card if moment.card in self.profile.catalog else 0
-        row = node(parent, "SinglesMission", Id=moment.id, GroupId=GROUP_ID, SetsId=SET_ID,
+        row = node(parent, "SinglesMission", Id=moment.id, GroupId=entry.group_id, SetsId=entry.id,
                    Name=moment.name, Description=moment.objective, Large_Texture=self.art_large,
-                   Order=order, StartDate=0, EndDate=0, Timed="False", TimeText="", Repeatable="True", NumRepeats=0,
-                   ShowBeforeStart="True", NumGames=1, BuyInCostStubs=0, BuyInCostTix=0,
+                   Order=order, StartDate=0, EndDate=0, Timed="False", TimeText="", Repeatable=str(entry.repeatable), NumRepeats=0,
+                   ShowBeforeStart="True", NumGames=moment.games, BuyInCostStubs=0, BuyInCostTix=0,
                    UnlockCriteriaInitialState=AVAILABLE, UnlockCriteriaType=0,
                    UnlockCriteriaDesc="", UnlockCriteriaDetail="{}",
-                   WinningCriteriaType=0, WinningCriteriaDetail=criteria(moment),
-                   LosingCriteriaType=0, LosingCriteriaDetail=criteria(moment, losing=True),
+                   WinningCriteriaType=0, WinningCriteriaDetail=criteria(moment, actor),
+                   LosingCriteriaType=0, LosingCriteriaDetail=criteria(moment, actor, losing=True),
                    RewardsStubs=moment.stubs, RewardsXp=moment.xp, RewardsTix=0, RewardsItem=card,
                    RewardsItemQty=int(bool(card)), RewardsItemNoSell="True",
                    UserJerseyTeamId=start.user_club, OppJerseyTeamId=start.opponent,
                    UserAbbreviation=ABBREVIATIONS[start.user_club], OppAbbreviation=ABBREVIATIONS[start.opponent],
-                   PerGameOptions=options(moment))
+                   PerGameOptions=options(moment, actor, slot))
         if card:
             reward = self.progression.reward_attrs("card", card)
             record = self.profile.catalog[card][0]
@@ -189,19 +232,21 @@ class Moments:
             node(row, "item", **reward)
 
     def browser(self, method, query):
-        available = bool(self.moments)
-        groups_requested = id_list(query.get("group_ids"), (GROUP_ID,))
-        want_group = available and GROUP_ID in groups_requested
+        group_ids = tuple(entry.group_id for entry in self.sets.values())
+        groups_requested = id_list(query.get("group_ids"), group_ids)
         if method == "get_checksum":
             return response(ET.Element("Checksum", value=self.checksum))
         if method == "get_groups_list":
             raid = str(query.get("raid_groups", False)).lower() in ("true", "1")
-            return response(ET.Element("SinglesMissionGroups", ids=str(GROUP_ID) if available and not raid else ""))
+            return response(ET.Element("SinglesMissionGroups", ids="" if raid else ",".join(map(str, group_ids))))
         if method == "view_groups":
             groups = ET.Element("SinglesMissionGroups")
-            if want_group:
-                node(groups, "Group", id=GROUP_ID, name=GROUP_NAME, Description="Replayable club-roster challenges.",
-                     ddOnly="False", order=0, textureLarge=self.art_large, textureSmall=self.art_small,
+            for order, entry in enumerate(self.sets.values()):
+                if entry.group_id not in groups_requested:
+                    continue
+                desc = "Replayable club-roster challenges." if entry.repeatable else entry.description
+                node(groups, "Group", id=entry.group_id, name=entry.group, Description=desc,
+                     ddOnly="False", order=order, textureLarge=self.art_large, textureSmall=self.art_small,
                      unlockCriteriaType=0, unlockCriteriaInitialState=AVAILABLE,
                      unlockCriteriaDesc="", unlockCriteriaDetail="{}",
                      TimeText="", EndDate=0)
@@ -209,40 +254,59 @@ class Moments:
             return response(groups)
         if method == "view_sets":
             sets = ET.Element("SinglesMissionGroup")
-            if want_group:
-                node(sets, "Set", Id=SET_ID, GroupId=GROUP_ID, Name=SET_NAME, Description="Win each Moment to earn a pack.",
-                     DdOnly="False", Order=0, NumGames=len(self.moments), TextureLarge=self.art_large,
+            for entry in self.sets.values():
+                if entry.group_id not in groups_requested:
+                    continue
+                node(sets, "Set", Id=entry.id, GroupId=entry.group_id, Name=entry.name, Description=entry.description,
+                     DdOnly="False", Order=0, NumGames=len(self.set_moments[entry.id]), TextureLarge=self.art_large,
                      TextureSmall=self.art_small, UnlockCriteriaType=0, UnlockCriteriaInitialState=AVAILABLE,
-                     UnlockCriteriaDesc="", UnlockCriteriaDetail="{}", TimeText="", EndDate=0, Repeatable="true",
-                     RewardsStubs=SET_STUBS, RewardsXp=SET_XP, RewardsTix=0,
+                     UnlockCriteriaDesc="", UnlockCriteriaDetail="{}", TimeText="", EndDate=0,
+                     Repeatable=str(entry.repeatable).lower(),
+                     RewardsStubs=entry.stubs, RewardsXp=entry.xp, RewardsTix=0,
                      RewardsItem=0, RewardsItemQty=0, RewardsItemNoSell="False")
             return response(sets)
-        cycles = self.progress.get("set_cycles", 0)
-        state = COMPLETE if cycles else AVAILABLE
         if method == "view_group_progress":
             groups = ET.Element("SinglesGroupProgress")
-            if available and (not groups_requested or want_group):
-                node(groups, "Group", group_id=GROUP_ID, state=state, repeats_completed=cycles)
+            for entry in self.sets.values():
+                if not groups_requested or entry.group_id in groups_requested:
+                    cycles = self.set_cycles(self.progress, entry.id)
+                    node(groups, "Group", group_id=entry.group_id, state=COMPLETE if cycles else AVAILABLE,
+                         repeats_completed=cycles)
             return response(groups)
         sets = ET.Element("SinglesSetProgress")
         # The guest constructs set_ids from the visible rows, which can be
         # empty before the first progress reply has made the set visible.
-        if available and SET_ID in (id_list(query.get("set_ids")) or (SET_ID,)):
-            node(sets, "Set", set_id=SET_ID, state=state, repeats_completed=cycles)
-            self.log(f"[show20] moment_set_progress set={SET_ID} state={state}")
+        for sid in id_list(query.get("set_ids")) or self.sets:
+            if sid in self.sets:
+                cycles = self.set_cycles(self.progress, sid)
+                status = COMPLETE if cycles else AVAILABLE
+                node(sets, "Set", set_id=sid, state=status, repeats_completed=cycles)
+                self.log(f"[show20] moment_set_progress set={sid} state={status}")
         return response(sets)
+
+    @staticmethod
+    def set_cycles(progress, sid):
+        if sid == SET_ID:
+            return progress.get("set_cycles", 0)
+        return progress.get("completed_sets", {}).get(str(sid), 0)
 
     def definitions(self, method, query):
         if method == "view_missions_by_ids":
-            selected = [mid for mid in id_list(query.get("moment_ids")) if mid in self.moments]
-            self.situation_ids.set(tuple(selected))
+            ids = tuple(mid for mid in id_list(query.get("moment_ids")) if mid in self.moments)
+            self.situation_ids.set(ids)
+            selected = [self.moments[mid] for mid in ids]
+            set_ids = tuple(dict.fromkeys(moment.set_id for moment in selected))
         else:
-            selected = self.moments if SET_ID in id_list(query.get("set_ids"), (SET_ID,)) else ()
-        rows = ET.Element("SinglesMissionSet", set_id=str(SET_ID))
-        for order, mid in enumerate(selected):
-            self.definition(rows, self.moments[mid], order)
-        self.log(f"[show20] moment_set set={SET_ID} count={len(rows)}")
-        return response(rows)
+            set_ids = tuple(sid for sid in id_list(query.get("set_ids"), (SET_ID,)) if sid in self.sets)
+            selected = [moment for sid in set_ids for moment in self.set_moments[sid]]
+        groups = []
+        for sid in set_ids or (SET_ID,):
+            rows = ET.Element("SinglesMissionSet", set_id=str(sid))
+            for order, moment in enumerate(moment for moment in selected if moment.set_id == sid):
+                self.definition(rows, moment, order)
+            self.log(f"[show20] moment_set set={sid} count={len(rows)}")
+            groups.append(rows)
+        return response(*groups)
 
     def view_progress(self, query):
         group = ET.Element("SinglesMissionProgress")
@@ -251,16 +315,40 @@ class Moments:
             if mid not in self.moments:
                 continue
             wins = self.progress.get("wins", {}).get(str(mid), 0)
-            complete = wins and (active is None or active["moment"] != mid)
-            node(group, "Mission", mission_id=mid, state=COMPLETE if complete else AVAILABLE, games_completed=0,
-                 repeats_completed=wins, data=encode(EMPTY_TOTALS))
+            moment = self.moments[mid]
+            repeatable = self.sets[moment.set_id].repeatable
+            complete = wins and (not repeatable or active is None or active["moment"] != mid)
+            series = self.progress.get("series", {}).get(str(mid), {})
+            games = series.get("next_game", 0) if not complete else moment.games if not repeatable else 0
+            node(group, "Mission", mission_id=mid, state=COMPLETE if complete else AVAILABLE, games_completed=games,
+                 repeats_completed=wins, data=series.get("data", encode(EMPTY_TOTALS)))
         return response(group)
 
-    def program_goals(self):
+    def program_goals(self, program_id):
         wins = self.progress.get("wins", {})
         return [dict(id=moment.id, name=moment.name, description=moment.objective, tickets=moment.program_stars,
                      progress_current=int(bool(wins.get(str(moment.id)))), progress_max=1)
-                for moment in self.moments.values() if moment.program_stars]
+                for moment in self.moments.values()
+                if moment.program_stars and (moment.program or FIRST_INNING) == program_id]
+
+    def featured_roster(self, moment):
+        _, stock = self.cpu.opponent(moment.start.user_club)
+        if not moment.featured_card:
+            return -1, 0, stock
+        card = self.profile.catalog[moment.featured_card][0]
+        group = "lineup" if moment.mode == "batting" else "starters"
+        rows = stock[group]
+        desired = int(card["position"])
+        slot = next((index for index, (_, position, _) in enumerate(rows) if position == desired), 0)
+        squad = {key: list(value) for key, value in stock.items()}
+        displaced, position, order = rows[slot]
+        actor = card["roster_player_id"]
+        for key in (group, "bench", "relief"):
+            for index, (existing, previous_position, previous_order) in enumerate(stock[key]):
+                if existing["roster_player_id"] == actor:
+                    squad[key][index] = displaced, previous_position, previous_order
+        squad[group][slot] = card, position, order
+        return int(actor), slot, squad
 
     def arm(self, moment, retry=False):
         existing = self.progress.get("active")
@@ -283,23 +371,33 @@ class Moments:
             raise DDRequestError("That Moment club roster is unavailable.")
         start = moment.start
         club = start.user_club
-        team, squad = self.cpu.opponent(club)
+        team, _ = self.cpu.opponent(club)
+        _, slot, squad = self.featured_roster(moment)
         players = arena_roster(squad)
         if len(players) != 26:
             raise DDRequestError("The Moment requires a 26-player club roster.")
         teams = dict(team, id=moment.team_id, jersey_team_id=club, jersey_index=0, jersey_index_away=0, use_dh="true")
-        self.arm(moment)
+        if self.sets[moment.set_id].repeatable or not self.progress.get("wins", {}).get(str(moment.id)):
+            self.arm(moment)
         self.log(f"[show20] moment_roster moment={moment.id} club={club} opponent={start.opponent} players=26")
         self.log(f"[show20] moment_setup moment={moment.id} inning={start.inning} half={'top' if start.top else 'bottom'} "
                  f"score={start.user_score}-{start.cpu_score} count={start.balls}-{start.strikes} outs={start.outs} "
-                 f"runners={','.join(map(str, start.runners))} batter={start.user_batter}")
+                 f"runners={','.join(map(str, start.runners))} batter={slot if moment.featured_card else start.user_batter}")
         return team_response(teams, has_dh=True, roster=players)
 
     def reset(self, moment):
         active = self.progress.get("active")
-        if active and active["moment"] == moment.id:
+        key = str(moment.id)
+        has_series = key in self.progress.get("series", {})
+        if has_series or active and active["moment"] == moment.id:
             state = copy.deepcopy(self.profile.data)
-            state["moments"]["active"] = None
+            progress = state["moments"]
+            if has_series:
+                progress["series"].pop(key)
+                if not progress.get("wins", {}).get(key):
+                    progress.get("scores", {}).pop(key, None)
+            if active and active["moment"] == moment.id:
+                progress["active"] = None
             self.profile.save(state)
         self.log(f"[show20] moment_reset moment={moment.id}")
         return response()
@@ -319,18 +417,39 @@ class Moments:
         return response(ET.Element("raid", started="1"))
 
     def settle(self, moment, query, *, new_request=False):
-        won, data = check_score(moment, query)
+        actor, _, _ = self.featured_roster(moment)
+        game, won, lost, data = check_score(moment, query, actor)
+        entry = self.sets[moment.set_id]
         key = str(moment.id)
         previous = self.progress
         active = previous.get("active")
         saved = previous.get("scores", {}).get(key)
+        if not entry.repeatable:
+            if previous.get("wins", {}).get(key):
+                return saved["response"]
+            series = previous.get("series", {}).get(key, {})
+            expected_game = series.get("next_game", 0)
+            if game != expected_game:
+                if saved and saved.get("game") == game and saved["data"] == data and saved["won"] == won:
+                    return saved["response"]
+                raise DDRequestError("That Moment game is out of sequence.")
+            if expected_game:
+                prior = {row["id"]: row["value"] for row in json.loads(series["data"])["winning_totals"]}
+                current = {row["id"]: row["value"] for row in json.loads(data)["winning_totals"]}
+                if any(current.get(subject, 0) < value for subject, value in prior.items()):
+                    raise DDRequestError("Moment series totals cannot decrease.")
+            # Native totals include saved progress. The intermediate reply carries
+            # the next option index and totals so the client can resume the series.
+            continuing = not won and not lost and game + 1 < moment.games
+        else:
+            continuing = False
         implicit = not active or active["moment"] != moment.id
         if not implicit:
             if active.get("revision") != self.checksum:
                 raise DDRequestError("Reload the Moment after a local starting-situation change.")
             attempt = active["attempt"]
         else:
-            if not new_request and saved and saved["data"] == data and saved["won"] == won:
+            if entry.repeatable and not new_request and saved and saved["data"] == data and saved["won"] == won:
                 self.log(f"[show20] moment_score moment={moment.id} attempt={saved['attempt']} replay=1 stubs=0 xp=0")
                 return saved["response"]
             attempt = previous.get("sequence", 0) + 1
@@ -338,7 +457,7 @@ class Moments:
         state = copy.deepcopy(self.profile.data)
         progress = state.setdefault("moments", {})
         wins = progress.setdefault("wins", {})
-        cycle = progress.get("set_cycles", 0)
+        cycle = self.set_cycles(progress, entry.id)
         current = wins.get(key, 0)
         wallet = state["wallet"]
         initial_stubs = wallet["stubs"]
@@ -353,28 +472,46 @@ class Moments:
                 inventory = state["inventory"]
                 inventory[moment.card] = inventory.get(moment.card, 0) + 1
                 item = moment.card
-            next_cycle = min(wins.get(str(mid), 0) for mid in self.moments)
+            next_cycle = min(wins.get(str(member.id), 0) for member in self.set_moments[entry.id])
             set_completed = next_cycle > cycle
             if set_completed:
-                cycle = progress["set_cycles"] = next_cycle
-                stubs += SET_STUBS
-                xp += SET_XP
-                product = BY_KEY[SET_PACK]
-                if self.progression.shop.available(product):
-                    pack = grant_pack(state, product)
+                cycle = next_cycle
+                if entry.repeatable:
+                    progress["set_cycles"] = cycle
                 else:
-                    stubs += product["cost"]
+                    progress.setdefault("completed_sets", {})[str(entry.id)] = cycle
+                stubs += entry.stubs
+                xp += entry.xp
+                if entry.pack:
+                    product = BY_KEY[entry.pack]
+                    if self.progression.shop.available(product):
+                        pack = grant_pack(state, product)
+                    else:
+                        stubs += product["cost"]
             wallet["stubs"] = min(WALLET_LIMIT, wallet["stubs"] + stubs)
-            xp, tiers = self.progression.award_progress(state, xp, stars=moment.program_stars)
+            xp, tiers = self.progression.award_progress(
+                state, xp, stars=0 if moment.program else moment.program_stars)
+            if moment.program:
+                tiers.extend(self.progression.award_player_program(state, moment.program, str(moment.id),
+                                                                   moment.program_stars))
 
+        games = int(won) if entry.repeatable else game + 1 if won or continuing else 0
+        status = COMPLETE if won else AVAILABLE if continuing else 0
+        if continuing:
+            progress.setdefault("series", {})[key] = {"next_game": games, "data": data}
+        elif "series" in progress:
+            progress["series"].pop(key, None)
         stubs = wallet["stubs"] - initial_stubs
-        result = ET.Element("SinglesMissionProgress", state="4" if won else "0",
-                            games_completed=str(int(won)), repeats_completed=str(current), data=data,
+        result = ET.Element("SinglesMissionProgress", state=str(status), games_completed=str(games),
+                            repeats_completed=str(current), data=data,
                             xp_earned=str(xp), stubs_earned=str(stubs))
         node(result, "MomentsRewardsAchieved", item=item, item_quantity=int(bool(item)))
         node(result, "SetRewardsAchieved", item=pack, item_quantity=int(bool(pack)))
         reply = response(result)
-        progress.setdefault("scores", {})[key] = dict(attempt=attempt, won=won, data=data, response=reply)
+        receipt = dict(attempt=attempt, won=won, data=data, response=reply)
+        if not entry.repeatable:
+            receipt.update(game=game, tier_rewards=tiers)
+        progress.setdefault("scores", {})[key] = receipt
         progress.update(sequence=attempt, active=None, last=moment.id)
         self.profile.save(state)
         if implicit:
@@ -383,7 +520,7 @@ class Moments:
         self.log(f"[show20] moment_score moment={moment.id} attempt={attempt} won={int(won)} replay=0 "
                  f"stubs={stubs} xp={xp} repeats={current}")
         if set_completed:
-            self.log(f"[show20] moment_set_reward set={SET_ID} cycle={cycle} item={pack}")
+            self.log(f"[show20] moment_set_reward set={entry.id} cycle={cycle} item={pack}")
         self.progression.log_tiers(f"moment-{attempt}", tiers)
         return reply
 

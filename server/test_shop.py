@@ -1,3 +1,4 @@
+import copy
 import json
 import unittest
 import uuid
@@ -5,12 +6,21 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from unittest.mock import patch
 
-from dd import DDRequestError, TEAM_ID, LocalProfile
+from dd import DDRequestError, TEAM_ID, LocalProfile, load_catalog
+from pack_types import BY_KEY
 from protocol import ACCOUNT_ID
-from shop import OFFER_BASE, instance_id
+from shop import OFFER_BASE, grant_pack, instance_id
 from server import LocalSession
 from test_cpu import catalogue, game_data
 
+
+
+def installed_catalogue(test, name):
+    """A catalogue built from the player's own game files; a fresh checkout has none, so skip."""
+    path = Path(__file__).with_name(name)
+    if not path.is_file():
+        test.skipTest(f"{name} has not been built from the game files")
+    return load_catalog(path)
 
 class PackShopTests(unittest.TestCase):
     def setUp(self):
@@ -265,6 +275,20 @@ class PackShopTests(unittest.TestCase):
         again = self.dispatch("inventory.draft_pack_submit_picks", **query, item_pick_ids=",".join(ids[1::-1]))
         self.assertEqual(ET.tostring(first), ET.tostring(again))
         self.assertEqual(len(first.findall("draft/picks_previous/item")), 2)
+
+    def test_level_80_offers_the_five_documented_players(self):
+        for filename in ("catalogue-local.json", "catalogue-108.json"):
+            with self.subTest(catalogue=filename):
+                self.catalog = installed_catalogue(self, filename)
+                self.open()
+                state = copy.deepcopy(self.profile.data)
+                item_id = grant_pack(state, BY_KEY["xp-high"])
+                self.profile.save(state)
+                draft = self.dispatch("inventory.draft_pack_open", item_id=item_id).find("draft")
+                self.assertEqual(draft.get("picks_total"), "1")
+                names = [item.get("name") for item in draft.findall("picks_current/item")]
+                self.assertCountEqual(names, ["Corey Kluber", "Hal Newhouser", "Rollie Fingers", "Rickey Henderson",
+                                              "Willie McCovey"])
 
     def test_headliners_remain_available_after_five_purchases(self):
         self.open(stubs=10_000)

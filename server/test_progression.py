@@ -9,10 +9,19 @@ from unittest.mock import patch
 from cards import DISC_ITEM_OFFSET
 from cpu import decode_result
 from dd import TEAM_ID, LocalProfile, load_catalog
+from moment_content import GRANDERSON_CARD, GRANDERSON_PROGRAM, GRANDERSON_SET
 from progression import REPEAT_START, REPEAT_STEP, XP_LADDER
 from server import LocalSession
 from test_cpu import catalogue, game_data
 
+
+
+def installed_catalogue(test, name):
+    """A catalogue built from the player's own game files; a fresh checkout has none, so skip."""
+    path = Path(__file__).with_name(name)
+    if not path.is_file():
+        test.skipTest(f"{name} has not been built from the game files")
+    return load_catalog(path)
 
 class ProgressionTests(unittest.TestCase):
     def setUp(self):
@@ -28,10 +37,10 @@ class ProgressionTests(unittest.TestCase):
             self.catalog[item] = (dict(template, id=item, first_name=first, last_name=last, series="Disc Legends"), False)
         self.logs = []
 
-    def open(self, collection="fresh"):
+    def open(self, collection="fresh", **options):
         self.profile = LocalProfile(self.path, starting_stubs=1000, starting_tickets=0,
                                     collection=collection, catalog=self.catalog)
-        self.session = LocalSession(None, 10200, profile=self.profile, log=self.logs.append)
+        self.session = LocalSession(None, 10200, profile=self.profile, log=self.logs.append, **options)
 
     def request(self, route, *, blob=None, **params):
         xml = self.session.service_reply(route, json.dumps(params), {} if blob is None else {"game_data": blob}, None)
@@ -72,10 +81,10 @@ class ProgressionTests(unittest.TestCase):
                          ("100", "1", "0"))
         featured = self.request("program.view", program_id=panel.get("id")).find("program")
         stage = featured.find("stages/stage")
-        self.assertEqual((stage.get("current_tickets"), stage.get("max_tickets")), ("0", "300"))
+        self.assertEqual((stage.get("current_tickets"), stage.get("max_tickets")), ("0", "1000"))
         self.assertEqual(len(featured.findall("stages/stage/goals/goal[@type='2']")), 4)
         self.assertEqual([row.get("tickets_required") for row in featured.findall("rewards/reward")],
-                         ["100", "150", "200", "300"])
+                         ["100", "150", "200", "300", "400", "600", "700", "750", "800", "900", "950", "1000"])
         self.assertIsNone(self.request("program.view", program_id=10069).find("program"))
         self.assertEqual(self.profile_xp(), 0)
         for route in ("mission.view_client", "mission.view_slots", "mission.view_group"):
@@ -120,23 +129,53 @@ class ProgressionTests(unittest.TestCase):
         self.assertEqual(self.request("inventory.view_packs").findall("items/item"), [])
 
     def test_cycles_and_inning_rewards_preserve_duplicates_in_all_mode(self):
+        self.catalog = installed_catalogue(self, "catalogue-local.json")
         self.open("all")
         self.request("arena_team.create", name="Tester")
+        jackie_before = self.profile.data["inventory"]["1003011"]
+        dunn_before = self.profile.data["inventory"]["1001085"]
         for _ in range(3):
             self.matches(game_data(str(uuid.uuid4()), hits=20, home_runs=3, strikeouts=6))
         panel = self.request("arena_home.panels").find("program")
         featured = self.request("program.view", program_id=panel.get("id")).find("program")
         self.assertEqual(featured.get("tickets_earned"), "180")
         stage = featured.find("stages/stage")
-        self.assertEqual((stage.get("current_tickets"), stage.get("max_tickets")), ("180", "300"))
+        self.assertEqual((stage.get("current_tickets"), stage.get("max_tickets")), ("180", "1000"))
         self.assertEqual([row.get("is_claimed") for row in featured.findall("rewards/reward")],
-                         ["1", "1", "0", "0"])
-        self.assertEqual(self.profile.data["inventory"]["1003011"], 2)
-        self.assertEqual(self.profile.data["inventory"]["1001085"], 2)
+                         ["1", "1"] + ["0"] * 10)
+        self.assertEqual(self.profile.data["inventory"]["1003011"], jackie_before + 1)
+        self.assertEqual(self.profile.data["inventory"]["1001085"], dunn_before)
         packs = [row.get("name") for row in self.request("inventory.view_packs").findall("items/item")]
-        # The Show Pack (XP 2,000), XP Silver (4,500), First Inning's pack (100 stars), five packs from the 8,500 box.
-        self.assertEqual(sorted(packs), sorted(["The Show Pack"] * 7 + ["XP Silver Player Choice"]))
+        self.assertCountEqual(packs, ["The Show Pack"] * 6 + ["XP Silver Player Choice", "Headliners Set 1",
+                                                            "1st Inning Henchman Choice Pack", "Ballin' Is a Habit Pack"])
         self.assertEqual(self.profile_xp(), 8500)
+
+    def test_inning_ladder_and_legacy_claim_receipt(self):
+        self.catalog = installed_catalogue(self, "catalogue-local.json")
+        self.open()
+        self.request("arena_team.create", name="Tester")
+        identifier = str(uuid.uuid4())
+        payload = game_data(identifier)
+        self.matches(payload)
+        legacy_receipt = {"program": 10101, "threshold": 150, "kind": "card", "value": "1001085", "amount": 1}
+        state = copy.deepcopy(self.profile.data)
+        state["progression"].update(stars=300, claimed=["10101:100", "10101:150", "10101:200", "10101:300"])
+        stored_id = state["cpu"]["last"]
+        state["cpu"]["games"][stored_id]["tier_rewards"].append(legacy_receipt)
+        self.profile.save(state)
+        self.open()
+        _, receipts = self.session.progression.award_progress(self.profile.data, 0, stars=1000)
+        self.assertEqual([(r["threshold"], r["value"], r["amount"]) for r in receipts], [
+            (400, "box-5", 5), (600, "prospect-1", 1), (700, 250, 250), (750, "box-10", 10),
+            (800, "ballin", 1), (900, "box-10", 10), (950, "prospect-1", 1), (1000, "box-20", 20),
+        ])
+        self.assertEqual(self.profile.data["progression"]["stars"], 1000)
+        self.assertIn(legacy_receipt, self.profile.data["cpu"]["games"][stored_id]["tier_rewards"])
+        self.assertEqual(self.session.progression.award_progress(self.profile.data, 0, stars=1000), (0, []))
+        fresh = copy.deepcopy(self.profile.data)
+        fresh["progression"] = {}
+        _, initial = self.session.progression.award_progress(fresh, 0, stars=300)
+        self.assertEqual([r["value"] for r in initial], ["headliners-1", "inning-1-henchman", "ballin", "inning-1-boss"])
 
     def test_quit_and_failed_save_leave_awards_unpaid(self):
         self.open()
@@ -159,7 +198,7 @@ class ProgressionTests(unittest.TestCase):
 
     def test_program_groups_use_native_numeric_list_mode(self):
         self.open()
-        for group, expected in ((10000, (10101,)), (10005, (10101,)), (10006, ())):
+        for group, expected in ((10000, (10101,)), (10005, ()), (10006, ())):
             with self.subTest(group=group):
                 reply = self.request("program.list", program_group_id=group)
                 active = reply.find("active_program")
@@ -176,7 +215,84 @@ class ProgressionTests(unittest.TestCase):
                     self.assertEqual(detail.get("id"), row.get("id"))
                     stage = detail.find("stages/stage")
                     self.assertEqual((detail.get("current_stage"), stage.get("stage")), ("0", "0"))
-                    self.assertEqual((stage.get("current_tickets"), stage.get("max_tickets")), ("0", "300"))
+                    self.assertEqual((stage.get("current_tickets"), stage.get("max_tickets")), ("0", "1000"))
+
+    def test_granderson_series_and_all_star_cpu_program_pay_once(self):
+        self.catalog = installed_catalogue(self, "catalogue-local.json")
+        self.open()
+        self.request("arena_team.create", name="Tester")
+        self.assertEqual(self.request("program.list", program_group_id=10005)
+                         .find("programs/program").get("id"), str(GRANDERSON_PROGRAM))
+        program = self.request("program.view", program_id=GRANDERSON_PROGRAM).find("program")
+        self.assertEqual((program.get("tickets_earned"), program.get("max_program_tickets")), ("0", "50"))
+        self.assertEqual(len(program.findall("stages/stage/goals/goal[@type='1']")), 7)
+        group = self.request("singles_mission.view_sets", group_ids="61200").find("SinglesMissionGroup/Set")
+        self.assertEqual((group.get("Id"), group.get("Name")), (str(GRANDERSON_SET), "Curtis Granderson"))
+        missions = self.request("singles_mission.view_missions", set_ids=GRANDERSON_SET).findall(
+            "SinglesMissionSet/SinglesMission")
+        self.assertEqual([int(row.get("NumGames")) for row in missions], [3, 1, 3, 1, 1, 9, 5])
+
+        def post(row, game, complete):
+            criteria = json.loads(row.get("WinningCriteriaDetail"))["stat_conditions"]
+            totals = [{"id": c["id"], "value": c["value"] if complete else 0, "success": int(complete)}
+                      for c in criteria]
+            return self.request("singles_mission.score_post", mission_id=row.get("Id"), game_id=game,
+                                winning_criteria_achieved=",".join(str(c["id"]) for c in criteria) if complete else "",
+                                losing_criteria_achieved="", data={"winning_totals": totals, "losing_totals": []}
+                                ).find("SinglesMissionProgress")
+
+        first = missions[0]
+        option = json.loads(first.get("PerGameOptions"))["OptionsList"][0]
+        self.assertEqual(option["GameplaySetupData"]["HittingDifficulty"], "1")
+        team_id = option["UsersTeamData"]["TeamId"]
+        lineup = self.request("singles_mission.view_teams", team_ids=team_id)
+        card = lineup.find(f"arena_players/arena_player[@id='{GRANDERSON_CARD}']")
+        self.assertEqual(card.get("rwdh_ord"), str(option["StartingSituationData"]["userCurrentBatter"]))
+        self.assertEqual(post(first, 0, False).get("games_completed"), "1")
+        snapshot = self.path.read_bytes()
+        self.open()
+        self.assertEqual(post(first, 0, False).get("games_completed"), "1")
+        self.assertEqual(self.path.read_bytes(), snapshot)
+        self.assertEqual(post(first, 1, False).get("games_completed"), "2")
+        with patch.object(self.profile, "save", side_effect=OSError("test write failure")):
+            with self.assertRaisesRegex(OSError, "test write failure"):
+                post(first, 2, True)
+        self.assertEqual(self.profile_xp(), 0)
+        post(first, 2, True)
+        for row in missions[1:]:
+            post(row, 0, True)
+        before = self.path.read_bytes()
+        self.open()
+        post(first, 2, True)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(self.profile_xp(), 6950)
+        program = self.request("program.view", program_id=GRANDERSON_PROGRAM).find("program")
+        self.assertEqual(program.get("tickets_earned"), "42")
+        self.assertNotIn(GRANDERSON_CARD, self.profile.data["inventory"])
+
+        def cpu_match(club, *, runs=4, outcome="FINISHED"):
+            payload = game_data(str(uuid.uuid4()), club=club, runs=runs, outcome=outcome)
+            self.request("arena_squad.get_loading_screen", home_team_id=TEAM_ID, away_team_id=club)
+            self.request("mlb_game.create", blob=payload)
+            return payload
+
+        cpu_match(2)  # No preset has been served.
+        self.assertEqual(self.session.progression.points(GRANDERSON_PROGRAM), 42)
+        self.open(cpu_difficulty="All-Star")
+        options = self.request("game_option.view", game_type="ARENA").find("game_options")
+        self.assertEqual((options.get("hitting_difficulty"), options.get("pitching_difficulty")), ("All-Star", "All-Star"))
+        cpu_match(1)
+        cpu_match(2, runs=0)
+        cpu_match(2, outcome="QUIT")
+        self.assertEqual(self.session.progression.points(GRANDERSON_PROGRAM), 42)
+        payload = cpu_match(2)
+        self.assertEqual(self.session.progression.points(GRANDERSON_PROGRAM), 50)
+        self.assertEqual(self.profile.data["inventory"][GRANDERSON_CARD], 1)
+        self.open(cpu_difficulty="All-Star")
+        self.request("mlb_game.create", blob=payload)
+        self.request("game_option.view", game_type="ARENA")
+        cpu_match(2)
+        self.assertEqual(self.profile.data["inventory"][GRANDERSON_CARD], 1)
 
     def test_xp_track_items_use_card_and_pack_faces_from_both_catalogues(self):
         for catalogue_file in ("catalogue-local.json", "catalogue-108.json"):
