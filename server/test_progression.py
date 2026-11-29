@@ -58,16 +58,18 @@ class ProgressionTests(unittest.TestCase):
         self.assertEqual(featured.find("programs/program").get("name"), "1st Inning Program")
         self.assertEqual(self.request("program.list", program_group_id=10002).findall("programs/program"), [])
         path = self.request("program.view", program_id=10029).find("program")
-        self.assertEqual((path.get("current_stage"), path.get("tickets_earned")), ("0", "0"))
+        self.assertEqual((path.get("current_stage"), path.get("tickets_earned")), ("0", "1"))
         rewards = path.findall("rewards/reward")
-        ladder = [str((level - 1) * 500) for level, _, _ in XP_LADDER] + [str(REPEAT_START + REPEAT_STEP)]
+        # Reward headers read "LEVEL <tickets_required>", so the path is sent in levels.
+        ladder = [str(level) for level, _, _ in XP_LADDER] + [str(1 + (REPEAT_START + REPEAT_STEP) // 500)]
         self.assertEqual([row.get("tickets_required") for row in rewards], ladder)
-        self.assertEqual(ladder[:3] + ladder[-2:], ["1500", "2000", "2500", "49500", "54500"])
+        self.assertEqual(ladder[:3] + ladder[-2:], ["4", "5", "6", "100", "110"])
         self.assertEqual([row.get("type_id") for row in rewards[:3]], ["-1", "4", "0"])
         self.assertEqual([row.get("display_index") for row in rewards[:3]], ["2", "1", "1"])
         self.assertTrue(all(row.find("item") is not None for row in rewards))
-        self.assertEqual(rewards[-1].get("name"), "Repeatable every 5,000 XP: The Show 5-Pack Box")
-        self.assertEqual((path.get("max_program_tickets"), path.get("is_complete")), ("49500", "0"))
+        self.assertEqual(rewards[-1].get("name"), "Repeatable every 10 levels: The Show 5-Pack Box")
+        self.assertEqual((path.get("max_program_tickets"), path.get("tickets_earned"), path.get("xp_earned")),
+                         ("100", "1", "0"))
         featured = self.request("program.view", program_id=panel.get("id")).find("program")
         stage = featured.find("stages/stage")
         self.assertEqual((stage.get("current_tickets"), stage.get("max_tickets")), ("0", "300"))
@@ -235,9 +237,9 @@ class ProgressionTests(unittest.TestCase):
         self.assertEqual(sum(1 for line in self.logs if "xp_repeat " in line), 3)
         path = self.request("program.view", program_id=10029).find("program")
         last = path.findall("rewards/reward")[-1]
-        nxt = str(REPEAT_START + 4 * REPEAT_STEP)
+        nxt = str(1 + (REPEAT_START + 4 * REPEAT_STEP) // 500)
         self.assertEqual((last.get("tickets_required"), last.get("is_claimed")), (nxt, "0"))
-        self.assertEqual(last.get("name"), "Repeatable every 5,000 XP: The Show 5-Pack Box")
+        self.assertEqual(last.get("name"), "Repeatable every 10 levels: The Show 5-Pack Box")
         self.assertEqual((path.get("max_program_tickets"), path.get("is_complete")), (nxt, "0"))
         # Re-settling with no new XP pays nothing more.
         self.profile.save(self.with_award(0))

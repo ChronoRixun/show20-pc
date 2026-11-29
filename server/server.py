@@ -8,7 +8,6 @@ import hmac
 import itertools
 import json
 import re
-import subprocess
 from pathlib import Path
 from xml.sax.saxutils import escape
 
@@ -76,8 +75,9 @@ def generate_keys(directory):
 
 
 class KeyExchange:
-    def __init__(self, directory, openssl="openssl"):
-        trust_path = directory / "trust-private.pem"
+    def __init__(self, directory, openssl=None):
+        # The openssl argument is retained for older callers.
+        trust = RSA.import_key((directory / "trust-private.pem").read_bytes())
         trust_public = RSA.import_key((directory / "trust-public.pem").read_bytes())
         self.session = RSA.import_key((directory / "session-private.pem").read_bytes())
         proposed_key = (directory / "session-public.pem").read_bytes()
@@ -85,17 +85,14 @@ class KeyExchange:
                 or self.session.size_in_bits() != 2048):
             raise ValueError("invalid local session key files")
         digest = hashlib.sha3_512(b"MLBSECURITY" + proposed_key).digest()
-        result = subprocess.run(
-            [openssl, "pkeyutl", "-sign", "-inkey", str(trust_path),
-             "-pkeyopt", "rsa_padding_mode:pkcs1"],
-            input=digest, capture_output=True, check=True,
-        )
-        signature = result.stdout
         size = trust_public.size_in_bytes()
-        if len(signature) != size:
-            raise ValueError("invalid local trust signature length")
-        recovered = pow(int.from_bytes(signature, "big"), trust_public.e, trust_public.n)
+        if not trust.has_private() or trust.public_key() != trust_public or size < len(digest) + 11:
+            raise ValueError("invalid local trust key files")
+        # The wire protocol signs the raw digest with PKCS#1 v1.5 block type 1.
+        # Raw RSA on the padded block (deterministic, so identical to openssl pkeyutl -sign).
         expected = b"\x00\x01" + b"\xff" * (size - len(digest) - 3) + b"\x00" + digest
+        signature = pow(int.from_bytes(expected, "big"), trust.d, trust.n).to_bytes(size, "big")
+        recovered = pow(int.from_bytes(signature, "big"), trust_public.e, trust_public.n)
         if recovered.to_bytes(size, "big") != expected:
             raise ValueError("local key signature failed verification")
         self.offer = public_offer(signature, proposed_key)
@@ -444,7 +441,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--keys", type=Path, default=DEFAULT_KEYS)
     parser.add_argument("--generate-keys", action="store_true")
-    parser.add_argument("--openssl", default="openssl")
+    parser.add_argument("--openssl", help="Accepted for compatibility")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--ping", type=float, default=10)
     parser.add_argument("--starting-stubs", type=int, default=DEFAULT_STUBS)
@@ -489,12 +486,12 @@ def main():
             if args.roster_source:
                 rosters = prepare_rosters(args.roster_source, cache, version=args.version)
                 print(f"[show20] {len(rosters)} roster bundles ready in {cache}", flush=True)
-            asyncio.run(serve(KeyExchange(args.keys, args.openssl), args.port, args.ping,
+            asyncio.run(serve(KeyExchange(args.keys), args.port, args.ping,
                               rosters=rosters, profile=profile, uniform=args.uniform, innings=args.innings,
                               enabled=args.enable, art_108=args.art_108, version=args.version))
     except KeyboardInterrupt:
         pass
-    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError) as error:
         parser.exit(1, f"[show20] startup failed: {error}\n")
 
 

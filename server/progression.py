@@ -251,11 +251,16 @@ class Progression:
             return self.repeat_tier(self.repeats()[0]).threshold
         return TIERS[program_id][-1].threshold
 
+    @staticmethod
+    def shown(program_id, value):
+        """The XP path's reward headers read "LEVEL <tickets_required>", so its view counts in levels."""
+        return 1 + value // XP_PER_LEVEL if program_id == XP_PATH else value
+
     def program_fields(self, program_id):
         name, desc, texture = TITLES[program_id]
         tile = "COLLECT_1STINNING" if self.art_108 and program_id == FIRST_INNING else texture
-        points = self.points(program_id)
-        maximum = self.maximum(program_id)
+        points = self.shown(program_id, self.points(program_id))
+        maximum = self.shown(program_id, self.maximum(program_id))
         return attrs(id=program_id, name=name, name_short=name, subtitle=desc, description=desc,
                      texture_name=tile, texture_name_bkg=texture, current_stage=0, remaining_time=0,
                      tickets_earned=min(points, maximum), max_program_tickets=maximum,
@@ -266,18 +271,20 @@ class Progression:
 
     def program_view(self, program_id, moment_goals=()):
         program = ET.Element("program", self.program_fields(program_id))
-        points = self.points(program_id)
-        maximum = self.maximum(program_id)
+        xp = self.points(program_id)
+        points = self.shown(program_id, xp)
+        maximum = self.shown(program_id, self.maximum(program_id))
         stage = node(node(program, "stages"), "stage", stage=0, is_unlocked=1, name=program.get("name"),
                      current_tickets=min(points, maximum), max_tickets=maximum)
         if program_id == XP_PATH:
-            program.set("xp_earned", str(points))
-            program.set("level_prog", profile_xp_fields(points)["level_prog"])
+            program.set("xp_earned", str(xp))
+            program.set("level_prog", profile_xp_fields(xp)["level_prog"])
             goals = node(stage, "goals", id=1, type=10, is_group=0, is_complete=0, type_tab=0,
-                         name="Earn XP", description="Finish games and complete missions.", tickets=0, mode_name="")
+                         name="Earn XP", description=f"Finish games and complete missions. Each level is {XP_PER_LEVEL} XP.",
+                         tickets=0, mode_name="")
             goal = node(goals, "goal", id=1, type=10, name="Earn XP", description=goals.get("description"),
                         progress_current=min(points, maximum), progress_max=maximum, is_complete=0,
-                        tickets=0, type_tab=0, stat="XP", mission_criteria_id=0, preview_count=0)
+                        tickets=0, type_tab=0, stat="Level", mission_criteria_id=0, preview_count=0)
             node(goal, "items")
         else:
             self.program_goals(stage)
@@ -299,11 +306,13 @@ class Progression:
         for index, (tier, unlocked) in enumerate(tiers, 1):
             kind, value = self.prize(tier)
             item_attrs = self.reward_attrs(kind, value, preview=True)
-            level = 1 + tier.threshold // XP_PER_LEVEL if program_id == XP_PATH else index
+            level = self.shown(program_id, tier.threshold) if program_id == XP_PATH else index
             repeat = program_id == XP_PATH and tier.threshold > REPEAT_START
-            label = f"Repeatable every {REPEAT_STEP:,} XP: {item_attrs['name']}" if repeat else item_attrs["name"]
+            label = (f"Repeatable every {REPEAT_STEP // XP_PER_LEVEL} levels: {item_attrs['name']}"
+                     if repeat else item_attrs["name"])
             row = node(rewards, "reward", id=item_attrs["id"], level=level, name=label,
-                       type_id=item_attrs["type_id"], tickets_required=tier.threshold, cur_val=min(points, maximum),
+                       type_id=item_attrs["type_id"], tickets_required=self.shown(program_id, tier.threshold),
+                       cur_val=min(points, maximum),
                        is_claimed=unlocked, status_index=unlocked, display_index=2 if kind == "stubs" else 1,
                        label_index=2 if kind == "stubs" else 1, start_of_stage=0, is_featured=0, no_sell=1)
             node(ET.SubElement(row, "item", item_attrs), "item_exclusives")
