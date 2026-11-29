@@ -72,7 +72,7 @@ testing. Conquest, Exchanges and the Showdown entry screen are previews, off unl
 started with `--enable conquest,exchanges,showdown`. The server can also serve the 1.08 update
 (`--version 1.08`, with its own profile); the engine runs either version.
 
-Requirements: Python 3, the `openssl` command (it comes with Git for Windows), and the one
+Requirements: Python 3 and the one
 server dependency, installed into `server/.deps` from its official release with pinned hashes:
 
 ```bash
