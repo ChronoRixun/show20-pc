@@ -151,6 +151,9 @@ STARTUP_RESPONSES = {
     "content_update.latest": "<response/>",
     "content_update.latest_retirement": "<response/>",
     "policy.view": '<response><policy id="1" is_accepted="true"/></response>',
+    # ol_UniversalProfile (main menu profile card) asks for career stats; with no answer the
+    # screen waits. INFERRED: an empty reply leaves its stat rows blank, as for other local empties.
+    "arena_team.universal_profile_stats": "<response/>",
 }
 
 

@@ -243,6 +243,9 @@ class StartupReplyTests(unittest.TestCase):
                 self.assertEqual([child.tag for child in response], [tag])
                 self.assertEqual(list(response.find(tag)), [])
 
+    def test_universal_profile_stats_is_answered(self):
+        self.assertIsNotNone(self.response("arena_team.universal_profile_stats"))
+
     def test_events_reply_supports_empty_screen(self):
         events = self.response("arena_events.view").find("events")
         self.assertEqual(events.get("has_event"), "0")

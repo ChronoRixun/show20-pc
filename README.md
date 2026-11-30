@@ -16,7 +16,7 @@ and the port notes. No game files are included.
 | Exhibition game | Plays; batting about 36 FPS, presentation and most other scenes 40-60 FPS |
 | Player textures | Steady; the finest texture detail is capped at 512 pixels (see docs/NOTES.md) |
 | Franchise, March to October, Road to the Show, Home Run Derby | Not tested yet |
-| Diamond Dynasty | Experimental: local server; team creation, hub, cards (built from your game files), collections, player cards, squad editing and games vs CPU (Stubs and XP paid once per finished game) work; the Show Shop (every pack type, no purchase limits), the XP path, missions, the First Inning program and five repeatable Moments are in testing; Conquest, Exchanges and Showdown are opt-in previews |
+| Diamond Dynasty | Experimental, single player on a local server: team creation, hub, cards built from your game files, collections (Live Series rewards up to Mantle), squad editing, games vs CPU, the Show Shop (every pack type, no purchase limits), the XP Reward Path (to Level 100, then repeatable), missions, programs (First Inning, Curtis Granderson) and Moments (starter, Granderson, Topps Now). Conquest (Fenway Foothold, Run It Back), Exchanges and Showdown (Starter, Run It Back) are opt-in |
 | Other online modes | Not available |
 
 Tested on one PC (Windows 11, NVIDIA RTX 5070).
@@ -32,6 +32,13 @@ they appear here only to say which game this port works with.
 - You need your own legally obtained copy of the game, unpacked to a folder (the one with
   `eboot.bin`, `PS4\`, `sce_module\` and `sce_sys\`). This project does not provide or explain
   how to obtain game files, decryption keys or tools that bypass copy protection.
+
+## Play with the show-pc launcher
+
+The [show-pc launcher](https://github.com/ChronoRixun/show-pc-launcher) (1.2.0 and later) has an
+MLB The Show 20 tile. Set it up from your unpacked copy of the game; Settings > Updates then
+downloads this port's engine and local server from this repository's `set-v` releases, and Play
+starts the game with Diamond Dynasty on this PC. The sections below build and run the port by hand.
 
 ## Build the engine
 
@@ -67,9 +74,9 @@ games against the CPU (a finished game pays 200 Stubs and 500 XP once; a quit pa
 Your team wears Boston's kits for now: the game's custom-uniform builder does not render
 correctly yet (`--uniform custom` on the server tries it). The Show Shop sells every pack type the
 live game offered, with no purchase limits (prices and odds are stand-ins); duplicates are kept.
-The XP Reward Path, missions, the First Inning program and five repeatable Moments are in
-testing. Conquest, Exchanges and the Showdown entry screen are previews, off unless the server is
-started with `--enable conquest,exchanges,showdown`. The server can also serve the 1.08 update
+Programs, collections and Moments follow the 2020 season where it is documented; where it is not,
+the server uses local stand-ins (marked in the server's data files). Conquest, Exchanges and
+Showdown are off unless the server is started with `--enable conquest,exchanges,showdown`. The server can also serve the 1.08 update
 (`--version 1.08`, with its own profile); the engine runs either version.
 
 Requirements: Python 3 and the one
