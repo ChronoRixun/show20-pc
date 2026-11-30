@@ -3,8 +3,9 @@
 MLB The Show 20 (PS4, CUSA17357, base game 01.00) running natively on Windows PC.
 
 The original game code runs on a PS4 runtime with a Vulkan renderer: the same engine as
-[show23-pc](https://github.com/ChronoRixun/show23-pc) 0.2.x (the `show23` branch of
-[ChronoRixun/mlb_pc](https://github.com/ChronoRixun/mlb_pc)), with the changes Show 20 needs.
+[show23-pc](https://github.com/ChronoRixun/show23-pc) 0.2.x (tag `show23-0.2.0` of
+[ChronoRixun/show24-pc](https://github.com/ChronoRixun/show24-pc), which was named mlb_pc), with the
+changes Show 20 needs.
 This repository holds those changes as patches, the scripts to build the engine and to play,
 and the port notes. No game files are included.
 
