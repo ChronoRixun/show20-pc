@@ -1,0 +1,322 @@
+From 91c484dc1d548870628b5ec060da00510808c6d8 Mon Sep 17 00:00:00 2001
+From: ChronoRixun <174843372+ChronoRixun@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 16:26:46 -0600
+Subject: [PATCH] Show 20: keep morph reads coherent during in-place skinning
+
+Show 20's skinning compute shader (three variants) reads the morph Z word
+through binding 1 and overwrites it with packed UVs through binding 12 in
+the same invocation. Its read-only views now carry Coherent, so a driver
+cannot serve the overwritten word (seen on another title on an RTX 5060 Ti
+with driver 610.88). Affected binaries get a new cache name and metadata
+flag. show20-skinning-test checks the emitted decorations; the shared
+renderer test stubs gain the 64-bit toggle, recovery hooks and two memory
+stubs.
+---
+ gpu/CMakeLists.txt                            |   8 ++
+ .../backend/spirv/spirv_emit_context.cpp      |   5 +
+ .../vk_pipeline_serialization.cpp             |  21 ++-
+ gpu/shim/core/show23_gfx.h                    |   6 +
+ tests/test_gpu_runtime_stubs.cpp              |  18 ++-
+ tests/test_show20_skinning.cpp                | 134 ++++++++++++++++++
+ 6 files changed, 183 insertions(+), 9 deletions(-)
+ create mode 100644 tests/test_show20_skinning.cpp
+
+diff --git a/gpu/CMakeLists.txt b/gpu/CMakeLists.txt
+index aede1b7..ac3cbe8 100644
+--- a/gpu/CMakeLists.txt
++++ b/gpu/CMakeLists.txt
+@@ -300,6 +300,9 @@ target_include_directories(motion-history-test PRIVATE ..)
+ add_executable(motion-shader-test EXCLUDE_FROM_ALL ../tests/test_motion_shaders.cpp ../tests/test_gpu_runtime_stubs.cpp)
+ target_include_directories(motion-shader-test PRIVATE shim shadps4 third_party/gcn/include)
+ target_link_libraries(motion-shader-test PRIVATE bbgpu)
++add_executable(show20-skinning-test EXCLUDE_FROM_ALL ../tests/test_show20_skinning.cpp ../tests/test_gpu_runtime_stubs.cpp)
++target_include_directories(show20-skinning-test PRIVATE shim shadps4 third_party/gcn/include)
++target_link_libraries(show20-skinning-test PRIVATE bbgpu)
+ add_executable(ui-composition-test EXCLUDE_FROM_ALL ../tests/test_ui_composition.cpp)
+ target_compile_options(ui-composition-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+ target_include_directories(ui-composition-test PRIVATE ..)
+@@ -325,6 +328,11 @@ target_include_directories(camera-motion-test PRIVATE shim shadps4 ${SHADER_INCL
+ target_compile_options(camera-motion-test PRIVATE -UNDEBUG -fPIC)
+ target_link_libraries(camera-motion-test PRIVATE bbgpu)
+ add_dependencies(camera-motion-test host_shaders)
++if (WIN32)
++    foreach(renderer_test motion-shader-test show20-skinning-test scene-resolution-test taa-shader-test camera-motion-test)
++        target_link_libraries(${renderer_test} PRIVATE onecore)
++    endforeach()
++endif()
+ 
+ # bbport: FSR 4 benchmark outside the game (tools/fsr4_bench.cpp): ninja -C out/gpu fsr4-bench.
+ add_executable(upscaler-support-test EXCLUDE_FROM_ALL ../tests/test_upscaler_support.cpp
+diff --git a/gpu/shadps4/shader_recompiler/backend/spirv/spirv_emit_context.cpp b/gpu/shadps4/shader_recompiler/backend/spirv/spirv_emit_context.cpp
+index ebf0a80..7130083 100644
+--- a/gpu/shadps4/shader_recompiler/backend/spirv/spirv_emit_context.cpp
++++ b/gpu/shadps4/shader_recompiler/backend/spirv/spirv_emit_context.cpp
+@@ -840,6 +840,11 @@ EmitContext::BufferSpv EmitContext::DefineBuffer(bool is_written, bool is_cohere
+     Decorate(id, spv::Decoration::DescriptorSet, 0U);
+     if (!is_written) {
+         Decorate(id, spv::Decoration::NonWritable);
++        // Binding 12 writes packed UVs over the morph Z word at byte 8 of binding 1.
++        if (binding.unified == 1 && info.hw_stage == HwStage::Compute &&
++            info.sw_stage == SwStage::Compute && Show23Gfx::HasShow20InPlaceSkinning(info.pgm_hash)) {
++            Decorate(id, spv::Decoration::Coherent);
++        }
+     } else if (is_coherent) {
+         // The guest V# MTYPE marks this buffer as shared between invocations;
+         // Coherent forbids caching its accesses in registers across barriers.
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
+index 6865eda..2fad575 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
+@@ -53,15 +53,24 @@ static u32 Show23GfxFlags(const Shader::Info& info) {
+     if (Show23Gfx::AtomicCas() && Show23Gfx::IsSurfaceShader(u32(info.pgm_hash))) {
+         flags |= Show23Gfx::CacheAtomicCasFlag; // cd1d7dec: slot reservation by compare-exchange
+     }
++    if (Show23Gfx::HasShow20InPlaceSkinning(info.pgm_hash)) {
++        flags |= Show23Gfx::CacheSkinningMorphFlag;
++    }
+     return flags;
+ }
+ static u32 BinaryVersionFor(const Shader::Info& info) {
+     return BinaryVersionFor(info.pgm_hash) | Show23GfxFlags(info);
+ }
+-/// bbport (BilalReloaded): the cache name of a shader's SPIR-V. Shaders that gained multi-wave
+-/// LDS barriers get a new name, so their binaries cached before the fix are not found and only
+-/// those shaders recompile.
+-static std::string ShaderBinaryName(u64 pgm_hash, size_t perm_idx) {
++/// Give changed SPIR-V its own cache name so both versions survive a rollback.
++static std::string ShaderBinaryName(u64 pgm_hash, size_t perm_idx, const char* operation) {
++    if (Show23Gfx::HasShow20InPlaceSkinning(pgm_hash)) {
++        // Binary and metadata writes are independent. Keep the old SPIR-V available for rollback.
++        auto name = fmt::format("{:#018x}_{}_coherent_morph", pgm_hash, perm_idx);
++        if (std::getenv("BB_COMPILE_LOG")) {
++            std::printf("Shader cache: %s %s.spv\n", operation, name.c_str());
++        }
++        return name;
++    }
+     return fmt::format("{:#018x}_{}{}", pgm_hash, perm_idx,
+                        Shader::Optimization::MultiwaveLdsBarriers(pgm_hash) ? "_lds4" : "");
+ }
+@@ -139,7 +148,7 @@ void RegisterShaderBinary(std::vector<u32>&& spv, u64 pgm_hash, size_t perm_idx)
+     }
+ 
+     Storage::DataBase::Instance().Save(Storage::BlobType::ShaderBinary,
+-                                       Serialization::ShaderBinaryName(pgm_hash, perm_idx),
++                                       Serialization::ShaderBinaryName(pgm_hash, perm_idx, "save"),
+                                        std::move(spv));
+ }
+ 
+@@ -459,7 +468,7 @@ void PipelineCache::WarmUpThread() {
+         }
+         std::vector<u32> spv{};
+         db.Load(Storage::BlobType::ShaderBinary,
+-                Serialization::ShaderBinaryName(info.pgm_hash, stage.perm_idx), spv);
++                Serialization::ShaderBinaryName(info.pgm_hash, stage.perm_idx, "lookup"), spv);
+         if (spv.empty()) {
+             return;
+         }
+diff --git a/gpu/shim/core/show23_gfx.h b/gpu/shim/core/show23_gfx.h
+index 9dd0de1..c6f6163 100644
+--- a/gpu/shim/core/show23_gfx.h
++++ b/gpu/shim/core/show23_gfx.h
+@@ -87,6 +87,11 @@ inline bool AtomicCas() {
+ inline bool Active() {
+     return g_title;
+ }
++inline bool HasShow20InPlaceSkinning(u64 hash) {
++    return Active() && g_show20 &&
++           (hash == 0xff967f5fc0971c81ULL || hash == 0x460c180fc0971c81ULL ||
++            hash == 0xc896b96fc0971c81ULL);
++}
+ inline bool DeepArrays() {
+     return g_deep_arrays;
+ }
+@@ -111,6 +116,7 @@ inline u16 TableEntries(u16 default_entries) {
+ inline constexpr u32 CacheTableFlag = 0x20000000u;
+ inline constexpr u32 CacheXfbFlag = 0x10000000u;
+ inline constexpr u32 CacheAtomicCasFlag = 0x08000000u;
++inline constexpr u32 CacheSkinningMorphFlag = 0x04000000u;
+ inline constexpr u32 CacheFlagMask = 0xff000000u;
+ 
+ } // namespace Show23Gfx
+diff --git a/tests/test_gpu_runtime_stubs.cpp b/tests/test_gpu_runtime_stubs.cpp
+index 561a899..61090b6 100644
+--- a/tests/test_gpu_runtime_stubs.cpp
++++ b/tests/test_gpu_runtime_stubs.cpp
+@@ -3,19 +3,31 @@
+ #include <chrono>
+ #include <cstdint>
+ #include <cstddef>
+-#include <setjmp.h>
++#include "bbport_toggles.h"
++#include "bbport_waitstats.h"
+ // Renderer tests have no guest process. Clock/host-thread services work; guest accesses abort.
+ extern "C" {
+-thread_local sigjmp_buf* runtime_fault_recover = nullptr;
+-uint32_t runtime_disabled_optimizations = 0;
++__thread sigjmp_buf* runtime_fault_recover = nullptr;
++#ifdef _WIN32
++int bb_setjmp(sigjmp_buf) { std::abort(); }
++void bb_longjmp(sigjmp_buf, int) { std::abort(); }
++#endif
++uint64_t runtime_disabled_optimizations = 0;
+ uint64_t runtime_tsc_frequency() { return 1000000000; }
+ int runtime_file_translate(const char*, char*, size_t) { std::abort(); }
+ uint64_t runtime_memory_clamp(uintptr_t, uint64_t) { std::abort(); }
++uint64_t runtime_memory_clamp_cached_span(uintptr_t, uint64_t) { std::abort(); }
++size_t runtime_memory_try_read_backing(uintptr_t, void*, size_t) { std::abort(); }
+ uint64_t runtime_process_time_us() { return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+ int runtime_memory_region(uintptr_t, uintptr_t*, uintptr_t*, int*) { std::abort(); }
+ void runtime_memory_set_gpu_hooks(void (*)(uintptr_t, uint64_t),
+     void (*)(uintptr_t, uint64_t), void (*)(uintptr_t, uint64_t)) { std::abort(); }
+ void runtime_thread_attach_host(const char*) {}
++uint64_t runtime_wait_begin() { return 0; }
++void runtime_wait_end(const char*, uint64_t) {}
++int32_t runtime_thread_spawn(void**, void* __attribute__((sysv_abi)) (*)(void*), void*, uint64_t,
++                             const char*) { std::abort(); }
++int32_t runtime_thread_join_spawned(void*, void**) { std::abort(); }
+ void runtime_memory_gpu_protect(uintptr_t, uint64_t, int, int) { std::abort(); }
+ void runtime_restart() { std::abort(); }
+ int runtime_savedata_wait_idle(unsigned) { std::abort(); }
+diff --git a/tests/test_show20_skinning.cpp b/tests/test_show20_skinning.cpp
+new file mode 100644
+index 0000000..a2934a1
+--- /dev/null
++++ b/tests/test_show20_skinning.cpp
+@@ -0,0 +1,134 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#include <array>
++#include <bit>
++#include <cstdio>
++#include <cstdlib>
++#include <map>
++
++#include <spirv/unified1/spirv.hpp11>
++#include "core/show23_gfx.h"
++#include "shader_recompiler/backend/spirv/emit_spirv.h"
++#include "shader_recompiler/ir/ir_emitter.h"
++
++namespace {
++struct TestCase {
++    const char* serial;
++    u64 hash;
++    bool expect_coherent;
++    bool enabled = true;
++    bool compute = true;
++    bool writable_morph = false;
++};
++
++struct Decorations {
++    u32 binding = ~0u;
++    bool coherent{};
++    bool non_writable{};
++};
++
++bool Check(const TestCase& test) {
++    using namespace Shader;
++    const char* setting = test.enabled ? "1" : "0";
++#ifdef _WIN32
++    if (_putenv_s("BB_SHOW23_GFX", setting) != 0) return false;
++#else
++    if (setenv("BB_SHOW23_GFX", setting, 1) != 0) return false;
++#endif
++    Show23Gfx::Configure(test.serial);
++    Info info{};
++    info.hw_stage = test.compute ? HwStage::Compute : HwStage::Fragment;
++    info.sw_stage = test.compute ? SwStage::Compute : SwStage::Fragment;
++    info.pgm_hash = test.hash;
++    constexpr auto aliases = IR::Type::U32 | IR::Type::F32 | IR::Type::U16 | IR::Type::U8;
++    for (u32 binding = 0; binding <= 12; ++binding) {
++        BufferResource buffer{};
++        buffer.used_types = (binding == 1 || binding == 12) ? aliases : IR::Type::F32;
++        buffer.is_written = binding >= 11 || (binding == 1 && test.writable_morph);
++        if (binding == 12) {
++            auto writer = AmdGpu::Buffer::Placeholder(1024);
++            writer.mtype = 3;
++            buffer.sharp_fetch.immediates =
++                std::bit_cast<decltype(buffer.sharp_fetch.immediates)>(writer);
++        }
++        info.buffers.push_back(buffer);
++    }
++    RuntimeInfo runtime{};
++    runtime.Initialize(info.hw_stage, info.sw_stage);
++    if (test.compute) runtime.hw.cs.workgroup_size = {64, 1, 1};
++    Common::ObjectPool<IR::Inst> pool;
++    IR::Block block(pool);
++    IR::IREmitter ir(block);
++    ir.Epilogue();
++    IR::Program program(info);
++    program.blocks.push_back(&block);
++    program.syntax_list.push_back({.data = {.block = &block},
++                                   .type = IR::AbstractSyntaxNode::Type::Block});
++    program.syntax_list.push_back({.type = IR::AbstractSyntaxNode::Type::Return});
++    Profile profile{};
++    profile.supported_spirv = 0x00010600;
++    Backend::Bindings bindings{};
++    const auto code = Backend::SPIRV::EmitSPIRV(profile, runtime, program, bindings);
++
++    std::map<u32, Decorations> variables;
++    for (size_t i = 5; i < code.size();) {
++        const u32 words = code[i] >> 16;
++        if (words == 0 || words > code.size() - i) return false;
++        if (spv::Op(code[i] & 0xffff) == spv::Op::OpDecorate) {
++            if (words < 3) return false;
++            auto& d = variables[code[i + 1]];
++            switch (spv::Decoration(code[i + 2])) {
++            case spv::Decoration::Binding:
++                if (words != 4) return false;
++                d.binding = code[i + 3];
++                break;
++            case spv::Decoration::Coherent: d.coherent = true; break;
++            case spv::Decoration::NonWritable: d.non_writable = true; break;
++            default: break;
++            }
++        }
++        i += words;
++    }
++    std::array<unsigned, 13> views{};
++    for (const auto& [id, d] : variables) {
++        if (d.binding >= views.size()) continue;
++        ++views[d.binding];
++        const bool read_only = d.binding < 11 && !(d.binding == 1 && test.writable_morph);
++        const bool coherent = d.binding == 12 || (d.binding == 1 && test.expect_coherent);
++        if (d.non_writable != read_only || d.coherent != coherent) {
++            std::printf("%s shader %016llx binding %u id %u: NonWritable=%d Coherent=%d"
++                        " (expected %d/%d)\n", test.serial, static_cast<unsigned long long>(test.hash),
++                        d.binding, id, d.non_writable, d.coherent, read_only, coherent);
++            return false;
++        }
++    }
++    for (u32 binding = 0; binding < views.size(); ++binding) {
++        const unsigned expected = binding == 1 || binding == 12 ? 4 : 1;
++        if (views[binding] != expected) {
++            std::printf("Binding %u: expected %u views, found %u\n",
++                        binding, expected, views[binding]);
++            return false;
++        }
++    }
++    return true;
++}
++} // namespace
++
++int main() {
++    constexpr u64 base = 0xff967f5fc0971c81ULL;
++    constexpr TestCase cases[] = {
++        {"CUSA17357", base, true},
++        {"CUSA17357", 0x460c180fc0971c81ULL, true},
++        {"CUSA17357", 0xc896b96fc0971c81ULL, true},
++        {"CUSA17357", 0x12345678c0971c81ULL, false},
++        {"CUSA17357", 0x000000004f602830ULL, false},
++        {"CUSA35521", base, false},
++        {"CUSA43942", base, false},
++        {.serial = "CUSA17357", .hash = base, .expect_coherent = false, .enabled = false},
++        {.serial = "CUSA17357", .hash = base, .expect_coherent = false, .compute = false},
++        {.serial = "CUSA17357", .hash = base, .expect_coherent = false, .writable_morph = true},
++    };
++    unsigned passed = 0;
++    for (const auto& test : cases) passed += Check(test);
++    std::printf("Show 20 skinning qualifiers: %u/%zu passed\n", passed, std::size(cases));
++    return passed == std::size(cases) ? 0 : 1;
++}
+-- 
+2.50.1.windows.1
+
