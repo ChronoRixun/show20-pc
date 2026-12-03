@@ -16,7 +16,9 @@ and the port notes. No game files are included.
 | Boot, menus, presentation | Works: title screen, main menu, team/stadium/starter selection, lineup and pitcher intros |
 | Exhibition game | Plays; batting about 36 FPS, presentation and most other scenes 40-60 FPS |
 | Player textures | Steady; the finest texture detail is capped at 512 pixels (see docs/NOTES.md) |
-| Franchise, March to October, Road to the Show, Home Run Derby | Not tested yet |
+| Road to the Show | Works: player creation, Scout Day games, the draft and the clubhouse |
+| March to October | Works: season setup, the first moments (played and simulated), leaving the mode |
+| Franchise, Home Run Derby | Not tested yet |
 | Diamond Dynasty | Experimental, single player on a local server: team creation, hub, cards built from your game files, collections (Live Series rewards up to Mantle), squad editing, games vs CPU, the Show Shop (every pack type, no purchase limits), the XP Reward Path (to Level 100, then repeatable), missions, programs (First Inning, Curtis Granderson) and Moments (starter, Granderson, Topps Now). Conquest (Fenway Foothold, Run It Back), Exchanges and Showdown (Starter, Run It Back) are opt-in |
 | Other online modes | Not available |
 
