@@ -38,7 +38,7 @@ they appear here only to say which game this port works with.
 
 ## Play with the show-pc launcher
 
-The [show-pc launcher](https://github.com/ChronoRixun/show-pc-launcher) (1.2.0 and later) has an
+The [show-pc launcher](https://github.com/ChronoRixun/show-pc-launcher) ([1.3.0](https://github.com/ChronoRixun/show-pc-launcher/releases/tag/v1.3.0) and later) has an
 MLB The Show 20 tile. Set it up from your unpacked copy of the game; Settings > Updates then
 downloads this port's engine and local server from this repository's `set-v` releases, and Play
 starts the game with Diamond Dynasty on this PC. The sections below build and run the port by hand.
