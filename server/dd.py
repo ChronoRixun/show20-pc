@@ -10,8 +10,9 @@ import xml.etree.ElementTree as ET
 from collections import defaultdict
 from dataclasses import dataclass
 
-from cards import GROUP_SIZES, HANDS, POSITIONS, RATINGS, pick_squad
+from cards import DISC_ITEM_OFFSET, GROUP_SIZES, HANDS, PITCHER_RATINGS, POSITIONS, RATINGS, pack_ratings, pick_squad
 from collection_content import CLUB_REWARDS, DIVISIONS, LEAGUE_REWARDS, MLB_REWARD
+from moment_content import GRANDERSON_CARD
 
 TEAM_ID = 10001
 NO_DH_GROUP_SIZES = dict(GROUP_SIZES, lineup=8, bench=5)
@@ -49,6 +50,38 @@ def xml_text(text, limit=4096):
     return text
 
 
+def granderson_disc(catalog):
+    """Find the disc roster record that backs the local Granderson reward."""
+    entry = catalog.get(str(DISC_ITEM_OFFSET + 3370))
+    if entry is not None:
+        card, _ = entry
+        if card.get("roster_player_id") == "3370" and card.get("name") == "Curtis Granderson":
+            return card
+    return None
+
+
+def _add_granderson_reward(catalog):
+    if GRANDERSON_CARD in catalog:
+        return
+    base = granderson_disc(catalog)
+    if base is None or not all(field in base for field in ("potential", "blocking", *PITCHER_RATINGS)):
+        return
+    # INFERRED local stand-in for the historical Diamond reward. Use the disc
+    # player's appearance and the 96 OVR Archived edition's identity and ratings
+    # from archived item page be8eca3856293b0591f6240af2b62091.
+    card = dict(base, id=GRANDERSON_CARD, uuid="be8eca3856293b0591f6240af2b62091",
+                actionshot_id=GRANDERSON_CARD, rank=96, rarity_id=4, team_id=7, team_name="Tigers",
+                position=7, display_position="CF", series_id=0, series="Archived", series_name="Archived",
+                contact_left=65, contact_right=111, power_left=75, power_right=100, batting_clutch=93,
+                bunting_ability=51, drag_bunting_ability=44, plate_vision=76, plate_discipline=88,
+                durability=97, speed=86, baserunning_ability=79, baserunning_aggression=71,
+                arm_strength=78, arm_accuracy=81, fielding_ability=86, reaction_time=85)
+    card.pop("card_team_id", None)
+    card.pop("card_team_name", None)
+    pack_ratings(card)
+    catalog[GRANDERSON_CARD] = ({key: str(value) for key, value in card.items()}, False)
+
+
 def load_catalog(path):
     """Read local card records with numeric item and roster IDs."""
     if path is None:
@@ -81,6 +114,7 @@ def load_catalog(path):
         if attrs["id"] == "0" or attrs["id"] in catalog:
             raise ValueError("invalid or duplicate card ID")
         catalog[attrs["id"]] = (attrs, row.get("starter", False))
+    _add_granderson_reward(catalog)
     return catalog
 
 

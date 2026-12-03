@@ -214,7 +214,8 @@ class LocalSession:
         self.profile = profile
         self.art_108 = art_108 or version == "1.08"
         self.shop = PackShop(profile, log, art_108=self.art_108) if profile is not None else None
-        self.progression = Progression(profile, self.shop, log, art_108=self.art_108) if profile is not None else None
+        self.progression = (Progression(profile, self.shop, log, art_108=self.art_108, version=version)
+                            if profile is not None else None)
         self.cpu = (CpuGames(profile, log, self.progression, uniform=uniform, innings=innings,
                              difficulty=cpu_difficulty, version=version) if profile is not None else None)
         self.moments = Moments(profile, self.cpu, self.progression, log, art_108=self.art_108) if profile is not None else None

@@ -52,6 +52,17 @@ class ProgressionTests(unittest.TestCase):
     def profile_xp(self):
         return int(self.request("universal_profile.update").find("universal_profile").get("xp"))
 
+    def disc_only_catalogue(self, name):
+        path = Path(__file__).with_name(name)
+        if not path.is_file():
+            self.skipTest(f"{name} has not been built from the game files")
+        records = json.loads(path.read_text(encoding="utf-8"))
+        disc = [row for row in records if row["id"] == DISC_ITEM_OFFSET + row["roster_player_id"]]
+        fixture = self.folder / "disc-catalogue.json"
+        fixture.write_text(json.dumps(disc), encoding="utf-8")
+        self.addCleanup(fixture.unlink, missing_ok=True)
+        return fixture
+
     def matches(self, payload, *, away=False):
         self.request("game_player.create_game_and_join_server_cpu")
         home_team, away_team = (1, TEAM_ID) if away else (TEAM_ID, 1)
@@ -196,29 +207,96 @@ class ProgressionTests(unittest.TestCase):
         self.request("mlb_game.create", blob=payload)
         self.assertEqual(self.profile_xp(), 2500)
 
-    def test_program_groups_use_native_numeric_list_mode(self):
+    def test_program_groups_select_their_native_layouts(self):
         self.open()
-        for group, expected in ((10000, (10101,)), (10005, ()), (10006, ())):
+        for group, mode in ((10000, "1"), (10001, "1"), (10002, "0"), (10005, "0"), (10006, "0")):
+            with self.subTest(group=group):
+                reply = self.request("program.list", program_group_id=group)
+                self.assertEqual(reply.find("programs").get("display_mode"), mode)
+
+    def test_program_group_rows_match_their_details(self):
+        self.open()
+        for group, expected in ((10000, (10101,)), ("10001", (10101,)), (10005, ()), (10006, ())):
             with self.subTest(group=group):
                 reply = self.request("program.list", program_group_id=group)
                 active = reply.find("active_program")
                 listing = reply.find("programs")
-                self.assertEqual(listing.get("display_mode"), "0")
                 self.assertEqual(int(active.get("id")), expected[0] if expected else 0)
                 for field in ("name_short", "subtitle", "texture_name", "is_complete", "percent_complete"):
                     self.assertIn(field, active.attrib)
                 rows = listing.findall("program")
                 self.assertEqual(tuple(int(row.get("id")) for row in rows), expected)
                 for row in rows:
-                    self.assertEqual(row.attrib, active.attrib)
+                    self.assertEqual(row.attrib, dict(active.attrib, texture_name="PRO_TILE_1STINN"))
+                    self.assertEqual(active.get("texture_name"), "PRO_1STINN")
                     detail = self.request("program.view", program_id=row.get("id")).find("program")
                     self.assertEqual(detail.get("id"), row.get("id"))
+                    self.assertEqual(detail.get("texture_name"), "PRO_1STINN")
                     stage = detail.find("stages/stage")
                     self.assertEqual((detail.get("current_stage"), stage.get("stage")), ("0", "0"))
                     self.assertEqual((stage.get("current_tickets"), stage.get("max_tickets")), ("0", "1000"))
 
-    def test_granderson_series_and_all_star_cpu_program_pay_once(self):
+    def test_disc_catalogues_supply_the_player_program_and_keep_the_archive_edition(self):
+        for name, version, art_108, texture in (
+            ("catalogue-local.json", "1.00", False, "PROGRAM_SM"),
+            ("catalogue-local.json", "1.00", True, "PROGRAM_SM"),
+            ("catalogue-108.json", "1.08", False, "PRO_PLAYER_INN_1_GRANDERSON_CURTIS"),
+        ):
+            with self.subTest(version=version, art_108=art_108):
+                reference = installed_catalogue(self, name)[GRANDERSON_CARD]
+                path = self.disc_only_catalogue(name)
+                original = path.read_bytes()
+                self.catalog = load_catalog(path)
+                self.assertEqual(self.catalog[GRANDERSON_CARD], reference)
+                self.assertEqual(load_catalog(path), self.catalog)
+                self.assertEqual(path.read_bytes(), original)
+                self.open(version=version, art_108=art_108)
+                response = self.request("program.list", program_group_id=10005)
+                self.assertEqual(response.find("programs").get("display_mode"), "0")
+                row, = response.findall("programs/program")
+                self.assertEqual((row.get("id"), row.get("name"), row.get("texture_name")),
+                                 (str(GRANDERSON_PROGRAM), "Curtis Granderson", texture))
+                self.assertEqual(response.find("active_program").get("id"), row.get("id"))
+                program = self.request("program.view", program_id=row.get("id")).find("program")
+                self.assertEqual(program.find("rewards/reward/item").get("id"), GRANDERSON_CARD)
+                self.assertEqual(program.get("texture_name"), "PRO_1STINN")
+                self.assertEqual(len(program.findall("stages/stage/goals/goal[@type='1']")), 7)
+                self.assertNotIn(GRANDERSON_CARD, self.profile.data["inventory"])
+
+    def test_missing_disc_player_hides_program_and_preserves_previous_grant(self):
         self.catalog = installed_catalogue(self, "catalogue-local.json")
+        del self.catalog[str(DISC_ITEM_OFFSET + 3370)]
+        self.open()
+        state = copy.deepcopy(self.profile.data)
+        state["inventory"][GRANDERSON_CARD] = 1
+        self.profile.save(state)
+
+        self.open()
+        self.assertEqual(self.request("program.list", program_group_id=10005).findall("programs/program"), [])
+        self.assertIsNone(self.request("program.view", program_id=GRANDERSON_PROGRAM).find("program"))
+        state = copy.deepcopy(self.profile.data)
+        self.assertEqual(self.session.progression.award_player_program(
+            state, GRANDERSON_PROGRAM, "test", 50), [])
+        self.assertEqual(state, self.profile.data)
+        self.assertEqual(self.profile.data["inventory"][GRANDERSON_CARD], 1)
+
+        path = self.disc_only_catalogue("catalogue-local.json")
+        original = path.read_bytes()
+        records = json.loads(original)
+        path.write_text(json.dumps([row for row in records if row["id"] != DISC_ITEM_OFFSET + 3370]),
+                        encoding="utf-8")
+        self.catalog = load_catalog(path)
+        self.assertNotIn(GRANDERSON_CARD, self.catalog)
+        self.open()
+        self.assertEqual(self.profile.data["inventory"][GRANDERSON_CARD], 1)
+        path.write_bytes(original)
+        self.catalog = load_catalog(path)
+        self.open()
+        self.assertEqual(self.profile.owned_card(GRANDERSON_CARD)["quantity"], "1")
+
+    def test_granderson_series_and_all_star_cpu_program_pay_once(self):
+        catalogue_path = self.disc_only_catalogue("catalogue-local.json")
+        self.catalog = load_catalog(catalogue_path)
         self.open()
         self.request("arena_team.create", name="Tester")
         self.assertEqual(self.request("program.list", program_group_id=10005)
@@ -288,6 +366,7 @@ class ProgressionTests(unittest.TestCase):
         payload = cpu_match(2)
         self.assertEqual(self.session.progression.points(GRANDERSON_PROGRAM), 50)
         self.assertEqual(self.profile.data["inventory"][GRANDERSON_CARD], 1)
+        self.catalog = load_catalog(catalogue_path)
         self.open(cpu_difficulty="All-Star")
         self.request("mlb_game.create", blob=payload)
         self.request("game_option.view", game_type="ARENA")

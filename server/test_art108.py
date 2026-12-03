@@ -67,7 +67,7 @@ class ArtOverlayResponses(unittest.TestCase):
         self.assertEqual((program.get("texture_name"), program.get("texture_name_bkg")),
                          ("COLLECT_1STINNING", "PRO_1STINN"))
         listed = self.reply(new, "program.list", program_group_id=10000).find(".//program[@id='10101']")
-        self.assertEqual(listed.get("texture_name"), program.get("texture_name"))
+        self.assertEqual(listed.get("texture_name"), "PRO_TILE_1STINN")
 
         browser = self.reply(new, "singles_mission.view_groups").find("SinglesMissionGroups/Group")
         moment_set = self.reply(new, "singles_mission.view_sets").find("SinglesMissionGroup/Set")

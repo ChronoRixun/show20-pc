@@ -3,7 +3,7 @@
 import xml.etree.ElementTree as ET
 from collections import namedtuple
 
-from dd import face, home_panels, response
+from dd import face, granderson_disc, home_panels, response
 from moment_content import GRANDERSON_CARD, GRANDERSON_PROGRAM, GRANDERSON_SET
 from pack_types import BY_KEY
 from shop import CHOICE_TYPE, RANDOM, card_attributes, description, grant_pack, pack_type
@@ -116,11 +116,13 @@ def mission_row(parent, mission, units, cycles=0):
 
 
 class Progression:
-    def __init__(self, profile, shop, log, *, art_108=False):
+    def __init__(self, profile, shop, log, *, art_108=False, version="1.00"):
         self.profile = profile
         self.shop = shop
         self.log = log
         self.art_108 = art_108
+        # The 1.00 art overlay does not add entries to LiveContent directory scans.
+        self.granderson_tile = "PRO_PLAYER_INN_1_GRANDERSON_CURTIS" if version == "1.08" else "PROGRAM_SM"
 
     def prize(self, tier):
         if tier.kind == "card" and tier.value not in self.profile.catalog:
@@ -208,7 +210,8 @@ class Progression:
         return xp, receipts
 
     def award_player_program(self, state, program_id, goal, points):
-        if program_id != GRANDERSON_PROGRAM or GRANDERSON_CARD not in self.profile.catalog:
+        if (program_id != GRANDERSON_PROGRAM or GRANDERSON_CARD not in self.profile.catalog
+                or granderson_disc(self.profile.catalog) is None):
             return []
         progression = state.setdefault("progression", {})
         program = progression.setdefault("player_programs", {}).setdefault(str(program_id), {})
@@ -400,10 +403,12 @@ class Progression:
             active = (self.program_fields(program_id) if program_id else
                       attrs(id=0, name="", name_short="", subtitle="", texture_name="",
                             is_complete=0, percent_complete=0))
-            # The entry script switches on numeric modes, then passes "list" to the row selector.
-            programs = ET.Element("programs", display_mode="0")
+            # Featured uses the current-program panel. The other categories use their own grids.
+            programs = ET.Element("programs", display_mode="1" if program_id == FIRST_INNING else "0")
             if program_id:
-                ET.SubElement(programs, "program", active)
+                # Show 20 draws each grid cell from the indexed row's texture.
+                texture = "PRO_TILE_1STINN" if program_id == FIRST_INNING else self.granderson_tile
+                ET.SubElement(programs, "program", dict(active, texture_name=texture))
             self.log(f"[show20] program_list group={group!r} count={len(programs)}")
             return response(ET.Element("active_program", active), programs)
         if name == "program.view":

@@ -8,8 +8,8 @@ from contextvars import ContextVar
 from dataclasses import asdict
 
 from cpu import ABBREVIATIONS, arena_roster
-from dd import DDRequestError, request_number, response, team_response
-from moment_content import ART_LARGE, ART_SMALL, MOMENTS, SET_ID, SETS
+from dd import DDRequestError, granderson_disc, request_number, response, team_response
+from moment_content import ART_LARGE, ART_SMALL, GRANDERSON_SET, MOMENTS, SET_ID, SETS
 from pack_types import BY_KEY
 from progression import FIRST_INNING, WALLET_LIMIT, node
 from shop import grant_pack
@@ -176,6 +176,8 @@ class Moments:
         self.sets = {}
         self.set_moments = {}
         for entry in SETS:
+            if entry.id == GRANDERSON_SET and granderson_disc(profile.catalog) is None:
+                continue
             members = [moment for moment in MOMENTS if moment.set_id == entry.id]
             if not all(moment.start.user_club in cpu.clubs and moment.start.opponent in cpu.clubs
                        and (not moment.featured_card or moment.featured_card in profile.catalog)
