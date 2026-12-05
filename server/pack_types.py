@@ -302,6 +302,23 @@ for code, name, art, rank in (
     PRODUCTS.append(regular(f"ranked-pack-{code}", f"Ranked {name} Reward Pack", f"PACK_RANKEDSEASONS_{art}", 950,
                             [slot(REGULAR)] * 3 + [slot(rank)], "Local player reward tier."))
 
+# INFERRED local packs for imported special cards (card_import.py). "imported" limits a pool to the
+# stand-ins, so these stay off the shelf until an import supplies cards of their series. Imported
+# cards also join the series and name pools above (Topps Now, Monthly Awards, Postseason, Players
+# League, Derby and inning names, Flashbacks and the special Diamond fallbacks) by their edition.
+IMPORTED = {"imported": True}
+PRODUCTS.extend([
+    choice("imported-prestige", "Prestige Choice Pack", "CPACK_XPREWARD_PRESTIGE", 9000, 3,
+           [tier(100, dict(IMPORTED, series=["Prestige"]))], detail="Archived Prestige editions."),
+    choice("imported-prospects", "Future Stars and Prospect Choice Pack", "CPACK_XP_HIGHDIAMOND", 3200, 3,
+           [tier(100, dict(IMPORTED, series=["Future Stars", "Prospect"]))],
+           detail="Archived Future Stars and Prospect editions."),
+    choice("imported-derby", "Home Run Derby Archive Choice Pack", "CPACK_DIAMOND", 4500, 3,
+           [tier(100, dict(IMPORTED, series=["Home Run Derby"]))], detail="Archived Home Run Derby editions."),
+    choice("imported-editions", "Special Editions Choice Pack", "CPACK_DIAMOND", 4000, 5,
+           [tier(100, IMPORTED)], detail="Any archived special edition."),
+])
+
 BY_KEY = {product["key"]: product for product in PRODUCTS}
 if len(BY_KEY) != len(PRODUCTS):
     raise ValueError("Duplicate pack product key.")

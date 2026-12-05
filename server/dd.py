@@ -119,9 +119,11 @@ def load_catalog(path):
 
 
 class LocalProfile:
-    def __init__(self, path, *, starting_stubs, starting_tickets, collection, catalog):
+    def __init__(self, path, *, starting_stubs, starting_tickets, collection, catalog, imported=None):
         self.path = path
         self.catalog = catalog
+        # Item id -> provenance of INFERRED stand-ins merged from an import (card_import.py).
+        self.imported = imported or {}
         self.collection = collection
         self.data = None
         if path.exists():
@@ -573,11 +575,15 @@ class LiveCollection:
     name: str
     texture: str
     members: tuple[str, ...]
-    reward: tuple[str, int, str]
+    reward: tuple[str, int, str] | None
     children: tuple[int, ...] = ()
 
 
 LIVE_ART = "COLLECT_LIVESERIES"
+# INFERRED local group and ids for imported special-edition stand-ins, one collection per series.
+# They carry no reward; completing one records the receipt only.
+SPECIAL_GROUP = "2"
+SPECIAL_FIRST, SPECIAL_LAST = 141, 199
 
 
 def live_collections(catalog):
@@ -609,6 +615,18 @@ def live_collections(catalog):
     return entries
 
 
+def special_collections(profile):
+    by_series = defaultdict(list)
+    for item in profile.imported:
+        entry = profile.catalog.get(item)
+        if entry is not None:
+            by_series[entry[0].get("series", "")].append(entry[0])
+    entries = {}
+    for cid, (title, cards) in zip(range(SPECIAL_FIRST, SPECIAL_LAST + 1), sorted(by_series.items())):
+        entries[cid] = LiveCollection(title, LIVE_ART, tuple(card["id"] for card in ordered_cards(cards)), None)
+    return entries
+
+
 def collection_quantities(entry, state):
     inventory = state["inventory"]
     if not entry.children:
@@ -622,8 +640,11 @@ def collection_detail(profile, cid, entry, state, gained=""):
     saved = state.get("collections", {}).get(str(cid), {})
     locked = set(saved.get("locked", ()))
     title = entry.name if entry else ""
-    result = ET.Element("collection", id=str(cid) if entry else "0", name=title,
-                        description=f"Live Series {title}. Local catalogue membership." if entry else "",
+    if entry and entry.reward is None:
+        text = f"Special Editions {title}. Imported stand-in cards."
+    else:
+        text = f"Live Series {title}. Local catalogue membership." if entry else ""
+    result = ET.Element("collection", id=str(cid) if entry else "0", name=title, description=text,
                         is_complete=str(bool(saved.get("receipt"))).lower(), gained_item_ids=gained)
     items = ET.SubElement(result, "items")
     quantities = collection_quantities(entry, state) if entry else {}
@@ -635,7 +656,7 @@ def collection_detail(profile, cid, entry, state, gained=""):
                                         no_sell=int(item in locked), short_description="Player card"))
     rewards = ET.SubElement(result, "rewards", progress_current=str(len(locked & quantities.keys())),
                             progress_max=str(max(1, len(quantities))), owned_current=str(sum(q > 0 for q in quantities.values())))
-    if entry:
+    if entry and entry.reward:
         name, rating, reward_id = entry.reward
         card = profile.catalog.get(reward_id)
         if card:
@@ -667,7 +688,9 @@ def advance_collection(profile, cid, entry, params):
     locked.update(selected)
     saved["locked"] = sorted(locked, key=int)
     gained = ""
-    if not saved.get("receipt") and locked.issuperset(entry.members):
+    if not saved.get("receipt") and locked.issuperset(entry.members) and entry.reward is None:
+        saved["receipt"] = {"item": None, "quantity": 0}
+    elif not saved.get("receipt") and locked.issuperset(entry.members):
         reward_id = entry.reward[2]
         if reward_id not in profile.catalog:
             raise DDRequestError("The reward for that local collection is unavailable.")
@@ -681,17 +704,21 @@ def advance_collection(profile, cid, entry, params):
 
 
 def collections(profile, name, params):
-    entries = live_collections(profile.catalog)
+    live = live_collections(profile.catalog)
+    special = special_collections(profile) if profile.imported else {}
     state = profile.data
     if name == "collection.view_groups":
         groups = ET.Element("collection_groups")
-        if entries:
+        if live:
             ET.SubElement(groups, "collection_group", id="1", name="Live Series", texture_name=LIVE_ART)
+        if special:
+            ET.SubElement(groups, "collection_group", id=SPECIAL_GROUP, name="Special Editions", texture_name=LIVE_ART)
         return response(groups)
     if name == "collection.view_collections":
         items = ET.Element("collections")
-        if str(params.get("collection_group_id", 1)) == "1":
-            for cid, entry in entries.items():
+        group = str(params.get("collection_group_id", 1))
+        if group in ("1", SPECIAL_GROUP):
+            for cid, entry in (live if group == "1" else special).items():
                 saved = state.get("collections", {}).get(str(cid), {})
                 locked = len(set(saved.get("locked", ())).intersection(entry.members))
                 owned = sum(q > 0 for q in collection_quantities(entry, state).values())
@@ -700,8 +727,8 @@ def collections(profile, name, params):
                               progress_current=str(locked), progress_max=str(len(entry.members)),
                               owned_current=str(owned), texture_name=entry.texture)
         return response(items)
-    cid = request_number(params, "collection_id", 0, 139)
-    entry = entries.get(cid)
+    cid = request_number(params, "collection_id", 0, SPECIAL_LAST)
+    entry = live.get(cid) or special.get(cid)
     if name == "collection.advance":
         return advance_collection(profile, cid, entry, params)
     return collection_detail(profile, cid, entry, state)

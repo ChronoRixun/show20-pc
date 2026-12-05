@@ -14,6 +14,7 @@ from xml.sax.saxutils import escape
 from Crypto.Cipher import PKCS1_v1_5
 from Crypto.PublicKey import RSA
 
+from card_import import cache_from_profile_dir, load_imported, merge_stand_ins
 from cards import CATALOGUE, CATALOGUE_108
 from conquest import CONQUEST_ROUTES, MAP_WRITES, Conquest
 from cpu import CPU_ROUTES, DIFFICULTIES, CpuGames
@@ -154,6 +155,10 @@ STARTUP_RESPONSES = {
     # ol_UniversalProfile (main menu profile card) asks for career stats; with no answer the
     # screen waits. INFERRED: an empty reply leaves its stat rows blank, as for other local empties.
     "arena_team.universal_profile_stats": "<response/>",
+    # Leaving User Settings (UserSettingsMain) sends this; handler 0x8382e0 reads no reply fields
+    # (20-base-fields.tsv lists none) and Show 23 answers the same route with the empty reply.
+    # Unanswered, the client shows a server error. The settings stay in the client's own save.
+    "player_profile.update": "<response/>",
 }
 
 
@@ -471,6 +476,8 @@ def main():
                         help="Set Play vs CPU difficulty (All-Star enables the Granderson CPU goal)")
     parser.add_argument("--card-catalog", type=Path, help="Override the selected version's card catalogue")
     parser.add_argument("--roster-source", type=Path, help="FRONTEND/STATS directory for the selected version")
+    parser.add_argument("--import-cache", type=Path,
+                        help="Imported special cards (card_import.py); the launcher layout finds data/import-cache itself")
     args = parser.parse_args()
     if not 1 <= args.port <= 65535 or not 0 <= args.ping <= 60:
         parser.error("port must be 1–65535 and ping must be 0–60 seconds")
@@ -489,9 +496,17 @@ def main():
                 if args.version == "1.08":
                     raise ValueError("build catalogue-108.json with cards.py --update, or supply --card-catalog")
                 catalog_path = None
+            catalog = load_catalog(catalog_path)
+            imported = {}
+            found = load_imported(args.import_cache or cache_from_profile_dir(PROFILE_DIR))
+            if found is not None:
+                day, records = found
+                imported = merge_stand_ins(catalog, records)
+                print(f"[show20] imported special cards={len(imported)} records={len(records)} date={day} "
+                      "(INFERRED stand-ins)", flush=True)
             profile = LocalProfile(profile_path,
                                    starting_stubs=args.starting_stubs, starting_tickets=args.starting_tickets,
-                                   collection=args.collection, catalog=load_catalog(catalog_path))
+                                   collection=args.collection, catalog=catalog, imported=imported)
             squad_size = sum(map(len, profile.data.get("squad", {}).values()))
             print(f"[show20] profile={args.profile.lower()} collection={args.collection} "
                   f"catalog={len(profile.catalog)} owned={len(profile.data['inventory'])} squad={squad_size}", flush=True)

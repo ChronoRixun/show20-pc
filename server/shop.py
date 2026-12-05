@@ -123,6 +123,7 @@ class PackShop:
         self.pools = {}
         self.availability = {}
         self.names = {}
+        self.imported = getattr(profile, "imported", {})
         for item, (card, _) in profile.catalog.items():
             name = card.get("name") or f"{card.get('first_name', '')} {card.get('last_name', '')}"
             self.names.setdefault(player_name(name), []).append(item)
@@ -168,6 +169,9 @@ class PackShop:
                         selected.append(card["id"])
             else:
                 selected = [item for item, (card, _) in self.profile.catalog.items() if matches(card, spec)]
+            if spec.get("imported"):
+                # Pools for imported special cards hold only the INFERRED stand-ins.
+                selected = [item for item in selected if item in self.imported]
             self.pools[key] = list(dict.fromkeys(selected))
         return self.pools[key]
 
