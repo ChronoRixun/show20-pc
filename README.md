@@ -93,6 +93,20 @@ bash play/show20-dd.sh /c/Games/CUSA17357
 The first start generates the local server key in `play/data/server/keys`. Your DD team and
 wallet are saved in `server/profiles/`.
 
+### Special cards (optional download)
+
+The Show 20 card site is gone, so the cards added during the 2020 season (Topps Now, Monthly
+Awards, Postseason, Prestige, Future Stars, program rewards and others) are not in the game files.
+In the show-pc launcher (1.6.0 and later), **Cards > Download special cards** fetches about 360 of
+them on your PC from archived copies of showzone.gg card pages at the Internet Archive
+(`https://web.archive.org/web/<capture>id_/https://showzone.gg/players/<card>`), one page every
+3 to 5 seconds. It takes about 30 minutes, you can keep using your PC, and it continues where it
+left off if you cancel. The local server then builds each card from the same player's card in your
+game files, with the archived ratings and edition; no card pictures are downloaded. The download is
+optional and stays in your install folder; nothing is sent anywhere. Please mind the Internet
+Archive's and showzone.gg's terms. This repository ships only the list of page addresses
+(`server/card_import.py`), never card data or pictures.
+
 ## Repository layout
 
 - `engine/BASE`: the engine commit the patches apply to.
