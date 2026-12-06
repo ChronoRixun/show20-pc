@@ -129,6 +129,10 @@ def match_outcome(result, mine, rival):
 
 
 def arena_roster(groups):
+    # Play vs CPU's roster reader (0x138b9b0) builds every batting order from the rwodh_*/lwodh_*
+    # fields only, so a DH never bats there. Sending the DH order in those fields was tried on
+    # 2026-12-06 (walk-20261206-003627): the client put the starting pitcher in the DH's batting
+    # slot instead, so the no-DH fields keep the pitcher-bats order.
     roster = ET.Element("arena_players")
     rows = [card for group in GROUP_SIZES for card, _, _ in groups[group]]
     roster.set("total", str(len(rows)))
