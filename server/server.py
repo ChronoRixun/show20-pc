@@ -14,7 +14,9 @@ from xml.sax.saxutils import escape
 from Crypto.Cipher import PKCS1_v1_5
 from Crypto.PublicKey import RSA
 
-from card_import import cache_from_profile_dir, load_imported, merge_stand_ins
+from card_import import (
+    cache_from_profile_dir, load_imported, load_imported_ratings, merge_live_ratings, merge_stand_ins,
+)
 from cards import CATALOGUE, CATALOGUE_108
 from conquest import CONQUEST_ROUTES, MAP_WRITES, Conquest
 from cpu import CPU_ROUTES, DIFFICULTIES, CpuGames
@@ -477,7 +479,7 @@ def main():
     parser.add_argument("--card-catalog", type=Path, help="Override the selected version's card catalogue")
     parser.add_argument("--roster-source", type=Path, help="FRONTEND/STATS directory for the selected version")
     parser.add_argument("--import-cache", type=Path,
-                        help="Imported special cards (card_import.py); the launcher layout finds data/import-cache itself")
+                        help="Imported cards and Live ratings; the launcher layout finds data/import-cache itself")
     args = parser.parse_args()
     if not 1 <= args.port <= 65535 or not 0 <= args.ping <= 60:
         parser.error("port must be 1–65535 and ping must be 0–60 seconds")
@@ -498,12 +500,18 @@ def main():
                 catalog_path = None
             catalog = load_catalog(catalog_path)
             imported = {}
-            found = load_imported(args.import_cache or cache_from_profile_dir(PROFILE_DIR))
+            import_cache = args.import_cache or cache_from_profile_dir(PROFILE_DIR)
+            found = load_imported(import_cache)
             if found is not None:
                 day, records = found
                 imported = merge_stand_ins(catalog, records)
                 print(f"[show20] imported special cards={len(imported)} records={len(records)} date={day} "
                       "(INFERRED stand-ins)", flush=True)
+            ratings = load_imported_ratings(import_cache)
+            if ratings is not None:
+                day, records = ratings
+                updated = merge_live_ratings(catalog, records)
+                print(f"[show20] updated Live cards={updated} records={len(records)} date={day}", flush=True)
             profile = LocalProfile(profile_path,
                                    starting_stubs=args.starting_stubs, starting_tickets=args.starting_tickets,
                                    collection=args.collection, catalog=catalog, imported=imported)

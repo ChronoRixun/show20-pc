@@ -1,8 +1,9 @@
-"""Opt-in import of archived Show 20 special cards for the local server.
+"""Import archived Show 20 special cards and optional Live ratings for the local server.
 
 Usage (run by the launcher with the server folder as the working directory):
 
     python -u card_import.py import-cards --install <install root> [--pictures]
+    python -u card_import.py import-ratings --install <install root> [--pictures]
 
 The curated list CARD_LIST (end of this file) names 360 special editions that are missing from the
 disc catalogue. It holds only facts that identify each page: the ShowZone page slug, the official
@@ -10,23 +11,32 @@ item UUID (the ShowZone card id is the UUID plus "-20"), a Wayback Machine captu
 the disc player to clone. No ratings, names or biographies are shipped. This
 script reads each page from the Wayback Machine's replay of showzone.gg
 (https://web.archive.org/web/<capture>id_/https://showzone.gg/players/<slug>), one request every
-3-5 seconds, and keeps what it extracts in <install>/data/import-cache/. --pictures is accepted
+3-5 seconds per worker, and keeps what it extracts in <install>/data/import-cache/. --pictures is accepted
 for the launcher and ignored: card art comes from the player's own game files.
 
 The server merges a complete import at start (merge_stand_ins). Each card is an INFERRED local
 stand-in: the disc player's card (appearance, animations, art handles, pitches, quirks) with the
 archived OVR, ratings, edition, team, rarity and positions laid over it.
 
-Exit codes: 0 complete, 2 network failure (pages kept, rerun resumes), 1 any other failure.
+RATINGS_LIST identifies archived pages and their disc Live item IDs. The two commands work
+independently. The server overlays a complete Live import on the existing disc cards in memory.
+
+Exit codes: 0 complete (may omit unavailable content), 2 network pending, 1 any other failure.
 """
 
 import argparse
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import contextmanager
 import datetime
+from email.utils import parsedate_to_datetime
+import hashlib
 import json
+import math
 import os
 import random
 import re
 import sys
+import threading
 import time
 import uuid as uuidlib
 import zlib
@@ -43,6 +53,9 @@ CACHE = Path("data") / "import-cache"
 SERVER_DATA = Path("data") / "profiles" / "default" / "server"
 PAGES = "showzone-pages"
 CARDS_FILE = "showzone-cards.json"
+LIVE_PAGES = "showzone-live-pages"
+LIVE_FILE = "showzone-live-ratings.json"
+RATINGS_ROOT = "ratings"
 RECORD_FORMAT = 1
 DATE = re.compile(r"\d{4}-\d{2}-\d{2}\Z")
 UUID = re.compile(r"[0-9a-f]{32}\Z")
@@ -57,6 +70,11 @@ MAX_PAGE = 8 * 1024 * 1024
 TIMEOUT = 60
 TRIES = 5
 PAUSE = (3.0, 5.0)
+WORKERS = 2
+MAX_CONSECUTIVE_NETWORK_FAILURES = 3
+# Game versions in play order. A list entry may name the first version whose disc has its base card.
+VERSIONS = ("1.00", "1.08")
+PLAYED = "1.00"  # the version the launcher runs
 
 # Local item IDs for stand-ins (documented in dd-entry.md). Disc cards use 1,000,000 + roster id,
 # archived official cards 2,000,000 to 1,001,999,999, pack offers and instances 1.6e9 and above.
@@ -151,17 +169,38 @@ def load_list(text=None):
         raise ValueError("invalid special card list")
     entries, seen, ids = [], set(), set()
     for fields in lines:
-        if (len(fields) != 4 or not SLUG.fullmatch(fields[0]) or not UUID.fullmatch(fields[1])
+        if (len(fields) not in (4, 5) or not SLUG.fullmatch(fields[0]) or not UUID.fullmatch(fields[1])
                 or not CAPTURE.fullmatch(fields[2]) or not fields[3].isdigit()
-                or not 1_000_000 < int(fields[3]) < 2_000_000):
+                or not 1_000_000 < int(fields[3]) < 2_000_000
+                or (len(fields) == 5 and fields[4] not in VERSIONS)):
             raise ValueError("invalid special card list entry")
         entry = {"id": fields[1] + "-20", "slug": fields[0], "uuid": fields[1], "capture": fields[2],
-                 "base": int(fields[3])}
+                 "base": int(fields[3]),
+                 "versions": VERSIONS[VERSIONS.index(fields[4]):] if len(fields) == 5 else VERSIONS}
         entries.append(entry)
         if entry["uuid"] in seen or stand_in_id(entry["uuid"]) in ids:
             raise ValueError("duplicate special card list entry")
         seen.add(entry["uuid"])
         ids.add(stand_in_id(entry["uuid"]))
+    return entries
+
+
+def load_ratings_list(text=None):
+    """Parse the four identifying facts for each archived Live ratings page."""
+    lines = [line.split() for line in (RATINGS_LIST if text is None else text).splitlines()
+             if line.strip() and not line.lstrip().startswith("#")]
+    if not 0 < len(lines) <= 5000:
+        raise ValueError("invalid Live ratings list")
+    entries = []
+    for fields in lines:
+        if (len(fields) != 4 or not SLUG.fullmatch(fields[0]) or fields[0].split("-")[2] != "live"
+                or not UUID.fullmatch(fields[1]) or not CAPTURE.fullmatch(fields[2])
+                or not re.fullmatch(r"1[0-9]{6}", fields[3]) or int(fields[3]) <= 1_000_000):
+            raise ValueError("invalid Live ratings list entry")
+        slug, item_uuid, capture, base = fields
+        entries.append(dict(id=item_uuid + "-20", slug=slug, uuid=item_uuid, capture=capture, base=int(base)))
+    if any(len({entry[key] for entry in entries}) != len(entries) for key in ("slug", "uuid", "base")):
+        raise ValueError("duplicate Live ratings list entry")
     return entries
 
 
@@ -220,6 +259,8 @@ def extract(player, entry, capture, fetched):
             ratings[field] = value
     secondary = player.get("display_secondary_positions") or []
     team = player.get("team") or ""
+    if not isinstance(team, str):
+        raise BadPage("page has an invalid team")
     record = {
         "format": RECORD_FORMAT, "uuid": entry["uuid"], "id": entry["id"], "slug": entry["slug"],
         "base": entry["base"], "ovr": player.get("overall"), "rarity": player.get("rarity"),
@@ -266,13 +307,29 @@ def validate_record(record, entry=None):
     return record
 
 
+def validate_live_record(record, entry):
+    """Validate the archived card and its binding to the curated disc item."""
+    checked = validate_record(record, entry)
+    if (record["base"] != entry["base"] or checked["series"] != "Live"
+            or not any(value is not None for value in checked["ratings"].values())):
+        raise BadPage("invalid Live ratings record")
+    return checked
+
+
 class ArchiveRedirect(HTTPRedirectHandler):
-    """Follow the archive's redirect to a nearby capture of the same page, nothing else."""
+    """Accept at most one archive redirect to a nearby capture of the same page."""
+
+    max_redirections = 1
+
+    def __init__(self, pause=None):
+        self.pause = pause
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         old, new = REDIRECT.fullmatch(req.full_url), REDIRECT.fullmatch(newurl)
         if not old or not new or old.group(2) != new.group(2):
             raise BadPage("unexpected redirect away from the archived page")
+        if self.pause is not None:
+            self.pause()
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
@@ -291,20 +348,61 @@ def read_body(reply):
     return data
 
 
+def retry_delay(header, default, *, now=None):
+    if not header:
+        return default
+    if header.isascii() and header.isdecimal():
+        return max(default, int(header))
+    try:
+        stamp = parsedate_to_datetime(header)
+        current = now() if now is not None else datetime.datetime.now(datetime.timezone.utc)
+        return max(default, math.ceil((stamp - current).total_seconds()))
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+class ArchiveBackoff:
+    """Share archive cooldown across download workers."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.until = 0.0
+
+    def defer(self, until):
+        with self.lock:
+            self.until = max(self.until, until)
+
+    def wait(self, sleep, clock):
+        while True:
+            with self.lock:
+                remaining = self.until - clock()
+            if remaining <= 0:
+                return
+            sleep(remaining)
+
+
 class Fetch:
     """One archive request at a time, 3-5 s apart, with exponential back-off on refusals."""
 
-    def __init__(self, *, sleep=time.sleep, clock=time.monotonic, pause=PAUSE, tries=TRIES, opener=None):
+    def __init__(self, *, sleep=time.sleep, clock=time.monotonic, pause=PAUSE, tries=TRIES, opener=None,
+                 backoff=None):
         self.sleep = sleep
         self.clock = clock
         self.pause = pause
         self.tries = tries
-        self.opener = opener or build_opener(ArchiveRedirect())
+        self.backoff = backoff
+        self.opener = opener or build_opener(ArchiveRedirect(self.wait_for_redirect))
         self.last = None
 
     def wait(self):
         if self.last is not None:
             self.sleep(max(0.0, random.uniform(*self.pause) - (self.clock() - self.last)))
+        if self.backoff is not None:
+            self.backoff.wait(self.sleep, self.clock)
+
+    def wait_for_redirect(self):
+        self.last = self.clock()
+        self.wait()
 
     def __call__(self, url):
         """Returns (final URL, body), or None when the archive has no such capture."""
@@ -322,12 +420,15 @@ class Fetch:
                 if error.code != 429 and error.code < 500:
                     raise NetworkError(f"HTTP {error.code}") from None
                 problem = f"HTTP {error.code}"
-                after = (error.headers.get("Retry-After") or "") if error.headers else ""
-                wait = min(max(delay, int(after)), 600) if after.isdecimal() else delay
+                after = error.headers.get("Retry-After") if error.headers else None
+                wait = retry_delay(after, delay)
+                print(f"import: archive HTTP {error.code}, backing off", file=sys.stderr, flush=True)
+                if self.backoff is not None:
+                    self.backoff.defer(self.clock() + wait)
             except (URLError, TimeoutError, ConnectionError, HTTPException, OSError) as error:
                 if isinstance(error, URLError) and isinstance(error.reason, BadPage):
                     raise error.reason from None
-                problem = str(getattr(error, "reason", error)) or type(error).__name__
+                problem = type(getattr(error, "reason", error)).__name__
                 wait = delay
             finally:
                 # The pause runs from the end of one request to the start of the next.
@@ -356,12 +457,16 @@ def atomic_write(path, data):
 
 
 def write_json(path, value):
-    atomic_write(path, (json.dumps(value, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
+    atomic_write(path, json_bytes(value))
 
 
-def read_cached(path, entry):
+def json_bytes(value):
+    return (json.dumps(value, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+def read_cached(path, entry, validate=validate_record):
     try:
-        return validate_record(json.loads(path.read_text(encoding="utf-8")), entry)
+        return validate(json.loads(path.read_text(encoding="utf-8")), entry)
     except (OSError, ValueError):
         return None
 
@@ -382,90 +487,272 @@ def utc_now():
     return datetime.datetime.now(datetime.timezone.utc)
 
 
-def import_cards(install, *, entries=None, fetch=None, output=print, now=utc_now):
-    """Fetch or replay every listed page, then write the dated completion record. Returns the card count."""
+def _fetch_page(entry, *, live, fetch, now):
+    try:
+        reply = fetch(replay_url(entry))
+    except BadPage as error:
+        # Without a readable replay, we cannot tell whether the card data is absent.
+        raise NetworkError(str(error)) from error
+    if reply is None:
+        raise BadPage("no archived capture")
+    final, body = reply
+    match = REDIRECT.fullmatch(final or "")
+    capture = match.group(1) if match and match.group(2) == entry["slug"] else entry["capture"]
+    player = parse_html(body.decode("utf-8", "replace"))
+    if player is None:
+        raise BadPage("page has no card data")
+    if live and any(source not in player for source, _ in RATING_MAP):
+        raise BadPage("page has incomplete Live ratings")
+    record = extract(player, entry, capture, now().isoformat())
+    return validate_live_record(record, entry) if live else record
+
+
+def _download(cache, step, entries, *, fetch, output, now):
+    live = step == "ratings"
+    pages = cache / (LIVE_PAGES if live else PAGES)
+    progress_path = cache / f"{step}-progress.json"
+    validate = validate_live_record if live else validate_record
+    start = time.monotonic()
+    records, pending = {}, []
+    for number, entry in enumerate(entries):
+        record = read_cached(pages / f"{entry['uuid']}.json", entry, validate)
+        if record is None:
+            pending.append((number, entry))
+        else:
+            records[number] = record
+    total = len(entries)
+    processed, failed, content_failed, attempted = 0, 0, 0, 0
+
+    def progress(eta):
+        nonlocal processed
+        processed += 1
+        event = {"step": step, "done": processed - failed, "total": total, "failed": failed,
+                 "eta_s": eta, "elapsed_s": int(time.monotonic() - start)}
+        write_json(progress_path, event)
+        output(f"import: page {processed}/{total}")
+        output("progress: " + json.dumps(event, separators=(",", ":")))
+
+    if records:
+        output(f"import: reused {len(records)} pages from an earlier import")
+        for _ in records:
+            progress(None if pending else 0)
+    if not pending:
+        return list(records.values()), 0
+
+    worker = threading.local()
+    backoff = ArchiveBackoff()
+
+    def download(entry):
+        if fetch is None and not hasattr(worker, "fetch"):
+            worker.fetch = Fetch(backoff=backoff)
+        try:
+            record = _fetch_page(entry, live=live, fetch=fetch if fetch is not None else worker.fetch, now=now)
+        except (BadPage, NetworkError) as error:
+            return None, error
+        write_json(pages / f"{entry['uuid']}.json", record)
+        return record, None
+
+    network_start = time.monotonic()
+    network_errors = 0
+    stop = False
+
+    def finish(number, entry, result):
+        nonlocal failed, content_failed, attempted, network_errors, stop
+        record, error = result
+        attempted += 1
+        network_errors = network_errors + 1 if isinstance(error, NetworkError) else 0
+        stop = stop or network_errors >= MAX_CONSECUTIVE_NETWORK_FAILURES
+        if error is None:
+            records[number] = record
+        else:
+            failed += 1
+            if isinstance(error, BadPage):
+                content_failed += 1
+            print(f"import: skipped {step} page {entry['uuid']}: {error}", file=sys.stderr, flush=True)
+        remaining = len(pending) - attempted
+        eta = None if stop and remaining else math.ceil((time.monotonic() - network_start) * remaining / attempted)
+        progress(eta)
+
+    if fetch is not None:
+        for number, entry in pending:
+            finish(number, entry, download(entry))
+            if stop:
+                break
+    else:
+        queue = iter(pending)
+        in_flight = {}
+        with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+            def dispatch():
+                next_page = next(queue, None)
+                if next_page is not None:
+                    number, entry = next_page
+                    in_flight[pool.submit(download, entry)] = (number, entry)
+
+            for _ in range(WORKERS):
+                dispatch()
+            while in_flight:
+                done, _ = wait(in_flight, return_when=FIRST_COMPLETED)
+                for task in done:
+                    number, entry = in_flight.pop(task)
+                    finish(number, entry, task.result())
+                if not stop:
+                    for _ in done:
+                        dispatch()
+    if stop and attempted < len(pending):
+        output("import: paused after repeated archive or network failures")
+    return [records[number] for number in sorted(records)], content_failed
+
+
+def _publish(folder, manifest_name, records_name, manifest, records):
+    """Write the immutable payload first. The manifest replacement publishes it."""
+    data = json_bytes(records)
+    stem = Path(records_name).stem
+    filename = f"{stem}.{hashlib.sha256(data).hexdigest()}.json"
+    atomic_write(folder / filename, data)
+    write_json(folder / manifest_name, dict(manifest, records_file=filename))
+
+
+def _run_import(install, step, entries, *, fetch, output, now):
     install = Path(install)
     if not install.is_dir():
         raise ValueError("the install folder does not exist")
-    entries = load_list() if entries is None else entries
-    fetch = fetch or Fetch()
     cache, _ = install_paths(install)
-    pages = cache / PAGES
-    pages.mkdir(parents=True, exist_ok=True)
-    total = len(entries)
-    cached = [read_cached(pages / f"{entry['uuid']}.json", entry) for entry in entries]
-    reused = sum(record is not None for record in cached)
-    if reused:
-        output(f"import: reused {reused} pages from an earlier import")
-    records, skipped = [], 0
-    for number, (entry, record) in enumerate(zip(entries, cached), 1):
-        if record is None:
-            try:
-                fetched = fetch(replay_url(entry))
-            except BadPage as error:
-                print(f"import: skipped {entry['slug']}: {error}", file=sys.stderr, flush=True)
-                fetched = False
-            stamp = now().isoformat()
-            if fetched:
-                final, body = fetched
-                match = REDIRECT.fullmatch(final or "")
-                capture = match.group(1) if match and match.group(2) == entry["slug"] else entry["capture"]
-                try:
-                    player = parse_html(body.decode("utf-8", "replace"))
-                    if player is None:
-                        raise BadPage("page has no card data")
-                    record = extract(player, entry, capture, stamp)
-                except BadPage as error:
-                    print(f"import: skipped {entry['slug']}: {error}", file=sys.stderr, flush=True)
-                else:
-                    write_json(pages / f"{entry['uuid']}.json", record)
-            elif fetched is None:
-                print(f"import: skipped {entry['slug']}: no archived capture", file=sys.stderr, flush=True)
-        if record is not None:
-            records.append(record)
-        else:
-            skipped += 1
-        output(f"import: page {number}/{total}")
-    bases = disc_bases(install)
-    count = sum(bases is None or record["base"] in bases for record in records)
-    finished = now()
-    day = finished.date().isoformat()
-    folder = cache / day
-    write_json(folder / CARDS_FILE, records)
-    write_json(folder / "manifest.json", {
-        "complete": True, "cards": count, "date": day, "finished_utc": finished.isoformat(),
-        "records": len(records), "skipped": skipped, "pages": total,
-        "source": "web.archive.org replay of showzone.gg card pages",
-    })
-    output(f"import: done {count} cards")
-    return count
+    rows, content_failed = _download(cache, step, entries, fetch=fetch, output=output, now=now)
+    finished = now().astimezone(datetime.timezone.utc)
+    date = finished.date().isoformat()
+    remaining = len(entries) - len(rows)
+    network_pending = remaining - content_failed
+    count = len(rows)
+    manifest = {"complete": True, "date": date, "finished_utc": finished.isoformat(), "records": len(rows),
+                "missing": content_failed, "pages": len(entries), "partial": content_failed > 0,
+                "source": "web.archive.org replay of showzone.gg card pages"}
+    if step == "cards":
+        bases = disc_bases(install)
+        versions = {entry["uuid"]: entry.get("versions", VERSIONS) for entry in entries}
+        by_version = {version: sum(version in versions[row["uuid"]] for row in rows) for version in VERSIONS}
+        count = by_version[PLAYED] if bases is None else sum(row["base"] in bases for row in rows)
+        manifest.update(cards=count, skipped=content_failed, cards_by_version=by_version)
+        folder, records_file = cache / date, CARDS_FILE
+    else:
+        manifest["ratings"] = count
+        folder, records_file = cache / RATINGS_ROOT / date, LIVE_FILE
+    if not network_pending:
+        _publish(folder, "manifest.json", records_file, manifest, rows)
+    if remaining:
+        output(f"import: {len(rows)} of {len(entries)} {step} pages done, run again to get the rest")
+    output(f"import: done {count} {step}")
+    return count, network_pending
+
+
+def import_cards(install, *, entries=None, fetch=None, output=print, now=utc_now):
+    """Run the special-card download and return (buildable card count, network-pending pages)."""
+    entries = load_list() if entries is None else entries
+    return _run_import(install, "cards", entries, fetch=fetch, output=output, now=now)
+
+
+def import_ratings(install, *, entries=None, fetch=None, output=print, now=utc_now):
+    """Run the Live ratings download and return (validated ratings count, network-pending pages)."""
+    entries = load_ratings_list() if entries is None else entries
+    return _run_import(install, "ratings", entries, fetch=fetch, output=output, now=now)
+
+
+def _dated_folders(cache):
+    if cache is None:
+        return []
+    try:
+        return sorted((path for path in Path(cache).iterdir() if DATE.fullmatch(path.name)), reverse=True)
+    except OSError:
+        return []
+
+
+def _read_manifest(folder, name):
+    path = folder / name
+    if path.stat().st_size > 64 * 1024:
+        raise ValueError("import manifest exceeds the size limit")
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict) or manifest.get("date") != folder.name:
+        raise ValueError("invalid import manifest")
+    return manifest
+
+
+def _read_payload(folder, manifest, legacy_name):
+    if "records_file" not in manifest:
+        path = folder / legacy_name
+    else:
+        filename = manifest["records_file"]
+        stem = Path(legacy_name).stem
+        if not isinstance(filename, str) or not re.fullmatch(re.escape(stem) + r"\.[0-9a-f]{64}\.json", filename):
+            raise ValueError("invalid import payload path")
+        path = folder / filename
+    if path.stat().st_size > MAX_PAGE:
+        raise ValueError("import payload exceeds the size limit")
+    data = path.read_bytes()
+    if "records_file" in manifest and path.stem.rsplit(".", 1)[1] != hashlib.sha256(data).hexdigest():
+        raise ValueError("import payload digest mismatch")
+    rows = json.loads(data.decode("utf-8"))
+    if not isinstance(rows, list) or len(rows) > 5000:
+        raise ValueError("invalid import payload")
+    if "records_file" in manifest and (type(manifest.get("records")) is not int or manifest["records"] != len(rows)):
+        raise ValueError("import payload count mismatch")
+    return rows
 
 
 def load_imported(cache):
-    """Records of the newest complete import under an import-cache folder: (date, records) or None."""
-    cache = Path(cache) if cache is not None else None
-    if cache is None or not cache.is_dir():
-        return None
-    for folder in sorted((path for path in cache.iterdir() if DATE.fullmatch(path.name)), reverse=True):
+    """Return the newest usable cards import, including a successful subset."""
+    for folder in _dated_folders(cache):
         try:
-            manifest_path = folder / "manifest.json"
-            if manifest_path.stat().st_size > 64 * 1024:
+            manifest = _read_manifest(folder, "manifest.json")
+            if manifest.get("complete") is not True:
                 continue
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            if not isinstance(manifest, dict) or manifest.get("complete") is not True or manifest.get("date") != folder.name:
-                continue
-            rows = json.loads((folder / CARDS_FILE).read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if not isinstance(rows, list) or len(rows) > 5000:
+            rows = _read_payload(folder, manifest, CARDS_FILE)
+        except (OSError, ValueError, RecursionError):
             continue
         records = []
         for row in rows:
             try:
                 records.append(validate_record(row))
             except BadPage:
+                if "records_file" in manifest:
+                    break
+        else:
+            return folder.name, records
+    return None
+
+
+def load_imported_ratings(cache, *, entries=None):
+    """Return the newest complete snapshot matching the Live list, or None."""
+    if cache is None:
+        return None
+    folders = _dated_folders(Path(cache) / RATINGS_ROOT)
+    if not folders:
+        return None
+    entries = load_ratings_list() if entries is None else entries
+    expected = {entry["uuid"]: entry for entry in entries}
+    for folder in folders:
+        try:
+            snapshot = _read_manifest(folder, "manifest.json")
+            ratings, missing = snapshot.get("ratings"), snapshot.get("missing")
+            if (snapshot.get("complete") is not True or type(ratings) is not int or type(missing) is not int
+                    or ratings < 0 or missing < 0 or ratings + missing != len(expected)
+                    or "records_file" not in snapshot):
                 continue
-        return folder.name, records
+            stamp = datetime.datetime.fromisoformat(snapshot.get("finished_utc", ""))
+            if stamp.utcoffset() != datetime.timedelta(0) or stamp.date().isoformat() != folder.name:
+                continue
+            rows = _read_payload(folder, snapshot, LIVE_FILE)
+            if len(rows) != ratings:
+                continue
+            records = {}
+            for row in rows:
+                if not isinstance(row, dict) or not isinstance(row.get("uuid"), str):
+                    raise BadPage("invalid Live ratings record")
+                item_uuid = row["uuid"]
+                if item_uuid in records or item_uuid not in expected:
+                    raise BadPage("unexpected Live ratings record")
+                records[item_uuid] = validate_live_record(row, expected[item_uuid])
+        except (OSError, TypeError, ValueError, RecursionError):
+            continue
+        return folder.name, list(records.values())
     return None
 
 
@@ -476,6 +763,43 @@ def _club_ids(catalog):
         if team.isdigit() and int(team) < 30 and card.get("team_name"):
             clubs.setdefault(card["team_name"], team)
     return clubs
+
+
+def _card_pitches(card):
+    try:
+        _, pitch_types, pitcher_ratings = card["player_attributes"].split("|")
+        pitch = bytes(int(value) for value in (pitch_types + "," + pitcher_ratings).split(","))
+    except (KeyError, ValueError):
+        return None
+    if len(pitch) == 30 and all(field in card for field in RATINGS + PITCHER_RATINGS):
+        return pitch
+    return None
+
+
+def _with_ratings(base, record):
+    card = dict(base, rank=record["ovr"])
+    card.update({field: value for field, value in record["ratings"].items() if value is not None})
+    return card
+
+
+def merge_live_ratings(catalog, records):
+    """Overlay a validated Live import in memory, preserving disc identities and rarity."""
+    updated = {}
+    for record in records:
+        item = str(record["base"])
+        if item not in catalog:
+            continue  # Some disc IDs only exist in the update catalogue.
+        base, starter = catalog[item]
+        if base.get("series") != "Live" or record["pitcher"] != (base.get("position") == "0"):
+            return 0
+        pitch = _card_pitches(base)
+        if pitch is None:
+            return 0
+        card = _with_ratings(base, record)
+        pack_ratings(card, pitch)
+        updated[item] = ({key: str(value) for key, value in card.items()}, starter)
+    catalog.update(updated)
+    return len(updated)
 
 
 def merge_stand_ins(catalog, records):
@@ -493,19 +817,12 @@ def merge_stand_ins(catalog, records):
         if item in catalog or record["uuid"] in known or entry is None:
             continue
         base = entry[0]
-        try:
-            _, pitch_types, pitcher_ratings = base["player_attributes"].split("|")
-            pitch = bytes(int(value) for value in (pitch_types + "," + pitcher_ratings).split(","))
-        except (KeyError, ValueError):
+        pitch = _card_pitches(base)
+        if pitch is None:
             continue
-        if len(pitch) != 30 or not all(field in base for field in RATINGS + PITCHER_RATINGS):
-            continue
-        card = dict(base)
-        for field, value in record["ratings"].items():
-            if value is not None:
-                card[field] = value
+        card = _with_ratings(base, record)
         label, series_id = SERIES.get(record["series"], (record["series"], 0))
-        card.update(id=item, actionshot_id=item, uuid=record["uuid"], rank=record["ovr"],
+        card.update(id=item, actionshot_id=item, uuid=record["uuid"],
                     rarity_id=RARITY.get(record["rarity"], fallback_rarity(record["ovr"])),
                     series=label, series_name=label, series_id=series_id)
         team = clubs.get(record["team"])
@@ -539,21 +856,41 @@ class _Parser(argparse.ArgumentParser):
         self.exit(1, f"import: {message}\n")
 
 
-def main(argv=None):
-    parser = _Parser(description="Download archived Show 20 special cards for the local server.")
-    parser.add_argument("action", choices=("import-cards",))
+@contextmanager
+def import_lock(install):
+    """Keep a single archive download active per install, with a lock the OS releases on exit."""
+    if not install.is_dir():
+        raise ValueError("the install folder does not exist")
+    cache, _ = install_paths(install)
+    cache.mkdir(parents=True, exist_ok=True)
+    with (cache / "import.lock").open("a+b") as lock:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise ValueError("another archive download is running for this install") from None
+        yield
+
+
+def main(argv=None, *, fetch=None):
+    parser = _Parser(description="Download archived Show 20 special cards and Live ratings for the local server.")
+    parser.add_argument("action", choices=("import-cards", "import-ratings"))
     parser.add_argument("--install", type=Path, required=True)
     parser.add_argument("--pictures", action="store_true", help="Accepted and ignored; art comes from the game files")
     args = parser.parse_args(argv)
     try:
-        import_cards(args.install, output=lambda line: print(line, flush=True))
-    except NetworkError as error:
-        print(f"import: network error: {error}", file=sys.stderr, flush=True)
-        return 2
+        action = import_cards if args.action == "import-cards" else import_ratings
+        with import_lock(args.install):
+            _, network_pending = action(args.install, fetch=fetch, output=lambda line: print(line, flush=True))
     except (OSError, ValueError) as error:
         print(f"import: {error}", file=sys.stderr, flush=True)
         return 1
-    return 0
+    return 2 if network_pending else 0
 
 
 # The curated list: ShowZone page slug, official item UUID, Wayback capture timestamp, and the local
@@ -561,7 +898,8 @@ def main(argv=None):
 # https://web.archive.org/web/<capture>id_/https://showzone.gg/players/<slug>. Base players were
 # chosen by pitcher or hitter, throwing and batting hand and height, then by era: youngest body for
 # Rookie, Breakout, Future Stars and Prospect, oldest for Veteran, then the card's club, the disc's
-# flashback body when the Live club differs, then position.
+# flashback body when the Live club differs, then position. An optional fifth field names the first
+# game version whose disc has the base card (1.08 for a base the 1.00 disc lacks).
 CARD_LIST = """
 20-72-rookie-carlos-gonzalez 285440c1920db8887db5645e46429ac4 20250712164247 1008644
 20-72-rookie-javier-baez 8a09b9e6a6b138365de11987319c4aab 20250716085907 1015338
@@ -661,7 +999,7 @@ CARD_LIST = """
 20-89-face-of-the-franchise-matt-olson e26042b30aef850d108a5014d1f3fe6c 20250807094722 1016255
 20-89-face-of-the-franchise-ozzie-albies d13abd6e45a03b13d31e7d34d6f1c767 20251214040636 1016270
 20-89-monthly-awards-chase-anderson ee48b036c553073e2d4ac9828ee87625 20250708111056 1015467
-20-89-prospect-bobby-witt-jr 363b27721bc30b0327f475f174615752 20260308230316 1018935
+20-89-prospect-bobby-witt-jr 363b27721bc30b0327f475f174615752 20260308230316 1018935 1.08
 20-89-prospect-jarred-kelenic abe7868349df7ee546f08c7b17837400 20250916141605 1018515
 20-89-prospect-nate-pearson e4c72549fee9063d8aa8f9b6c0b621af 20250807004313 1018205
 20-90-all-star-rich-gossage 6aa1c1a875889044ebf43dfe844c7bc1 20260117070551 1016829
@@ -925,6 +1263,476 @@ CARD_LIST = """
 20-99-signature-ryne-sandberg da4b6c9de8b0a3adf66759c0fcbef5db 20260308051007 1008028
 """
 
+
+# Archived Live ratings: ShowZone slug, official item UUID, capture timestamp, disc Live item id.
+# Two rows were removed because their archived captures hold no card data.
+RATINGS_LIST = """
+20-50-live-joe-mantiply 771a83c3aab78a8115be5e2e93d2b534 20250714092724 1016243
+20-50-live-jose-fernandez bd71244c9e7f8c7835251fa4c63a4996 20250908103214 1016932
+20-50-live-ronald-pena a12f16f776b4474dc5c342c48b254df2 20260120211100 1017337
+20-51-live-aaron-slegers bac146ef43c3c4fd224c5444e60faa93 20250208170127 1016503
+20-51-live-allen-webster ad0e1110d4470fa5d4b1481688337b26 20260217204534 1015147
+20-51-live-james-norwood d2328daaa6a0a581028bda7a8d069510 20250617165000 1016794
+20-51-live-luis-oviedo 4bf2f4056dadc488484d7ae8a8aa5b1c 20250210195906 1018838
+20-51-live-sam-coonrod effd6e9cd3f0b5bce88107b4cbcd4a8b 20241213022102 1017111
+20-52-live-josh-sborz f1291fd5dfbeaea377eaad66b2623961 20250617161326 1017066
+20-52-live-kurt-hoekstra 7e7bd5a0f24d768d84aff7ec4ebb04f6 20250426050958 1017585
+20-53-live-colten-brewer 1ff499dfd246597828e415c43589fb4f 20260308053114 1016684
+20-53-live-kevin-ginkel 0c24bb115003e07539daeb5370faf136 20250208065622 1017233
+20-53-live-taylor-guilbeau c7c9a9e56779cc8e8a35f5507c5bd939 20250712104017 1017249
+20-54-live-ian-hamilton 33ba731f56849d09c6ba6947245b1df9 20241206181949 1016937
+20-54-live-javy-a-guerra d348734a9ee240ebc4c0937a6e755621 20250617223534 1016716
+20-54-live-miguel-del-pozo 37a58819258c4653097f0f9ee6b5aa3d 20260214232940 1017251
+20-54-live-nick-hernandez 7a57c8365d08d6e59766f52df5d95881 20250805132742 1017404
+20-54-live-parker-markel 1af811e7b980f0101940cface13124d4 20250218131525 1017098
+20-54-live-randy-rosario c3fbc138598bb208f9a02bff183976c3 20251010061924 1016413
+20-54-live-robert-dugger 99b824ede6546f5b83b7d2b66e4d8042 20250621180146 1017232
+20-54-live-tyler-higgins be3c7fe586ab8b69887e6b0f52bfe9b9 20260216175453 1018014
+20-55-live-anderson-polanco 32075cd98185a51c9d1b2733971a1713 20260308040025 1017899
+20-55-live-cody-sedlock 7319ab82e4a5fee3bae412ef5a94277c 20260218182744 1018604
+20-55-live-dillon-maples 807288f81a9916731097e87fcd150282 20250209050253 1016533
+20-55-live-dylan-lee c9853b7f3e79b470ccdafbb73b8f5dad 20250803120454 1018283
+20-55-live-jackson-mcclelland 1728d501a3f6b21fc9c23f45b43a10f7 20250712002039 1018197
+20-55-live-jd-hammer a2d9c0fd6720cd8a8684dd52ef32deb8 20260213093814 1017112
+20-55-live-joel-cesar 61a503752c569b478fb36a5427e14afa 20251112195652 1018134
+20-55-live-jp-feyereisen 4f0c0b780223804e12d97832d172a363 20250916105032 1017751
+20-55-live-lewis-thorpe 6384005339beaf4d6041491b9bb75bcc 20250708113556 1017173
+20-55-live-seth-elledge e6a01bad243e951417c655ab34e09f76 20250423090617 1017481
+20-55-live-terrance-gore 1ce04284ef15be769958c668292573b8 20250916160629 1015610
+20-55-live-vince-arobio 79a60ddd18a394faebab43aa57bc83e8 20250806220056 1018461
+20-55-live-wily-peralta 69ed689cb7316b5ca9e88c33cfc65b78 20250621180814 1014586
+20-56-live-branden-kline 8ac0b1aab32e3f93c68e275171f099b9 20250811021956 1017061
+20-56-live-chad-wallach 643d9e3a6e58bde642a3ee358ff7b63b 20250915010123 1016514
+20-56-live-chance-adams 0ed5055450adbd836945761a6fa43ee0 20250124042042 1016881
+20-56-live-david-sosebee 3a55a38f5f96deb7a6064d9dac177151 20260210084027 1017463
+20-56-live-jake-newberry 1f18933ca1e531c1eac9cccc4952a03b 20251118013800 1016917
+20-56-live-jason-alexander ec18f50d1daf3212ea3b33e7f884ce12 20250915010219 1018219
+20-56-live-kevin-maitan 25d55323f4e0a8da13ad296f41c8c574 20251009014735 1018804
+20-56-live-michel-baez c9535ee549d198a4b146a5a81e0a6450 20250710182158 1017202
+20-56-live-sam-williams e7bf1017621f65d4e7858af08b345bed 20241202125830 1018039
+20-56-live-sean-rodriguez eac5c2290889d8dcdb447d15336568f8 20260113102313 1008826
+20-56-live-thomas-mcilraith a55703897794aad1d95721677a93c826 20260210155708 1017980
+20-57-live-deolis-guerra 7209375983416cef4eb2d1007716ce7e 20250715070937 1015837
+20-57-live-dylan-davis 3154b34c13ecddb5ead7d817b058ebc1 20250717123409 1018342
+20-57-live-jesus-cruz 2937ad0c0fbd0054fe78eca0466fd677 20260118200821 1017477
+20-57-live-mitchell-tolman f783291f4748c86527b42f5ec3ffa9b6 20251014003328 1018168
+20-57-live-nolan-riggs 193c41415729c936d40a3a927872bef3 20260307184650 1018365
+20-57-live-reid-love c8b5d36d0dec07c3fd195e3544df6419 20250715010417 1018590
+20-57-live-stephen-tarpley 48f878c04b5815a87f9421ca27d6b49c 20250813002619 1016943
+20-57-live-tommy-nance 4ad9f7e1cf5cebb527c4e32e090bf902 20251111113421 1017849
+20-58-live-adderling-ruiz 4dad26de916a6570f06503163a4ab660 20250613063254 1017340
+20-58-live-alex-blandino 9732e202ad7af4dd76eecd5f978cc96e 20251116155430 1016682
+20-58-live-austin-adams c64e9c3927db744afc824dd2c8d81008 20250917201704 1015553
+20-58-live-blake-bivens de0710a8b5695c459f593e973732f87e 20260210154721 1017520
+20-58-live-carson-fulmer fd2dbdcd4dbbe9512ba1a119014f6a5c 20250623161428 1016157
+20-58-live-chance-sisco a8c53374ceb93e284a7bc60825255799 20260116190626 1016542
+20-58-live-chris-davis e5d0a99e3684733914f594116839e0c2 20250617171756 1008956
+20-58-live-cj-carter 80768ecc022663e2804589f5607a04d9 20250709053414 1018271
+20-58-live-daniel-camarena 74eccde1710c32f8ed1a5d6b3c26ab44 20250617225144 1017182
+20-58-live-david-freitas 85387a78160ec385df3dc4a589d62dd7 20250428185639 1016517
+20-58-live-jake-romanski 388966d8d6ed9d50cf2224bb52890be8 20250809214824 1017809
+20-58-live-jhoan-urena 90253ae61c07456e5fa65da0c0f17d9b 20250617162248 1018257
+20-58-live-joe-zanghi a1403d186f75b3ae39bd85be804b0116 20241202164325 1018003
+20-58-live-jose-cisnero 721884708856a1b9b60f770bbb79e790 20250916204939 1015143
+20-58-live-junior-fernandez e3dcbbd3700f2751672af339581d8fa3 20250217142632 1017242
+20-58-live-roemon-fields 5c2d8be7b4d5836ebf6e70455ba735df 20260306110154 1018185
+20-58-live-ryan-jeffers 16443e0c6f6e4a400fd0164b3c406170 20260123102820 1017711
+20-59-live-cody-ponce 489d2e63af438bd79fa555e00ba73e2a 20241208003739 1018159
+20-59-live-edward-cabrera 6a975ab39190974c74584462181a78d8 20251017143616 1018270
+20-59-live-francisco-liriano 6bd317c7e4bd9f801389bd8878d7d6f8 20260216171440 1003645
+20-59-live-hector-lujan 70511a1284530a38874efc696ec1ad26 20260213110502 1017717
+20-59-live-hector-santiago f2afe528c2c2f40295e93845a848b9dd 20250717130012 1014700
+20-59-live-jacob-condra-bogan dcae12740b8e5aada9483b428027d6e4 20250909184600 1017317
+20-59-live-mac-james 95831099d5d2171aea50c24de5332f73 20250614145441 1017534
+20-59-live-rafael-montero 6ec5953819c4a9de372a20282b4d7b98 20250708110412 1015362
+20-59-live-tyler-kinley ac277d3015e944fb761335665b83f5f4 20260122125123 1016654
+20-59-live-yeudy-garcia a37274fe2268a119c3fe913af5446ad9 20260121184521 1018140
+20-60-live-chad-sedio a2409913883bc192c1608d76c6a47596 20250711213153 1018562
+20-60-live-cooper-casad 5546524ac938e99381090b48365c0740 20241206204904 1018340
+20-60-live-franklin-perez f7e38046dc880ae3144b422c84cb83e5 20260305175936 1002930
+20-60-live-jose-suarez f470fdd03171fb2bfe46d29c9f3e9306 20250215104700 1017126
+20-60-live-kevin-mccarthy d5e9ba54e40b437fa3f565d71818581b 20251018171747 1016247
+20-60-live-lt-tolbert b45e759c405f0c30ca3b26dbae3f0424 20260216075125 1018123
+20-60-live-mitchell-white 0c117e6a0b3f700bd997a11500a5c2e2 20250806235833 1017650
+20-60-live-tom-hackimer 0b6412624cfd8ebee546fa2dc1db6945 20250620043301 1017708
+20-60-live-trevor-megill 741827c5530ba062a192fc83b86bbec8 20250617174346 1018019
+20-61-live-adam-conley 0e4b276ab6c5b327772e80cc543a0049 20251108160132 1015815
+20-61-live-alex-claudio 60a7799873854c9ccd549ec39c8efddf 20250719214039 1015582
+20-61-live-beau-burrows dc682fe74bcd4780c8b5592a127f7813 20250122184419 1018535
+20-61-live-david-rodriguez 75c0a8c5e57cae8ec9c7fcfeadd5331e 20260216122343 1017556
+20-61-live-franklin-barreto 15d1a16e5bc7257729c4927f93bb9747 20260216121002 1016428
+20-61-live-greg-weissert a5a0c5ac425e42b153a40f2395a98acb 20260212214941 1017467
+20-61-live-jacob-robson 82aa20a74dbe3e0e85c23ba8d645d3ce 20251111104224 1018560
+20-61-live-jake-peter 4bad5bff81a6c882200496950260a6e1 20251207001413 1017632
+20-61-live-jake-woodford 72ed91f272d521b8337e030fbb0d9810 20251115213824 1017517
+20-61-live-jo-jo-romero dcd1f29d5cf389f753b87b30f472c6f3 20251009015700 1017952
+20-61-live-nick-zammarelli 40ac95aeec79dd0944f40d8d4525fc9b 20251015030219 1018532
+20-61-live-sam-haggerty 0e9d48fe4fca69a47f5353d0a62333c2 20251213033430 1017274
+20-61-live-travis-demeritte 4ca1b8216b221669a9d9ef5c4900fda0 20250803122506 1017221
+20-61-live-vidal-brujan 16ecd261ac5088aee91078bf5225abd9 20250618025558 1017522
+20-62-live-andrew-wantz 4b2134c632519e481f1f2eb249d706ce 20250813074516 1018258
+20-62-live-dylan-covey 8ad23dfe1f0141fde8b615539dcd9a66 20250623163802 1016310
+20-62-live-ibandel-isabel 9926b3ed9e0bc20b2ed7f32711b8b45f 20250618181354 1018435
+20-62-live-jc-millan 626c8e06612900e985ac01abf663cc6f 20250418220958 1018288
+20-62-live-jonathan-loaisiga a4387208e38886fe95a8f8d4aa77157b 20250907144024 1016767
+20-62-live-jose-rojas 7451a2adba8556c1dd74192afb81fb07 20250617172522 1018250
+20-62-live-kyle-wright c6078c876ca28b1c764e7dce3fe86ed5 20250807154030 1016952
+20-62-live-leody-taveras 4d17ee846b4ff7813f91cf20c8177213 20250621174548 1016576
+20-62-live-luis-torrens 0ee72a49447c71ff89c7486f191c69df 20260210161051 1016324
+20-62-live-luke-raley 2e428b7bc6471fe638cb2aee110b8032 20260124033341 1017724
+20-62-live-santiago-espinal dbc47b8c1f31c559de985ed898f644de 20251016001040 1018184
+20-62-live-tyler-alexander 93b4b0554e64b009cb093db33d20b5ad 20250217181427 1017652
+20-62-live-tyler-ramirez fbdada1d59af082c3bc993dfb44014e7 20250807005522 1017682
+20-62-live-vladimir-gutierrez d9df28994e8a318d20f4a2598f5f16c8 20250617171429 1018432
+20-63-live-alec-hansen 87714b79a84563173e3d0088286f51a7 20260218203922 1018472
+20-63-live-alex-call dbaf25e052cd493640d30c7ef9a7a003 20250803114054 1017869
+20-63-live-andrew-knizner 82aa105255909a3fc232c2a53821ebd2 20250806210547 1017123
+20-63-live-anthony-seigler 19e733acd3ee9f9362a484e5915c132b 20250621174138 1018885
+20-63-live-antonio-santos 457ad4752923de991424e3d0f5a6abb6 20251207005128 1018076
+20-63-live-brady-rodgers 2b736f73615495dbfc8c911ef6378747 20251018172311 1016233
+20-63-live-burch-smith 8f0ea5bcdb347609d6e66e60e3edf4b1 20250711215511 1015162
+20-63-live-cody-poteet d40bdee0fd721835b35fd121261946f9 20250212035438 1018292
+20-63-live-connor-marabell ad3a14270fa2d83b1fec766852384865 20250622060218 1017888
+20-63-live-darwinzon-hernandez 98e341006772e083d61b8491ce48dd8e 20250617133026 1017074
+20-63-live-dovydas-neverauskas d9972358fcf9b4ac79ca1dd8f4f4ff4b 20250620034558 1016349
+20-63-live-drew-ferguson 69daeea8d60db98c428f11dc980effdc 20251015105641 1017398
+20-63-live-eric-peterson 02280017830c64391d6e0f1331d47cb2 20250617065855 1017634
+20-63-live-forrest-wall 132eb557618302f19126586eec17c6cb 20250614210831 1018214
+20-63-live-isan-diaz 92664de43e5721bc5c0cfd1c31f08f30 20250616161307 1017230
+20-63-live-jake-noll 61681a30d47dc8b1ec5180ccdec26ba5 20250613103208 1017044
+20-63-live-jordan-sheffield 7fe059987fe6e9d0cb6a7c2e98874d4c 20250617163754 1017642
+20-63-live-josh-roeder b2d2cf77d3f2786ea457f6631a67dd04 20260119135204 1018293
+20-63-live-kodi-whitley 5c27c063fe2197bcca96d018127e66f3 20251216184742 1017515
+20-63-live-mason-williams 98ff5000b5b118e27d8a4d8ea171d6dd 20250615031833 1008558
+20-63-live-michael-hermosillo 279b369266fbc65a0f271fe465b9e8e0 20250424231832 1016732
+20-63-live-sean-poppen 636fa06b74cdd6a17452e1e1ece7e7d7 20260218055814 1017161
+20-63-live-walker-lockett 55cf3cb24c03af3505a373c353ef9b99 20250208161541 1016750
+20-63-live-wil-crowe 67609c6cf30b7024ba5edffd76c70911 20250624063544 1017319
+20-63-live-william-contreras b80ee7270cb478f771821dd00951ea56 20251216145523 1017573
+20-63-live-yency-almonte ca570c2ce833788f763aba6fe591f7e5 20260216235559 1016773
+20-63-live-zack-brown 14921c9b9789c4f280a7151316c93775 20260113093500 1017745
+20-64-live-anthony-banda 4144092976e61a9c32e1c7b205d85452 20250907141117 1016467
+20-64-live-dustin-garneau 5c9c7ad2ff3f850771344d964f94bae3 20250617144113 1015882
+20-64-live-dwight-smith-jr 951ce890123574083ef53058265b0c84 20250617175527 1016383
+20-64-live-jacob-heyward 44e67a303e887000a5489eeece7f6d14 20260116120136 1018349
+20-64-live-jacoby-ellsbury db20613d4556a700b9a55120254dfa1b 20250617163403 1008634
+20-64-live-johan-oviedo 6c18d13e9a2e04855a83a6ce1a9117fe 20250806153642 1017503
+20-64-live-justin-dunn fd5e90020fbd7cf001751decb2397038 20250916203517 1017294
+20-64-live-justin-lawrence da2ffb5687d0e20069a8921eff310602 20250617174035 1018066
+20-64-live-martin-prado c028b7dd285d13e19ff7a4cabf8bf700 20250617164743 1003845
+20-64-live-mckenzie-mills 2ebf0711a9530f81674979d19b89f179 20251216174517 1018290
+20-64-live-ross-adolph 39e492b84d4ffcb5bb0fd3552851953f 20260113102125 1018666
+20-65-live-austin-pruitt 99f177d5be3272d4653bef31e6e235ab 20250617235940 1016320
+20-65-live-brad-brach 08a99fb7ccec24ad3dc8df8dd5d64481 20250708112457 1014757
+20-65-live-braden-bishop 870cdc098364cd289859df80d41ed571 20250713135428 1017033
+20-65-live-bubba-starling c18171305e73faabfa61d61c41a420ae 20260214193028 1017187
+20-65-live-greg-bird 614d380ca5e894605a1fc6336526135a 20250710141853 1015878
+20-65-live-jack-mayfield 49b2e2112f4e7f769bdc0e6f9cc64b22 20260113185549 1017113
+20-65-live-jake-bauers 0bfe03cfc86690d2808a0b1a9ea20d8e 20250617224134 1016756
+20-65-live-jhoulys-chacin acc5a1951893d301076c85e2004d3acb 20260218085722 1014177
+20-65-live-marco-estrada 60ac6b2b45761ed2546e7c0bd38d5e3d 20251118095125 1009021
+20-65-live-sam-dyson f2e624030d1505c3aabc60d22dc1022a 20260218062636 1014972
+20-65-live-shane-mcclanahan 983fed3ee5f2389b4ce0dc7486dfd8a8 20250915004111 1017542
+20-65-live-tim-collins 3a7bb8fa6495ea31ccc387f275233141 20241202171508 1014576
+20-65-live-tj-mcfarland 323566d872808302651bca7efa889e38 20260213094926 1015125
+20-65-live-tommy-milone ab65e1a4d850fa15d38469a1ad02ce90 20260213171716 1015677
+20-66-live-alec-bettinger 3a1f9e5507d13b7ef90e08ab05737391 20260217091812 1017743
+20-66-live-andy-ibanez 7736debbc2c6bca58345c22dd791969b 20250709035417 1018320
+20-66-live-blake-swihart c5cb484bd251d37d9cfecf49e8cf38db 20250617233826 1015775
+20-66-live-brandon-brennan 335ebb59c2d4bc89cef80c692c9a10b7 20250714091457 1017034
+20-66-live-chris-rusin 77564bf7319c01be8616ef37ce799098 20250622061839 1015012
+20-66-live-dakota-chalmers c3d54b1a928304d7dfd75c1c8f5ace33 20250917083139 1017696
+20-66-live-david-hess 04ee08ead1a259009cab6b2198fb6d93 20250615022808 1016690
+20-66-live-garrett-cleavinger f119102d0355bf1f5ec71ff016c84466 20251117030605 1017920
+20-66-live-jake-faria 8a3409e2854bd754bc0a23da7616a471 20250711220320 1016407
+20-66-live-jarlin-garcia b1769d94389e6138512b844516977225 20251213191135 1016089
+20-66-live-jesus-sanchez c718e60757f35ef35e0a9040b0a3f2a1 20260119163547 1018294
+20-66-live-john-hicks 18d30de5260b28e09faee73740f523d2 20250808120434 1015899
+20-66-live-michael-siani 116650d7df20a72399fbf9c588a9bb97 20250708105008 1018889
+20-66-live-monte-harrison 3ca498a36de1c5eb1c2d01f80341383a 20250614112745 1016984
+20-66-live-rafael-ortega 5b88f3e86f89a892d7677fffad99c65f 20250715133151 1015062
+20-66-live-sam-tuivailala b715ef4defb930547a3048e68d932f50 20250614133747 1015642
+20-66-live-sean-newcomb ab283395384815f89a14d508749d5c8b 20250708112202 1015991
+20-66-live-tyler-wade 28bdfd5f057764b54c38770f95c69f2f 20260214225013 1016444
+20-66-live-xavier-cedeno 75e604afe33f43eb0d06373b383ec430 20250423090133 1014799
+20-66-live-zach-duke 893cba398418b8cfd0fe1a08e83f6224 20251108145615 1003585
+20-67-live-adam-engel fa45afecc42bfd2ed529042f9e9df9b9 20251107221923 1016394
+20-67-live-blake-rutherford 602a3d4a4c3542eef209745ec8d6fc5c 20250717125752 1018491
+20-67-live-brandon-marsh a94334aec8564d8a172c5782288d5069 20250620142400 1018241
+20-67-live-daniel-mengden 737db06851aa4224553a728773b50123 20250807010827 1016120
+20-67-live-hunter-cole 861288f2a22d00fd516d7d104c7349da 20260218151714 1018310
+20-67-live-hunter-strickland 3b2dde702df788b53316c6b6e8c3bd9b 20250811014630 1015629
+20-67-live-jared-hughes 51e5fad822a6f63e051ad8b5db5239d2 20250807010926 1014794
+20-67-live-jazz-chisholm 65f4d68a152bcdfb558e48afafe24a0a 20250806210647 1018274
+20-67-live-joe-hudson e7a7ad701181facf685c60b1ba264363 20250428190402 1016958
+20-67-live-joey-bart 182225ff10529aa86e60448b1eba2d0f 20250615033144 1016975
+20-67-live-jorge-mateo 38cdcd4e817aad01e8408901fa10f392 20250918092655 1016274
+20-67-live-miguel-castro ee4fca620799b0962f344dd8c0dbe4b2 20250617174658 1015722
+20-67-live-peter-bourjos eae09666cb6c5eb0eeedf06bc0b1c7fb 20250614080042 1014423
+20-67-live-ryan-goins 29e7daaa3971f473a9406009cca3bed2 20251005131254 1015272
+20-67-live-sandy-leon 0c651b9889bb8badce3de429cf39f99f 20250621135728 1014919
+20-67-live-sheldon-neuse 075b352cd6b628c1b964ec661127d4fa 20250617175457 1017267
+20-68-live-alen-hanson 2560a0bd703e8f66bd01786eda254e56 20250617165847 1016092
+20-68-live-andrew-kittredge 7b3f65a67546eca7a9249e1310a6be4f 20251119112534 1016465
+20-68-live-andrew-knapp ed5dbdd2da9881c10dc1a37f4472042f 20250426054525 1016318
+20-68-live-austin-brice 7fc2067b7f0e5d86dd4dfa1340b93910 20250616061133 1016190
+20-68-live-brett-martin 6ec52fc9886c13b7f97e5c5dee505909 20250708113311 1017073
+20-68-live-brett-phillips e1415faa4cca7f05db92f1d66ce238e6 20251008104242 1015993
+20-68-live-buddy-boshers 5f74f8625f41c155c6437067d78ca25e 20250617172147 1015260
+20-68-live-cal-quantrill 6a148326712c649e4b738786289e9eec 20251208161944 1016800
+20-68-live-cam-gallagher 8dd6c8ced32cca354f48b298d317d706 20250430103932 1016491
+20-68-live-cesar-puello 5f0defdea77928719eec823841163756 20250617162329 1015719
+20-68-live-chris-iannetta 794baf210c4725bbbbc089dffeb553bb 20260218085754 1008282
+20-68-live-daniel-norris f1ac05f17b46ec530353d295ff77c508 20250710020221 1015618
+20-68-live-david-hale 2c9f13441c3f36d9422d5de661e57742 20241209020632 1015306
+20-68-live-derek-holland 60ff2f34a3371413aea763296e66b04a 20251216145636 1014068
+20-68-live-dj-stewart e6acc054b69725e69cf494b3c8a94250 20260217214929 1016964
+20-68-live-domingo-santana 6da987f4db3577a16f958f27c6d0a251 20260306113831 1015541
+20-68-live-jace-fry b0957672158b7913f5abd8d6f4e9d50e 20251108103047 1016549
+20-68-live-jake-rogers 95fcfe6012d7851f874cde5d3cb7e980 20250616022839 1017217
+20-68-live-jalen-beeks b404579a33d6c50199eefb174df7b02a 20250710012448 1016757
+20-68-live-jb-bukauskas f8e64e825cf4fd949b32961ad1b4312a 20250616160801 1018093
+20-68-live-jordan-romano 6e27be9c3876f321e484dd39f98151c5 20251015123606 1017139
+20-68-live-jose-de-leon 6e7779e8eb6f0e0ab828f25c966aa225 20260305231653 1016240
+20-68-live-jose-pirela 5a271f2b9dd5fd7223ec585c6ec1fe69 20250615115816 1015649
+20-68-live-jose-trevino 80cfbf53d537457298be2f3ffc1831d0 20260120215707 1016769
+20-68-live-josh-james a61d04c4458e15ba36380b95e0a76780 20250614203919 1016939
+20-68-live-keon-broxton a2b4d8fee5c06984ec6a9610196140dd 20250615022416 1015941
+20-68-live-kris-bubic 92420e6fbfb1ab3ecd4bc48b3bfe904b 20250216091557 1018693
+20-68-live-kyle-funkhouser 11584937864e247cfc02d45725d65e87 20260210204038 1018543
+20-68-live-oneil-cruz d0df036bf29fd4db6e3fadab6b314715 20250623160415 1018136
+20-68-live-thad-ward ec345c4ea8758243dc3d1424ff9f86b1 20250621165354 1018928
+20-68-live-wei-yin-chen 7c667fcefbc8afcb8641fd246d60c462 20250615031450 1014851
+20-68-live-wilmer-font 6f16fbb28f5e4ceb9243f7e2e4f0af04 20250916202748 1015056
+20-68-live-wyatt-mathisen 4c600743a60302ab380fb726cd7c49a8 20260307184632 1018111
+20-69-live-adbert-alzolay 47bae4cea2f848fe1d91c9051a300a29 20260307054757 1017142
+20-69-live-cj-chatham 3de3b7d9e1ec9e717cf6f5182c9546ad 20260211062714 1017779
+20-69-live-danny-salazar 0067035172fc786488ff7c6317ed88c9 20250617171317 1015223
+20-69-live-drew-steckenrider c05335c6fe386e872a058f0aab51f79c 20250616040228 1016386
+20-69-live-eric-thames 8d0847366a208968be344b7c3e595291 20260112235509 1014634
+20-69-live-guillermo-heredia a552e1db6a1c7dbac243c72a8d3140bb 20250617144839 1016175
+20-69-live-hanley-ramirez 0ace14f7dd3d8e29870664c6fa021440 20250821134238 1003689
+20-69-live-jacob-barnes 696fb322493073d42be4fafa2a7b6f77 20250917054203 1016114
+20-69-live-jairo-diaz 91e1dd5f3d0336288082f26734c6de08 20250616164557 1015639
+20-69-live-jt-riddle a1586e7f74cf657118882142543e02e0 20260216175016 1016332
+20-69-live-justin-r-miller db7c26161301a4e7bf1de14fe953edad 20251208170939 1015453
+20-69-live-kevin-plawecki be8f254ef25c5a40ac8b395ed4fc6033 20260123204749 1015755
+20-69-live-matt-foster d538fafd2c832e8cb5d424d68dc7f8af 20260212225711 1018469
+20-69-live-mauricio-dubon 6f53f6d0c952a949b75444785c3a1399 20251109230758 1017183
+20-69-live-michael-chavis d37db81b770e9c7f95621cf281a50deb 20250617065553 1016976
+20-69-live-richard-rodriguez e1940719f77abe2ef9a5249421ac8492 20260305171259 1016540
+20-69-live-ryne-harper 8de91ccecaa259579f4184ce2f632609 20250209185338 1016395
+20-70-live-anibal-sanchez bf518eabe3a80902d6ee77a87240d0e4 20260218055444 1008003
+20-70-live-corbin-martin 977ff9171360694b980e08c49b3579dc 20250124065305 1017099
+20-70-live-dom-t-williams 7c9357dc1384365a339ee9de0b1f5766 20250622091438 1018529
+20-70-live-jake-cave 601c4fff3aeb8b4c5e7b89fde7a6ba34 20250807194739 1016731
+20-70-live-james-pazos 1ef101de84f042e4d763e3235785e0df 20250622042822 1015906
+20-70-live-jonathan-holder afc07ef2e4c5839b6b821f6d2974e407 20250916192344 1016231
+20-70-live-luke-jackson ae2da010af91a365a412e97d26ae4e59 20251116223326 1015354
+20-70-live-mallex-smith 1ebb1d1f55c09d87901fb445b917948b 20251115201957 1016049
+20-70-live-michael-feliz ea71556cadbce22326aa0a482b1f0280 20250616042441 1015798
+20-70-live-mike-leake 83db1518c5bd4e9bf12fdf97de0d29fc 20250806062642 1014274
+20-70-live-pat-valaika b541f9935c1b4824b94f71c64ee36e6c 20260119165356 1016253
+20-70-live-taylor-ward 4acf4a742fdb03b02c34208064629965 20251209141929 1016913
+20-70-live-tim-hill 10ebdd866f01fcebc9d0661a8eb34a9f 20250708115947 1016671
+20-70-live-tyler-chatwood 13e7bee3b430044417f76cc1a04dcb33 20251017144853 1014602
+20-71-live-adeiny-hechavarria b923dbd86db34a1294e93af71efb59ad 20250715070812 1014676
+20-71-live-brad-boxberger 46fed9ea4097abfe7799de65486ee1dd 20250710002917 1014947
+20-71-live-chase-anderson 6d7364731230122df155fddea6878dd3 20250715071140 1015467
+20-71-live-dan-altavilla 21e7b6bc0412d4aaaf4158fdacb1d1ad 20251116000221 1016217
+20-71-live-erick-salcedo ab6fe89d793b5a3c4153692779cb0680 20250710140119 1018252
+20-71-live-gary-sanchez 2e71e53e5d5315b15a4c18f100a15227 20250618174511 1015368
+20-71-live-jaime-barria f5043e335ce8e2caf79cf0e80220b161 20250712085718 1016679
+20-71-live-ji-man-choi 1dc43216fffa0191d44329797ac898c0 20250815031515 1016028
+20-71-live-jorge-alfaro f1a425f699458e09372b5da49c06fd33 20250617230646 1016213
+20-71-live-kyle-gibson 80f3f5f7b631b0e974a4a4627672e73a 20260214204025 1014672
+20-71-live-mark-trumbo 96a8b6d3cae8b7a850188eebc0d1ecd7 20250619125907 1014236
+20-71-live-mike-tauchman ffc87aa6d02f68087d1978176980b783 20250916102906 1016450
+20-71-live-peter-fairbanks 4a2ad15a73d498efa82cc2893a52d08e 20250419221645 1017134
+20-71-live-tanner-scott 21b12b67cb6ff82b0d5e9e1d96d4b56c 20251109231444 1016563
+20-71-live-tony-wolters d281706a315b6f8c5854acc72059b2d0 20250614104009 1016050
+20-72-live-adrian-houser 89ac3847f89c59936579cfc2ce0454ca 20260305231713 1015942
+20-72-live-billy-hamilton ba0909e302db12f30293fed31693f19b 20251209134351 1015286
+20-72-live-brad-peacock ed7c2df00da3928f799751b048ed5ab0 20250614080000 1014797
+20-72-live-collin-mchugh 357a689f054e8c8b3ea30d0492c52932 20250623163652 1015018
+# Dee Strange-Gordon was listed as Dee Gordon on the 2020 disc. Same Live player.
+20-72-live-dee-strange-gordon 5be6828ba1f517ca9e6e249c5db867c5 20260123172223 1014660
+20-72-live-dustin-pedroia 9e4d9bfa1ae32b4633b54bee4c765fb7 20250710010027 1008270
+20-72-live-dylan-floro 4216a63a4a40cd16ad257098ec9d361a 20250717214754 1016152
+20-72-live-eduardo-nunez 67455a0673f5cf26deae5b270c003e83 20251010161146 1014448
+20-72-live-erik-gonzalez a6ba303643aebd67909eb3be9dc1a549 20260114093725 1016158
+20-72-live-harold-ramirez 845803d7964d4fe814b629e902e01f40 20250623162355 1017100
+20-72-live-hunter-pence 5ee85f64aafcce6b24e3e1171a475ea6 20250617143615 1008577
+20-72-live-jharel-cotton 63b2bcd96a3981153de8111edeeca175 20260123021329 1016239
+20-72-live-julio-teheran 38931085302fed7608c6c0a28566b7b3 20251118015913 1014625
+20-72-live-justus-sheffield 6f8a8fddc4946caac0f3c34f016839f1 20250715185843 1016965
+20-72-live-luis-arraez d77990419e2fbb54cb4aad96f09dcf76 20250715192952 1017102
+20-72-live-matt-beaty ce518001633ca4e1f2ae4b02f4dcb11f 20260306111415 1017085
+20-72-live-matt-carpenter 50901a6542ade98ecedba98b403134bf 20250617170240 1014658
+20-72-live-matthew-boyd 94ae76abfd4a0a692a11c54041f5c0b1 20250616165210 1015835
+20-72-live-melky-cabrera dc5cd6ec5b2df75ead63c98d5963e732 20250822093348 1003610
+20-72-live-nick-pivetta 08bdd4ccdfefb4a7ad7757fba080aa28 20250621171115 1016347
+20-72-live-robert-stephenson 9f11e692a2a53a8382be86ee9713763c 20251115232959 1015374
+20-72-live-scooter-gennett 05c0ea71086013588050cb7762de5385 20260218174826 1015187
+20-72-live-spencer-turnbull 80a777588c741a17fd957b8b989dd4c7 20251212125348 1016962
+20-72-live-stephen-piscotty 4e731a273a4f480aadc865db1cd9c448 20250623151336 1015855
+20-72-live-steve-cishek 010cf6733ba79252a80674668054f335 20250712095316 1014489
+20-72-live-tanner-roark 7c77f048a2d02e784926184a82686fa0 20250808020133 1015256
+20-72-live-tim-locastro 383b440962aa48e9b4bb8b51701bb76e 20250617230720 1016565
+20-72-live-tucker-barnhart dbf3005b46d0a2f32b8fd89ba4043946 20251112233058 1015438
+20-72-live-yohan-ramirez 64d7ab5eee2954ec5ce20cbbd06b1125 20250617232735 1017418
+20-73-live-austin-barnes 32cef736ada0ce942d53dd2c8639ed6d 20250617234509 1015791
+20-73-live-austin-riley d007a4b803c8d4ebe66f9a52e097a418 20250623161502 1016801
+20-73-live-brad-miller b8b687939c2ff82c6cc395c7de783262 20250713133924 1015216
+20-73-live-carlos-rodon b3579acde25b2dab713999fa7f42c914 20250616163524 1015658
+20-73-live-greg-allen 1dafefd96cadff8d26613a66af7d43a4 20250813111042 1016515
+20-73-live-jimmy-cordero 7cd26db58f0de31308f6954245630c03 20250623163053 1016879
+20-73-live-jonathan-villar 985aa2a6eaab6a639938cd53e71b16ec 20250719203205 1015237
+20-73-live-jordan-balazovic 92740316e784a1ffbc6263cda396b05a 20250218135226 1017690
+20-73-live-keegan-akin 50809a3cabc234a84659bb41cfce0f9e 20260308043454 1018571
+20-73-live-nick-madrigal 3c0e7686e6e39489f6a45f6c7ec0dddb 20250815024149 1018478
+20-73-live-nick-senzel 2ab8edb933345c598252fbc36c8b9ced 20251208171418 1016575
+20-73-live-paul-sewald 8b0a6e823972477463ff90b9e804a70c 20260214194815 1016333
+20-73-live-todd-frazier 1cba40e3efa7040ac28c0f065f7cacd1 20250623162326 1014643
+20-73-live-will-harris a8440eb8255de1b6ca1a13b7a6c351ea 20250623145351 1015008
+20-73-live-zack-godley 4c5aebdcd06d236d4046d2cc0b8a774e 20250623163505 1015857
+20-74-live-albert-pujols dbf490c1f56975518c48bb8756538684 20251016102108 1001312
+20-74-live-asdrubal-cabrera d2fd2442ea1065e9f10ef41766dbd0ec 20250618181536 1008685
+20-74-live-ben-zobrist d8fe904972d8f83f8c9de25f7226711a 20250614104511 1008035
+20-74-live-bryan-reynolds 274aa30dfa6ebfc053832b395598c1aa 20251112233636 1017065
+20-74-live-greg-holland dfb5185fcebd36be73800d8c7549b49f 20250909110054 1014421
+20-74-live-jimmy-nelson fa5739b0a82f56a52dbdf64e32a969c4 20251216120806 1015290
+20-74-live-johnny-cueto bb3e90115fe0edc297846a47dc731ae4 20250426040018 1008816
+20-74-live-jordan-luplow bd1bb6b87180689231804f4ceb383485 20250614132607 1016479
+20-74-live-josh-reddick c61ab3254a8a0d55aa901aa8649460c9 20250807002938 1014188
+20-74-live-marwin-gonzalez 498a0fe7d23bd74df53800a9719abf7e 20250715223120 1014858
+20-74-live-oliver-perez fc4166d1b1e192f650ee2d807b54c943 20251118011101 1002611
+20-74-live-tyler-clippard 920530cb8744c679e3a2ece84f1d5ce4 20260119055351 1008594
+20-75-live-antonio-senzatela a7c1543e35a5fbc383363e39ccb7701d 20250709035847 1016329
+20-75-live-blake-treinen 010d18a1aeff169f741b6fe97fdd6a1d 20260212211806 1015447
+20-75-live-brady-singer 1035ebbcd852fb94aeff17e3c7f76c07 20260308041620 1016992
+20-75-live-caleb-ferguson f8f2394347595ff31db6d61e584dc346 20250617172110 1016752
+20-75-live-cole-hamels 775895803f468b282a3abb73fe838503 20250917213838 1003872
+20-75-live-deivi-garcia 3bc4d452b20e38b525cb377b38b0561f 20250211030925 1017442
+20-75-live-elvis-andrus 001f35b87b35111bcaf1087426d2884e 20250708121649 1008828
+20-75-live-jay-bruce 4e707d76187a59849aa3ec1f2219a9aa 20260213102557 1008762
+20-75-live-jeff-samardzija 8e658a7376fbef31c3bb99e4dc2c7d6d 20260118171654 1008827
+20-75-live-joe-musgrove f9eb559a923f2ec46c474acd132f5063 20250613100029 1016177
+20-75-live-joey-lucchesi 67107e5f6f1efb4409c37abd1645b0f5 20250617070309 1016672
+20-75-live-john-brebbia 829986ab9445b46f3bd8461eff19e412 20251005132647 1016391
+20-75-live-jorge-soler 4f828f34eab2d78b161b5c097b645a38 20251211100243 1015372
+20-75-live-jose-quintana 5bfe535c8d57f2ecb1d83dd3d83f6a61 20250807160309 1014910
+20-75-live-josh-taylor 8c22d6f99007d77ad122b1de7e5ce6c3 20250710110444 1017122
+20-75-live-marcus-stroman a8edf505b8c0d810010b3573c9316929 20250618000129 1015376
+20-75-live-yoenis-cespedes 8292c2c5afbab7549123a2640e22044a 20250614111018 1014850
+20-76-live-aaron-bummer b17dd06dc3e1db6768768c56cfcadd40 20250803104958 1016476
+20-76-live-adam-wainwright 155c238e516a4518c40b498dd4aaaba5 20241209093920 1003706
+20-76-live-austin-meadows ae0752582ef51ba1b182f3d7f7cd9751 20260210142644 1015360
+20-76-live-avisail-garcia abe9685dfe5c5885a866b7d1c3527d66 20260307183521 1015026
+20-76-live-brandon-workman 413e4eb37de01f40522e28ecdc268639 20250620131138 1015224
+20-76-live-brian-dozier b59362a85e1078197f5b82c0e96de5d8 20250618181816 1014907
+20-76-live-chris-archer 6d40ec3be79e2666c5449e768c0bc509 20251115214916 1014554
+20-76-live-chris-bassitt 50944271f670c03e921a91a8bb616d29 20250710075924 1015596
+20-76-live-corey-dickerson e85d902e5519fe6df5f4e1a723cbc7d9 20250717124146 1015208
+20-76-live-donovan-solano 65546ed1aea0d4a89d6aa035968c2a3d 20251205111718 1014929
+20-76-live-harrison-bader 83736f851256ebfd392d677baefc775d 20250614210238 1016473
+20-76-live-lucas-sims 796a13649f7504836cc88fd7b385a278 20250715234001 1016483
+20-76-live-manny-pina 882d23545f95e15c6e05355cd457d0bb 20250712102706 1014239
+20-76-live-matt-barnes 948293861c909e3437577b0388302346 20250809213614 1015339
+20-76-live-max-stassi d1aeda1fa313469bfc588fac96d6644a 20250714094547 1015270
+20-76-live-patrick-corbin 5246c96db29909e5fc9432e1db33c2b5 20250716081644 1014892
+20-76-live-robbie-ray 7b27ab2fbcbe3b67935da0694742ed0e 20260211060729 1015470
+20-76-live-seranthony-dominguez dd61b41d5b91a9a09e504f025a87553b 20260114104843 1016719
+20-76-live-victor-gonzalez 512182619d12ae0863827b7e5ab97f19 20251120003712 1017620
+20-76-live-wilson-ramos 3958f53d13f000006c688ac027e34d2a 20251112113127 1014363
+20-77-live-amir-garrett edc11ad645bab544e01f77d9d4e7cff3 20251010161452 1016315
+20-77-live-carlos-santana beb405c52d26c065acc78d558251e512 20251117063444 1014159
+20-77-live-craig-kimbrel e79877ffd47fdef9d994832b365071c1 20250617082634 1014367
+20-77-live-dakota-hudson d752136587ea829e1f5c07ceb23dc72c 20260213100152 1016817
+20-77-live-danny-jansen b179d3a9bbbced0f0166f41f232ee2e8 20260116191437 1016910
+20-77-live-diego-castillo f339e1789582cc3bbe44b27ef01b3617 20250616040900 1016755
+20-77-live-jake-diekman 7757c9e5178fdb7d4d39207ff91840c3 20250623160642 1014920
+20-77-live-kike-hernandez 42e1c072773f59e53d4cfa02d398c552 20250615120454 1015542
+20-77-live-masahiro-tanaka 386db06624c16f236b9815a220896e90 20250807005704 1015377
+20-77-live-miles-mikolas a48884d23209d41ff619426412acae4f 20250418233059 1014908
+20-77-live-rowdy-tellez ba3f349ccf03db34ffe32da4a234cad2 20250617164711 1016945
+20-77-live-starlin-castro 4d9d05d77cf26dc3bf32f66728a43787 20250710142622 1014258
+20-77-live-victor-robles 4551fd9a0e034446ba3df68bd6655523 20260305232043 1016276
+20-78-live-jose-leclerc 6c1aec706ffc46d4bb34dadd5b853be9 20250807065327 1016153
+20-78-live-kolten-wong 9246bffe09c17934ccc7ad81a31111ec 20260309001730 1015054
+20-78-live-nick-ahmed c92c2cc982b4aff542f0cfa4cab0895b 20260207023414 1015530
+20-78-live-willy-adames 2a8b437cac4fd7012194170f76b385fe 20250912100318 1016269
+20-79-live-dansby-swanson 89188e01d32520f2c127da5a731796da 20250617063810 1015996
+20-79-live-emilio-pagan 12b25b878c7297605a57d9a104de9976 20250621141634 1016359
+20-79-live-jose-berrios d654f409659a00d1deb409b7dbd6b62c 20250617172037 1016072
+20-79-live-rich-hill daceb01279633a581b12e34aa3653c6e 20250711214044 1003596
+20-79-live-willson-contreras bdd928436b685295f320c3c5f46cb30f 20260116185716 1016123
+20-79-live-yuli-gurriel 1060d2312d7844e40b99153c4d1a45ad 20250715104505 1016209
+20-80-live-aaron-civale c9d491c3a679fa8d04af485b7e82532c 20250617065143 1017163
+20-80-live-andrew-heaney c95ab906679d4d28d81a420aa76d02df 20250617081823 1015516
+20-80-live-andrew-miller b4a24c9a34cbb53b49c920b905f38d29 20250619194729 1008288
+20-80-live-didi-gregorius 6003822a5989689befd308ce1be4ac75 20260213171632 1015029
+20-80-live-joey-gallo dcf5cd105900373d89923a5bc7b34452 20250620045211 1015593
+20-80-live-kevin-gausman 043485b042179e1b0547288346a47044 20250916041819 1015173
+20-80-live-kevin-kiermaier 497290bed604efe673ff973099876689 20250616064007 1015316
+20-80-live-kris-bryant e4a6bedbfb9b7230f8a46e0ab7e15ded 20251010180131 1015342
+20-80-live-lorenzo-cain 5f0238da3ebf4fbc26baeaa644331de5 20260118172644 1014407
+20-80-live-rafael-devers dc7721d3d2ac1ff14aa7442d0666d5f3 20250715195954 1015985
+20-80-live-zach-davies 969d53a568dfbaf6bb929d69917b34fa 20250821011044 1015901
+20-81-live-brandon-lowe b0c2187f8453302e766a91b72f65a6cf 20250708115337 1016885
+20-81-live-charlie-blackmon a57b6cfb606cac574dc5be0dc524f1cf 20250916203906 1014659
+20-81-live-dominic-smith c8af2c4e697bad9f8923682b361402fc 20250622092649 1015660
+20-81-live-eddie-rosario 4672a4597e331b354e95d558b9a63287 20251113000411 1015365
+20-81-live-eloy-jimenez 8999714b474171439f0c56236609a287 20260207014644 1016273
+20-81-live-justin-turner 9cb6ec6c0dfe6ca2675192257f617b26 20251015124347 1014232
+20-81-live-lourdes-gurriel-jr 996a06e8c7029874b4092109ca2fe99e 20260209231754 1016302
+20-81-live-luis-severino 9f40f8ee48909bc7141107aeeb8200fd 20260311073917 1015867
+20-81-live-miguel-rojas 854b67fd351bcb21641cf961fc331588 20260117061402 1015509
+20-81-live-mike-yastrzemski 75d8d147d09b832bb0367ba1844fdb58 20250712104212 1017120
+20-81-live-nicholas-castellanos d9004bc5310a8ce84f02ff8049792f92 20250808111544 1015282
+20-81-live-trevor-may 9874e7748b87210dab60a15f1757d02f 20251119053108 1015576
+20-81-live-zack-wheeler 367212e1884fa0267c1499116ca75407 20250218214045 1015201
+20-82-live-alex-verdugo 28eac2b741744f6a013131ae3e77d7e7 20251018175028 1016519
+20-82-live-jason-heyward 632fb5fbe4d5514c423d7622626e7ee7 20250620050338 1014154
+20-82-live-josh-donaldson fcc1ab387e9247cd26c69dec1ef956f1 20250619182722 1014361
+20-82-live-kyle-hendricks 1e8e96e5a2857a7645534e99f20928b7 20260123015832 1015546
+20-82-live-mike-clevinger a843139328a73ad8669c791f883e9043 20250621173749 1016097
+20-82-live-taylor-rogers ee1a896071cdbed43e2f31e1d8337bd2 20251211093822 1016053
+20-82-live-will-smith-2 115679d0a013d1e98730c72c91dd0123 20250617080630 1014933
+20-83-live-adam-duvall 8d661ad44b835f29a6494c184c21a463 20250906164140 1015534
+20-83-live-chad-green 7cbb793c46d7cad3981035cf922bd3f1 20250906172444 1016090
+20-83-live-gio-urshela f3f64102d3726f3a58c564c77b11117a 20250621165324 1015811
+20-83-live-michael-conforto 4295ef9278970f7b412f413a1de942fc 20250621172831 1015652
+20-84-live-carlos-correa c029d9d4b124cef75291bea08bd390c5 20250623145756 1015347
+20-84-live-chris-martin 560003ffda27cda2328b3e17a0ed7f0f 20241205062541 1015460
+20-84-live-corey-kluber 1ac82f4c978d3fd0c45fbaf5af117278 20250710110413 1014763
+20-84-live-wil-myers 20693004ec845da4c1ed7f7c05c7685a 20260214221516 1015053
+20-85-live-christian-yelich 3c13b54db21952663b5775d142be0ed2 20250621174616 1015239
+20-85-live-javier-baez a71f97cfb540d289ad80557514d93750 20250624074319 1015338
+20-85-live-lucas-giolito 12795bc7a24533b7946cf3584f0e8e1e 20250618183547 1015986
+20-85-live-matt-chapman a82596c6fd3ed643b18a2a942eb6ddc9 20260210160028 1016420
+20-85-live-walker-buehler 01409f7f7f2bd5ec0c1755b362e9db6e 20250621173821 1016522
+20-86-live-blake-snell b3f7bb40292f61fa966cb2a8a4cd339d 20250916050451 1016061
+20-86-live-devin-williams b893c8c2eaa339c705d03677f0a184a0 20250210222702 1017236
+20-86-live-jt-realmuto 78afc2595242c90f511a52ced9dec893 20250916193412 1015499
+20-87-live-anthony-rendon e8733aec05577f4bf1c57c03d3bba997 20250803110013 1015021
+20-87-live-fernando-tatis-jr 831979cdc82239bb411794d618b7cfbb 20250708121230 1016802
+20-87-live-kenta-maeda 94366a9e2643350063648f31c9e559d9 20250209045536 1016004
+20-87-live-kirby-yates 5ac93bfefcaa86acb77acbefd55d659a 20250617175632 1015510
+20-88-live-bryce-harper 206672b04052ae9463b2a1d3be5f5df5 20250916131226 1014580
+20-88-live-chris-sale 755b062d4e111cc0e3a7d9b0a70802db 20260308050149 1014429
+20-88-live-clayton-kershaw eee6248eb5d8e957d79ab187cf13168f 20251010150355 1008913
+20-88-live-yu-darvish aad30043fc2c322d246f3279345448b9 20251215050224 1014019
+20-89-live-josh-hader 60803ea798a0c0dfb7f36397d8d4d772 20250708120051 1016286
+20-89-live-ronald-acuna-jr 162189379bf561d89b6e49eec7722032 20250709070309 1016644
+20-89-live-trevor-story c6e986623dc64e92d943aa147603ad49 20250428190824 1016038
+20-90-live-aaron-judge f410c50342ffdcfe68cc45b1c41a3d9a 20250621180937 1015987
+20-90-live-jose-abreu 2096a1e3206c02898f4cb287fbeac1cd 20251113225451 1015324
+20-90-live-justin-verlander 0dc37dbfb671e83342895a9ffc8fed89 20250909080144 1003598
+20-90-live-trea-turner fe1d29cf02c128bc7f714c4fab1fe7dd 20250617170405 1015887
+20-92-live-manny-machado 021ff8a9becc2eff3b3ec40a10b397e6 20250618185051 1015004
+20-93-live-mookie-betts a83304491a44720e81aac47511de0d02 20260119142214 1015532
+"""
 
 if __name__ == "__main__":
     sys.exit(main())

@@ -99,13 +99,20 @@ The Show 20 card site is gone, so the cards added during the 2020 season (Topps 
 Awards, Postseason, Prestige, Future Stars, program rewards and others) are not in the game files.
 In the show-pc launcher (1.6.0 and later), **Cards > Download special cards** fetches about 360 of
 them on your PC from archived copies of showzone.gg card pages at the Internet Archive
-(`https://web.archive.org/web/<capture>id_/https://showzone.gg/players/<card>`), one page every
-3 to 5 seconds. It takes about 30 minutes, you can keep using your PC, and it continues where it
-left off if you cancel. The local server then builds each card from the same player's card in your
-game files, with the archived ratings and edition; no card pictures are downloaded. The download is
-optional and stays in your install folder; nothing is sent anywhere. Please mind the Internet
-Archive's and showzone.gg's terms. This repository ships only the list of page addresses
-(`server/card_import.py`), never card data or pictures.
+(`https://web.archive.org/web/<capture>id_/https://showzone.gg/players/<card>`), at most two pages
+at a time with a 3 to 5 second pause after each. It takes about 20 minutes, you can keep using your
+PC, and it continues where it left off if you cancel. The local server then builds each card from
+the same player's card in your game files, with the archived ratings and edition; no card pictures
+are downloaded.
+
+From server 0.1.2 a second, separate download brings about 460 Live Series cards up to their
+archived end-of-season ratings (about 25 more minutes, in launchers that offer it). It is optional
+too: until it finishes, Live cards keep the ratings in your game files.
+
+Both downloads are optional and stay in your install folder; nothing is sent anywhere. Pages that
+the archive no longer has are skipped. Please mind the Internet Archive's and showzone.gg's terms.
+This repository ships only the lists of page addresses (`server/card_import.py`), never card data,
+ratings or pictures.
 
 ## Repository layout
 

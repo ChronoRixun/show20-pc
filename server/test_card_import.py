@@ -3,6 +3,9 @@ import datetime
 import io
 import json
 import shutil
+import subprocess
+import sys
+import threading
 import unittest
 import uuid
 import xml.etree.ElementTree as ET
@@ -12,6 +15,7 @@ from urllib.error import HTTPError
 from urllib.request import Request
 
 import card_import as ci
+import server as show20_server
 from cards import DISC_ITEM_OFFSET, PITCHER_RATINGS, RATINGS, pack_ratings
 from dd import LocalProfile, collections
 from pack_types import BY_KEY
@@ -110,8 +114,8 @@ class ImporterTests(unittest.TestCase):
 
     def run_import(self, fetch, **options):
         lines = []
-        count = ci.import_cards(self.install, entries=ENTRIES, fetch=fetch, output=lines.append,
-                                now=lambda: NOW, **options)
+        count, _ = ci.import_cards(self.install, entries=ENTRIES, fetch=fetch, output=lines.append,
+                                   now=lambda: NOW, **options)
         return count, lines
 
     def cache(self):
@@ -120,8 +124,16 @@ class ImporterTests(unittest.TestCase):
     def test_progress_lines_and_manifest(self):
         count, lines = self.run_import(FakeFetch(self.pages))
         self.assertEqual(count, 3)
-        self.assertEqual(lines, ["import: page 1/3", "import: page 2/3", "import: page 3/3",
-                                 "import: done 3 cards"])
+        self.assertEqual([line for line in lines if line.startswith("import: ")],
+                         ["import: page 1/3", "import: page 2/3", "import: page 3/3", "import: done 3 cards"])
+        events = [json.loads(line.removeprefix("progress: ")) for line in lines if line.startswith("progress: ")]
+        self.assertEqual(len(events), 3)
+        for n, event in enumerate(events, 1):
+            self.assertEqual(set(event), {"step", "done", "total", "failed", "eta_s", "elapsed_s"})
+            self.assertEqual((event["step"], event["done"], event["total"], event["failed"]), ("cards", n, 3, 0))
+            self.assertIs(type(event["elapsed_s"]), int)
+        self.assertEqual(events[-1]["eta_s"], 0)
+        self.assertEqual(json.loads((self.cache() / "cards-progress.json").read_text()), events[-1])
         folder = self.cache() / "2026-12-05"
         raw = (folder / "manifest.json").read_bytes()
         self.assertLessEqual(len(raw), 64 * 1024)
@@ -162,8 +174,8 @@ class ImporterTests(unittest.TestCase):
         self.assertEqual(count, 3)
         self.assertEqual(len(fetch.calls), 1)
         self.assertTrue(fetch.calls[0].endswith(ENTRIES[2]["slug"]))
-        self.assertEqual(lines[:3], ["import: reused 2 pages from an earlier import",
-                                     "import: page 1/3", "import: page 2/3"])
+        self.assertEqual([line for line in lines if line.startswith("import: ")][:3],
+                         ["import: reused 2 pages from an earlier import", "import: page 1/3", "import: page 2/3"])
         self.assertEqual(lines[-1], "import: done 3 cards")
 
     def test_damaged_cache_page_is_fetched_again(self):
@@ -186,12 +198,18 @@ class ImporterTests(unittest.TestCase):
     def test_missing_capture_and_wrong_page_are_skipped(self):
         del self.pages[ENTRIES[0]["slug"]]
         self.pages[ENTRIES[1]["slug"]] = next_data_page(player(ENTRIES[2]))
-        with contextlib.redirect_stderr(io.StringIO()) as errors:
-            count, lines = self.run_import(FakeFetch(self.pages))
-        self.assertEqual(count, 1)
+        with patch.object(ci, "load_list", return_value=ENTRIES), \
+                contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as errors:
+            code = ci.main(["import-cards", "--install", str(self.install)], fetch=FakeFetch(self.pages))
+        self.assertEqual(code, 0)
+        lines = out.getvalue().splitlines()
         self.assertEqual(lines[-1], "import: done 1 cards")
         self.assertIn("import: skipped", errors.getvalue())
-        self.assertEqual(json.loads((self.cache() / "2026-12-05" / "manifest.json").read_text())["skipped"], 2)
+        manifest = json.loads(next(self.cache().glob("*/manifest.json")).read_text())
+        self.assertEqual((manifest["complete"], manifest["partial"], manifest["skipped"]), (True, True, 2))
+        self.assertEqual(manifest["missing"], 2)
+        self.assertEqual(len(ci.load_imported(self.cache())[1]), 1)
+        self.assertTrue(any("1 of 3" in line and "run again" in line for line in lines))
 
     def test_count_uses_the_install_catalogue(self):
         server = self.install / "data" / "profiles" / "default" / "server"
@@ -200,11 +218,22 @@ class ImporterTests(unittest.TestCase):
         count, lines = self.run_import(FakeFetch(self.pages))
         self.assertEqual((count, lines[-1]), (1, "import: done 1 cards"))
 
+    def test_never_played_install_counts_the_played_version(self):
+        entries = [dict(entry) for entry in ENTRIES]
+        entries[1]["versions"] = ("1.08",)
+        lines = []
+        count, remaining = ci.import_cards(self.install, entries=entries, fetch=FakeFetch(self.pages),
+                                           output=lines.append, now=lambda: NOW)
+        self.assertEqual(remaining, 0)
+        self.assertEqual((count, lines[-1]), (2, "import: done 2 cards"))
+        manifest = json.loads((self.cache() / "2026-12-05" / "manifest.json").read_text())
+        self.assertEqual((manifest["cards"], manifest["records"]), (2, 3))
+        self.assertEqual(manifest["cards_by_version"], {"1.00": 2, "1.08": 3})
+
     def test_main_exit_codes(self):
         with patch.object(ci, "load_list", return_value=ENTRIES), \
-                patch.object(ci, "Fetch", return_value=FakeFetch(self.pages)), \
                 contextlib.redirect_stdout(io.StringIO()) as out:
-            code = ci.main(["import-cards", "--install", str(self.install), "--pictures"])
+            code = ci.main(["import-cards", "--install", str(self.install), "--pictures"], fetch=FakeFetch(self.pages))
         self.assertEqual(code, 0)
         self.assertIn("import: done 3 cards", out.getvalue())
 
@@ -212,11 +241,11 @@ class ImporterTests(unittest.TestCase):
             raise ci.NetworkError("HTTP 503 after 5 tries")
 
         shutil.rmtree(self.cache())
-        with patch.object(ci, "load_list", return_value=ENTRIES), patch.object(ci, "Fetch", return_value=outage), \
+        with patch.object(ci, "load_list", return_value=ENTRIES), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as errors:
-            code = ci.main(["import-cards", "--install", str(self.install)])
+            code = ci.main(["import-cards", "--install", str(self.install)], fetch=outage)
         self.assertEqual(code, 2)
-        self.assertEqual(errors.getvalue(), "import: network error: HTTP 503 after 5 tries\n")
+        self.assertIn("HTTP 503 after 5 tries", errors.getvalue())
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as stop:
             ci.main(["import-cards"])
         self.assertEqual(stop.exception.code, 1)
@@ -224,6 +253,351 @@ class ImporterTests(unittest.TestCase):
             code = ci.main(["import-cards", "--install", str(self.folder / "absent")])
         self.assertEqual(code, 1)
         self.assertTrue(errors.getvalue().startswith("import: "))
+
+    def test_kill_before_atomic_replace_preserves_active_files(self):
+        self.run_import(FakeFetch(self.pages))
+        day = self.cache() / NOW.date().isoformat()
+        targets = (self.cache() / ci.PAGES / (ENTRIES[0]["uuid"] + ".json"),
+                   self.cache() / "cards-progress.json", day / "manifest.json")
+        original = {target: target.read_bytes() for target in targets}
+        script = """
+import os
+import sys
+from pathlib import Path
+import card_import as ci
+from test_card_import import ENTRIES, NOW, FakeFetch, next_data_page, player, stream_page
+target = Path(sys.argv[1])
+install = Path(sys.argv[2])
+if target.parent.name == ci.PAGES:
+    target.unlink()
+pages = {e['slug']: next_data_page(player(e)) for e in ENTRIES}
+pages[ENTRIES[-1]['slug']] = stream_page(player(ENTRIES[-1], pitcher=True))
+replace = os.replace
+def terminate_before_replace(src, dst):
+    if Path(dst) == target:
+        os._exit(72)
+    replace(src, dst)
+ci.os.replace = terminate_before_replace
+ci.import_cards(install, entries=ENTRIES, fetch=FakeFetch(pages), now=lambda: NOW, output=lambda _: None)
+"""
+        for target in targets:
+            with self.subTest(target=target.name):
+                result = subprocess.run([sys.executable, "-B", "-c", script, str(target), str(self.install)],
+                                        cwd=ROOT, capture_output=True, timeout=15)
+                self.assertEqual(result.returncode, 72, result.stderr.decode(errors="replace"))
+                if target.parent.name == ci.PAGES:
+                    self.assertFalse(target.exists())
+                else:
+                    self.assertEqual(target.read_bytes(), original[target])
+                self.assertEqual(len(ci.load_imported(self.cache())[1]), 3)
+                fetch = FakeFetch(self.pages)
+                self.run_import(fetch)
+                self.assertEqual(len(fetch.calls), int(target.parent.name == ci.PAGES))
+
+    def test_production_download_dispatches_two_workers_and_keeps_good_pages(self):
+        barrier = threading.Barrier(2, timeout=5)
+        guard = threading.Lock()
+        requested = []
+        fetch = FakeFetch(self.pages)
+
+        def get(url):
+            with guard:
+                requested.append((url, threading.get_ident()))
+                overlap = len(requested) <= 2
+            if overlap:
+                barrier.wait()
+            if url == ci.replay_url(ENTRIES[0]):
+                raise ci.NetworkError("HTTP 503 after 5 tries")
+            return fetch(url)
+
+        with patch.object(ci, "Fetch", return_value=get), contextlib.redirect_stderr(io.StringIO()):
+            count, remaining = ci.import_cards(self.install, entries=ENTRIES, now=lambda: NOW, output=lambda _: None)
+        self.assertEqual({url for url, _ in requested}, {ci.replay_url(entry) for entry in ENTRIES})
+        self.assertEqual(len({worker for _, worker in requested}), 2)
+        self.assertEqual((count, remaining), (2, 1))
+        self.assertIsNone(ci.load_imported(self.cache()))
+        self.assertEqual(list(self.cache().glob("*/manifest.json")), [])
+        self.assertEqual(len(list((self.cache() / ci.PAGES).glob("*.json"))), 2)
+
+
+class LiveRatingsTests(unittest.TestCase):
+    def setUp(self):
+        self.install = ROOT / f".live-test-{uuid.uuid4().hex}"
+        self.install.mkdir()
+        self.addCleanup(shutil.rmtree, self.install, ignore_errors=True)
+        self.cache = self.install / ci.CACHE
+        self.folder = self.cache / NOW.date().isoformat()
+        self.ratings_folder = self.cache / "ratings" / NOW.date().isoformat()
+        self.entries = [
+            dict(entry, id=f"{n:032x}-20", uuid=f"{n:032x}",
+                 slug=f"20-9{n - 10}-live-sample-{n}")
+            for n, entry in enumerate(ENTRIES[:2], 11)
+        ]
+        self.pages = {e["slug"]: next_data_page(player(e)) for e in ENTRIES}
+        self.pages.update({
+            self.entries[0]["slug"]: next_data_page(player(self.entries[0], series="Live")),
+            self.entries[1]["slug"]: stream_page(player(self.entries[1], series="Live", pitcher=True)),
+        })
+
+    def invoke(self, fetch, action="import-ratings"):
+        with patch.object(ci, "load_list", return_value=ENTRIES), \
+                patch.object(ci, "load_ratings_list", return_value=self.entries), \
+                contextlib.redirect_stdout(io.StringIO()) as out, \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            result = ci.main([action, "--install", str(self.install), "--pictures"], fetch=fetch)
+        return result, out.getvalue().splitlines(), err.getvalue()
+
+    def run_import(self, fetch, *, at=NOW):
+        return ci.import_ratings(self.install, entries=self.entries, fetch=fetch, output=lambda _: None, now=lambda: at)
+
+    def load(self):
+        return ci.load_imported_ratings(self.cache, entries=self.entries)
+
+    def test_old_install_downloads_only_live_pages_with_fixed_total(self):
+        fetch = FakeFetch(self.pages)
+        result, lines, _ = self.invoke(fetch, "import-cards")
+        self.assertEqual((result, lines[-1]), (0, "import: done 3 cards"))
+        self.assertEqual(fetch.calls, [ci.replay_url(entry) for entry in ENTRIES])
+        self.assertFalse((self.cache / ci.LIVE_PAGES).exists())
+        fetch = FakeFetch(self.pages)
+        result, lines, errors = self.invoke(fetch)
+        self.assertEqual((result, errors), (0, ""))
+        self.assertEqual(fetch.calls, [ci.replay_url(entry) for entry in self.entries])
+        self.assertEqual([line for line in lines if line.startswith("import: page ")],
+                         [f"import: page {n}/2" for n in range(1, 3)])
+        progress = [json.loads(line.removeprefix("progress: ")) for line in lines if line.startswith("progress: ")]
+        self.assertEqual([(event["step"], event["done"], event["failed"]) for event in progress],
+                         [("ratings", 1, 0), ("ratings", 2, 0)])
+        self.assertEqual(lines[-1], "import: done 2 ratings")
+        self.assertEqual(len(self.load()[1]), 2)
+        fetch = FakeFetch({})
+        self.assertEqual(self.invoke(fetch)[0], 0)
+        self.assertEqual(fetch.calls, [])
+
+    def test_ratings_can_run_without_special_cards(self):
+        self.assertEqual(self.run_import(FakeFetch(self.pages)), (2, 0))
+        manifest = json.loads((self.ratings_folder / "manifest.json").read_text(encoding="utf-8"))
+        self.assertIs(manifest["complete"], True)
+        self.assertEqual((manifest["date"], manifest["ratings"], manifest["finished_utc"]),
+                         (self.ratings_folder.name, 2, NOW.isoformat()))
+        self.assertIsNotNone(self.load())
+
+    def test_cards_loader_ignores_ratings_directory(self):
+        self.run_import(FakeFetch(self.pages))
+        self.assertTrue((self.ratings_folder / "manifest.json").is_file())
+        self.assertIsNone(ci.load_imported(self.cache))
+        self.assertFalse((self.cache / ci.PAGES).exists())
+        earlier = NOW - datetime.timedelta(days=1)
+        ci.import_cards(self.install, entries=ENTRIES, fetch=FakeFetch(self.pages), output=lambda _: None,
+                        now=lambda: earlier)
+        day, rows = ci.load_imported(self.cache)
+        self.assertEqual(day, earlier.date().isoformat())
+        self.assertEqual([row["uuid"] for row in rows], [entry["uuid"] for entry in ENTRIES])
+
+    def test_cancel_after_one_live_page_preserves_cards_and_resumes(self):
+        self.run_cards()
+        manifest = self.folder / "manifest.json"
+        original = manifest.read_bytes()
+        with self.assertRaises(Killed):
+            self.run_import(FakeFetch(self.pages, stop_after=1))
+        self.assertEqual(manifest.read_bytes(), original)
+        self.assertIsNotNone(ci.load_imported(self.cache))
+        self.assertIsNone(self.load())
+        self.assertFalse((self.cache / "ratings").exists())
+        fetch = FakeFetch(self.pages)
+        self.run_import(fetch)
+        self.assertEqual(fetch.calls, [ci.replay_url(self.entries[1])])
+        self.assertEqual(len(self.load()[1]), 2)
+
+    def test_network_failure_after_cards_is_retryable(self):
+        self.run_cards()
+        fetch = FakeFetch(self.pages)
+
+        def outage(url):
+            if url.endswith(self.entries[1]["slug"]):
+                self.assertIsNotNone(ci.load_imported(self.cache))
+                raise ci.NetworkError("HTTP 503 after 5 tries")
+            return fetch(url)
+
+        result, lines, errors = self.invoke(outage)
+        self.assertEqual(result, 2)
+        self.assertIn("HTTP 503", errors)
+        self.assertEqual(lines[-1], "import: done 1 ratings")
+        self.assertTrue(any("1 of 2" in line and "run again" in line for line in lines))
+        self.assertIsNotNone(ci.load_imported(self.cache))
+        self.assertIsNone(self.load())
+        fetch = FakeFetch(self.pages)
+        self.assertEqual(self.invoke(fetch)[0], 0)
+        self.assertEqual(fetch.calls, [ci.replay_url(self.entries[1])])
+
+    def test_content_gaps_publish_a_complete_usable_ratings_subset(self):
+        for invalid in (None, next_data_page(player(self.entries[0])),
+                        b"<html>archived shell</html>",
+                        next_data_page({key: value for key, value in player(self.entries[0], series="Live").items()
+                                        if key != "contact_left"}),
+                        next_data_page(player(self.entries[0], series="Live",
+                                              **dict.fromkeys((field for field, _ in ci.RATING_MAP), 0)))):
+            with self.subTest(invalid=invalid is not None):
+                fetch = FakeFetch(dict(self.pages, **{self.entries[0]["slug"]: invalid}))
+                result, lines, _ = self.invoke(fetch)
+                self.assertEqual(result, 0)
+                self.assertEqual(lines[-1], "import: done 1 ratings")
+                manifest = json.loads(next((self.cache / "ratings").glob("*/manifest.json")).read_text())
+                self.assertEqual((manifest["complete"], manifest["ratings"], manifest["missing"]), (True, 1, 1))
+                progress = json.loads((self.cache / "ratings-progress.json").read_text(encoding="utf-8"))
+                self.assertEqual((progress["done"], progress["failed"], progress["total"]), (1, 1, 2))
+                self.assertEqual([row["uuid"] for row in self.load()[1]], [self.entries[1]["uuid"]])
+
+    def test_network_rerun_leaves_newest_ratings_manifest_unchanged(self):
+        self.run_import(FakeFetch(self.pages))
+        manifest = self.ratings_folder / "manifest.json"
+        saved = manifest.read_bytes()
+        missing = self.cache / ci.LIVE_PAGES / (self.entries[1]["uuid"] + ".json")
+        missing.unlink()
+        tomorrow = NOW + datetime.timedelta(days=1)
+        def outage(url):
+            raise ci.NetworkError("connection failed")
+
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.run_import(outage, at=tomorrow), (1, 1))
+        self.assertEqual(manifest.read_bytes(), saved)
+        self.assertEqual({path.parent for path in self.ratings_folder.parent.glob("*/manifest.json")},
+                         {self.ratings_folder})
+        self.assertEqual(self.load()[0], self.ratings_folder.name)
+
+    def test_later_ratings_run_recovers_content_gap_and_publishes_newer_snapshot(self):
+        available = {self.entries[0]["slug"]: self.pages[self.entries[0]["slug"]]}
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.run_import(FakeFetch(available)), (1, 0))
+        self.assertEqual(len(self.load()[1]), 1)
+        tomorrow = NOW + datetime.timedelta(days=1)
+        fetch = FakeFetch(self.pages)
+        self.assertEqual(self.run_import(fetch, at=tomorrow), (2, 0))
+        self.assertEqual(fetch.calls, [ci.replay_url(self.entries[1])])
+        day, rows = self.load()
+        manifest = json.loads((self.ratings_folder.parent / day / "manifest.json").read_text())
+        self.assertEqual((day, len(rows), manifest["missing"]), (tomorrow.date().isoformat(), 2, 0))
+
+    def test_ratings_manifest_is_published_last_under_utc_date(self):
+        finish = NOW.replace(hour=2)
+        local_finish = finish.astimezone(datetime.timezone(datetime.timedelta(hours=-6)))
+        manifest = self.ratings_folder / "manifest.json"
+        original_replace = ci.os.replace
+
+        def stop_before_manifest(source, target):
+            if target == manifest:
+                pending = json.loads(source.read_text(encoding="utf-8"))
+                self.assertTrue((self.ratings_folder / pending["records_file"]).is_file())
+                self.assertEqual((pending["date"], pending["finished_utc"]),
+                                 (finish.date().isoformat(), finish.isoformat()))
+                raise Killed()
+            return original_replace(source, target)
+
+        with patch.object(ci.os, "replace", side_effect=stop_before_manifest), self.assertRaises(Killed):
+            self.run_import(FakeFetch(self.pages), at=local_finish)
+        self.assertFalse(manifest.exists())
+        self.assertIsNone(self.load())
+        network = FakeFetch({})
+        self.assertEqual(self.run_import(network, at=local_finish), (2, 0))
+        self.assertEqual(network.calls, [])
+        self.assertEqual(len(self.load()[1]), 2)
+
+    def test_loader_rejects_incomplete_newer_snapshot_as_a_unit(self):
+        self.run_import(FakeFetch(self.pages))
+        tomorrow = NOW + datetime.timedelta(days=1)
+        self.run_import(FakeFetch({}), at=tomorrow)
+        old, new = (self.ratings_folder.parent / at.date().isoformat() / "manifest.json" for at in (NOW, tomorrow))
+        self.assertEqual(self.load()[0], tomorrow.date().isoformat())
+        valid = json.loads(new.read_text(encoding="utf-8"))
+        for broken in (dict(valid, complete=False), dict(valid, records=1), dict(valid, ratings=None),
+                       dict(valid, finished_utc=None),
+                       dict(valid, records_file="../../bad.json"), dict(valid, records_file=None)):
+            new.write_text(json.dumps(broken), encoding="utf-8")
+            self.assertEqual(self.load()[0], NOW.date().isoformat())
+        old.unlink()
+        self.assertIsNone(self.load())
+
+    def test_loader_checks_the_content_of_an_atomic_ratings_payload(self):
+        self.run_import(FakeFetch(self.pages))
+        meta = json.loads((self.ratings_folder / "manifest.json").read_text())
+        payload = self.ratings_folder / meta["records_file"]
+        first, second = json.loads(payload.read_text())
+        for broken in ([first, first], [first, dict(second, base=1000999)],
+                       [first, dict(second, ratings={})]):
+            with self.subTest(broken_fields=set(broken[1])):
+                ci._publish(self.ratings_folder, "manifest.json", ci.LIVE_FILE, meta, broken)
+                self.assertIsNone(self.load())
+
+    def test_overlay_updates_packed_fields_and_preserves_live_card_identity(self):
+        self.run_import(FakeFetch(self.pages))
+        first = disc_card(901, 5, 7)
+        second = disc_card(902, 0, 0)
+        other = disc_card(903, 0, 0)
+        catalog = {card["id"]: (card, card is second) for card in (first, second, other)}
+        self.assertEqual(ci.merge_live_ratings(catalog, self.load()[1]), 2)
+        self.assertEqual(set(catalog), {first["id"], second["id"], other["id"]})
+        self.assertIs(catalog[other["id"]][0], other)
+        for before, pitcher in ((first, False), (second, True)):
+            after, starter = catalog[before["id"]]
+            self.assertIs(starter, pitcher)
+            self.assertEqual((after["contact_right"], after["contact_left"], after["blocking"]), ("70", "80", "33"))
+            expected_rank = "92" if pitcher else "91"
+            self.assertEqual([after[k] for k in ("rank", "ovr", "original_rank")], [expected_rank] * 3)
+            packed, pitch_types, pitch_attributes = after["player_attributes"].split("|")
+            self.assertEqual(packed.split(","), [after[key] for key in RATINGS])
+            for key in ("id", "uuid", "name", "team_id", "series", "position", "rarity_id",
+                        "actionshot_handle", "player_appearances"):
+                self.assertEqual(after[key], before[key])
+            old_types, old_pitch = before["player_attributes"].split("|")[1:]
+            self.assertEqual((pitch_types, pitch_attributes.split(",")[6:]), (old_types, old_pitch.split(",")[6:]))
+            if pitcher:
+                self.assertEqual(pitch_attributes.split(",")[:6], [after[key] for key in PITCHER_RATINGS])
+                self.assertEqual((after["hits_per_bf"], after["pitch_velocity"]), ("65", "73"))
+
+    def test_missing_id_is_version_specific_and_wrong_role_is_rejected(self):
+        self.run_import(FakeFetch(self.pages))
+        records = self.load()[1]
+        first = disc_card(901, 5, 7)
+        catalog = {first["id"]: (first, False)}
+        self.assertEqual(ci.merge_live_ratings(catalog, records), 1)
+        wrong_role = disc_card(902, 5, 7)
+        catalog = {card["id"]: (card, False) for card in (first, wrong_role)}
+        before = catalog.copy()
+        self.assertEqual(ci.merge_live_ratings(catalog, records), 0)
+        self.assertEqual(catalog, before)
+
+    def test_startup_applies_ratings_subset_with_cards_for_either_version(self):
+        self.run_cards()
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.run_import(FakeFetch({self.entries[0]["slug"]: self.pages[self.entries[0]["slug"]]})),
+                             (1, 0))
+        manifest = json.loads((self.ratings_folder / "manifest.json").read_text())
+        self.assertEqual(manifest["missing"], 1)
+        hitter = disc_card(901, 5, 7)
+        pitcher = disc_card(902, 0, 0)
+        for version, rows in (("1.00", [hitter]), ("1.08", [hitter, pitcher])):
+            with self.subTest(version=version):
+                path = self.install / f"catalogue-{version}.json"
+                path.write_text(json.dumps(rows), encoding="utf-8")
+                original = path.read_bytes()
+                profile_path = self.install / f"profile-{version}.json"
+                with patch.object(ci, "load_ratings_list", return_value=self.entries), \
+                        patch.object(show20_server, "version_paths", return_value=(profile_path, path, self.install)), \
+                        patch.object(show20_server, "KeyExchange"), patch.object(show20_server, "serve") as serve, \
+                        patch("sys.argv", ["server.py", "--version", version, "--import-cache", str(self.cache)]), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    show20_server.main()
+                serve.assert_awaited_once()
+                profile = serve.await_args.kwargs["profile"]
+                self.assertEqual(profile.catalog[hitter["id"]][0]["rank"], "91")
+                self.assertIn(ci.stand_in_id(ENTRIES[0]["uuid"]), profile.imported)
+                self.assertEqual(pitcher["id"] in profile.catalog, version == "1.08")
+                if version == "1.08":
+                    self.assertEqual(profile.catalog[pitcher["id"]][0]["rank"], pitcher["rank"])
+                self.assertEqual(path.read_bytes(), original)
+
+    def run_cards(self):
+        ci.import_cards(self.install, entries=ENTRIES, fetch=FakeFetch(self.pages), output=lambda _: None, now=lambda: NOW)
 
 
 class FakeReply:
@@ -301,6 +675,26 @@ class FetchTests(unittest.TestCase):
         self.assertEqual(fetch(self.URL)[1], b"page")
         self.assertIsNone(fetch(self.URL))
 
+    def test_retry_after_supports_http_date_and_shared_cooldown(self):
+        from email.utils import format_datetime
+
+        future = NOW + datetime.timedelta(seconds=61)
+        self.assertEqual(ci.retry_delay(format_datetime(future, usegmt=True), 5, now=lambda: NOW), 61)
+        self.assertEqual(ci.retry_delay("not a date", 5, now=lambda: NOW), 5)
+        fetch, _ = self.fetcher([http_error(429, "30"), b"a"])
+        cooldown = ci.ArchiveBackoff()
+        fetch.backoff = cooldown
+        self.assertEqual(fetch(self.URL)[1], b"a")
+        self.assertEqual(cooldown.until, 30)
+
+        waited = []
+        def sleep(seconds):
+            waited.append(seconds)
+
+        clock_values = iter((1, 30))
+        cooldown.wait(sleep, lambda: next(clock_values))
+        self.assertEqual(waited, [29])
+
     def test_client_error_is_not_retried(self):
         fetch, opener = self.fetcher([http_error(403)])
         with self.assertRaises(ci.NetworkError):
@@ -324,13 +718,59 @@ class ListTests(unittest.TestCase):
         entries = ci.load_list()
         self.assertGreaterEqual(len(entries), 350)
         for entry in entries:
-            self.assertEqual(set(entry), {"id", "slug", "uuid", "capture", "base"})
-        self.assertTrue(all(len(line.split()) == 4 for line in ci.CARD_LIST.strip().splitlines()))
+            self.assertEqual(set(entry), {"id", "slug", "uuid", "capture", "base", "versions"})
+            self.assertIn(entry["versions"], (("1.00", "1.08"), ("1.08",)))
+        self.assertTrue(all(len(line.split()) in (4, 5) for line in ci.CARD_LIST.strip().splitlines()))
+        later = [entry["slug"] for entry in entries if entry["versions"] == ("1.08",)]
+        self.assertEqual(later, ["20-89-prospect-bobby-witt-jr"])
         with self.assertRaises(ValueError):
             ci.load_list(ci.CARD_LIST.strip().splitlines()[0] + " 99")
+        with self.assertRaises(ValueError):
+            ci.load_list(ci.CARD_LIST.strip().splitlines()[0] + " 1.08 x")
         ids = {int(ci.stand_in_id(entry["uuid"])) for entry in entries}
         self.assertEqual(len(ids), len(entries))
         self.assertTrue(all(ci.STAND_IN_BASE <= item < ci.STAND_IN_BASE + ci.STAND_IN_SPAN for item in ids))
+
+    def test_list_versions_match_the_installed_catalogues(self):
+        from cards import CATALOGUE, CATALOGUE_108
+        for version, path in (("1.00", CATALOGUE), ("1.08", CATALOGUE_108)):
+            if not path.exists():
+                continue  # the disc catalogues are built locally and never shipped
+            ids = {row.get("id") for row in json.loads(path.read_text(encoding="utf-8"))}
+            for entry in ci.load_list():
+                self.assertEqual(entry["base"] in ids, version in entry["versions"], (version, entry["slug"]))
+
+    def test_live_list_contains_only_unique_identifying_facts(self):
+        entries = ci.load_ratings_list()
+        self.assertEqual(len(entries), 464)
+        for entry in entries:
+            self.assertEqual(set(entry), {"id", "slug", "uuid", "capture", "base"})
+        lines = [line for line in ci.RATINGS_LIST.strip().splitlines() if not line.startswith("#")]
+        self.assertTrue(all(len(line.split()) == 4 for line in lines))
+        for key in ("slug", "uuid", "base"):
+            self.assertEqual(len({entry[key] for entry in entries}), len(entries))
+        self.assertTrue({e["uuid"] for e in entries}.isdisjoint(e["uuid"] for e in ci.load_list()))
+        with self.assertRaises(ValueError):
+            ci.load_ratings_list(lines[0] + " extra")
+        with self.assertRaises(ValueError):
+            ci.load_ratings_list(lines[0] + "\n" + lines[0])
+
+    def test_live_ids_match_installed_100_catalogue(self):
+        from cards import CATALOGUE
+        self.check_live_ids(CATALOGUE, 448)
+
+    def test_live_ids_match_installed_108_catalogue(self):
+        from cards import CATALOGUE_108
+        self.check_live_ids(CATALOGUE_108, 464)
+
+    def check_live_ids(self, path, expected):
+        if not path.is_file():
+            self.skipTest("disc catalogue is generated locally")
+        ids = {row["id"]: row for row in json.loads(path.read_text(encoding="utf-8"))}
+        present = [ids[entry["base"]] for entry in ci.load_ratings_list() if entry["base"] in ids]
+        self.assertEqual(len(present), expected)
+        self.assertTrue(all(card["series"] == "Live" and card["id"] == DISC_ITEM_OFFSET + card["roster_player_id"]
+                            for card in present))
 
     def test_cache_location_follows_the_launcher_layout(self):
         install = Path("C:/Games/show-pc")
