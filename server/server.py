@@ -200,7 +200,12 @@ def content_type(params):
 
 
 def parse_enabled(text):
+    """Comma-separated optional modes; "all" names every one and "none" none."""
     modes = frozenset(part.strip() for part in text.split(",") if part.strip())
+    if modes == {"all"}:
+        return frozenset(OPTIONAL_MODES)
+    if modes == {"none"}:
+        return frozenset()
     unknown = modes - OPTIONAL_MODES
     if unknown:
         raise argparse.ArgumentTypeError(f"Unknown optional mode: {', '.join(sorted(unknown))}")
@@ -451,8 +456,14 @@ async def serve(exchange, port, ping, *, rosters, profile, uniform="boston", inn
             print("[show20] version=1.08", flush=True)
         if session.art_108:
             print("[show20] art=01.08", flush=True)
+        print(f"[show20] modes={','.join(sorted(enabled)) or 'none'}", flush=True)
         print(f"[show20] listening on 127.0.0.1:{port}", flush=True)
         await server.serve_forever()
+
+
+def enabled_modes(args):
+    """Optional modes for this run: --enable (default all) minus --disable."""
+    return frozenset(args.enable) - frozenset(args.disable)
 
 
 def main():
@@ -467,8 +478,10 @@ def main():
     parser.add_argument("--profile", default="player", help="Local state filename without its extension")
     parser.add_argument("--collection", choices=("all", "fresh"), default="all")
     parser.add_argument("--version", choices=VERSIONS, default="1.00", help="Match the executable version")
-    parser.add_argument("--enable", type=parse_enabled, default=(), metavar="MODE[,MODE...]",
-                        help="Opt in to local modes (conquest, exchanges, showdown). Optional modes are off by default.")
+    parser.add_argument("--enable", type=parse_enabled, default=frozenset(OPTIONAL_MODES), metavar="MODE[,MODE...]",
+                        help="Local modes to serve (conquest, exchanges, showdown, all or none); all by default")
+    parser.add_argument("--disable", type=parse_enabled, default=frozenset(), metavar="MODE[,MODE...]",
+                        help="Switch local modes off (conquest, exchanges, showdown or all)")
     parser.add_argument("--art-108", action="store_true", help="Use art supplied by the Show 20 01.08 texture overlay")
     parser.add_argument("--uniform", choices=("boston", "custom"), default="boston",
                         help="Field uniform for the local Diamond Dynasty team")
@@ -524,7 +537,7 @@ def main():
                 print(f"[show20] {len(rosters)} roster bundles ready in {cache}", flush=True)
             asyncio.run(serve(KeyExchange(args.keys), args.port, args.ping,
                               rosters=rosters, profile=profile, uniform=args.uniform, innings=args.innings,
-                              cpu_difficulty=args.cpu_difficulty, enabled=args.enable, art_108=args.art_108,
+                              cpu_difficulty=args.cpu_difficulty, enabled=enabled_modes(args), art_108=args.art_108,
                               version=args.version))
     except KeyboardInterrupt:
         pass

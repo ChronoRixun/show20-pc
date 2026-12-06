@@ -153,6 +153,15 @@ class ExchangeTests(unittest.TestCase):
 
     def test_modes_are_independent(self):
         self.assertEqual(parse_enabled("conquest,exchanges"), {"conquest", "exchanges"})
+        self.assertEqual(parse_enabled("all"), {"conquest", "exchanges", "showdown"})
+        self.assertEqual(parse_enabled("none"), set())
+        from types import SimpleNamespace
+        from server import OPTIONAL_MODES, enabled_modes
+        defaults = SimpleNamespace(enable=frozenset(OPTIONAL_MODES), disable=frozenset())
+        self.assertEqual(enabled_modes(defaults), {"conquest", "exchanges", "showdown"})
+        self.assertEqual(enabled_modes(SimpleNamespace(enable=defaults.enable, disable=parse_enabled("showdown"))),
+                         {"conquest", "exchanges"})
+        self.assertEqual(enabled_modes(SimpleNamespace(enable=defaults.enable, disable=parse_enabled("all"))), set())
         self.open("fresh", enabled=("exchanges",))
         self.assertIsNone(self.session.service_reply("arena_quests.view_challenges", "{}", {}, None))
         self.open("fresh", enabled=("conquest",))

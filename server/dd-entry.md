@@ -102,6 +102,8 @@ The disc catalogue lacks about 360 special editions that the 2020 live game adde
 
 ## Two-way cards and role changes (set 0.1.3)
 
+- **Optional modes on by default.** Conquest, Exchanges and Showdown are served unless switched off: `--enable` defaults to all of them, `--disable MODE[,MODE...]` or `--enable none` turns them off, and the server logs `[show20] modes=...` at start. The launcher passes no mode switches, so players get all three.
+
 - **List modes.** A `RATINGS_LIST` row may end with a mode. `hitter` turns the disc card into a position player at the archived primary position, with its field secondaries and the archived hitting ratings and OVR (Cronenworth, a reliever on the March 2020 disc, plays 2B in the 2020 season). `two-way` lays only the hitting, fielding and baserunning fields over the disc card and keeps its pitching, role and OVR (Ohtani).
 - **Squads.** A pitcher card with at least one field position among its secondaries is two-way: besides its pitching group it may fill the lineup at DH or a listed field position, and the bench, and the card picker offers it there. A player still fills one squad slot. Squad averages count him once: as a hitter when he is in the lineup or bench, as a pitcher when he is on the staff.
 - **In game.** Play vs CPU uses the no-DH batting order, so a two-way card bats from a field slot; the pregame lineup lists that row as "Random Pitcher", the label the client uses for pitcher cards there, while the at-bat shows the player.
