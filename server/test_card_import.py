@@ -380,7 +380,23 @@ class LiveRatingsTests(unittest.TestCase):
         self.assertIs(manifest["complete"], True)
         self.assertEqual((manifest["date"], manifest["ratings"], manifest["finished_utc"]),
                          (self.ratings_folder.name, 2, NOW.isoformat()))
+        self.assertRegex(manifest["list_sha256"], r"\A[0-9a-f]{64}\Z")
         self.assertIsNotNone(self.load())
+
+    def test_ratings_list_fingerprint_follows_the_list(self):
+        shipped = ci.ratings_list_sha256()
+        self.assertEqual(shipped, ci.ratings_list_sha256(ci.load_ratings_list()))
+        entries = ci.load_ratings_list()
+        self.assertNotEqual(ci.ratings_list_sha256(entries[:-1]), shipped)
+        changed = [dict(entry) for entry in entries]
+        changed[0]["mode"] = "hitter" if changed[0].get("mode") != "hitter" else "two-way"
+        self.assertNotEqual(ci.ratings_list_sha256(changed), shipped)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(ci.main(["ratings-list-sha256"]), 0)
+        self.assertEqual(out.getvalue().strip(), shipped)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            ci.main(["import-ratings"])
 
     def test_cards_loader_ignores_ratings_directory(self):
         self.run_import(FakeFetch(self.pages))

@@ -216,6 +216,15 @@ def load_ratings_list(text=None):
     return entries
 
 
+def ratings_list_sha256(entries=None):
+    """Fingerprint of the ordered Live ratings list (facts and modes only), recorded in the ratings
+    manifest so a launcher can tell that a newer server's list needs another ratings run."""
+    entries = load_ratings_list() if entries is None else entries
+    rows = (" ".join(filter(None, (entry["slug"], entry["uuid"], entry["capture"], str(entry["base"]),
+                                   entry.get("mode")))) for entry in entries)
+    return hashlib.sha256(("\n".join(rows) + "\n").encode("ascii")).hexdigest()
+
+
 def parse_html(html):
     """The page's player object, from either archived page format, or None."""
     found = _NEXT_DATA.search(html)
@@ -654,6 +663,7 @@ def _run_import(install, step, entries, *, fetch, output, now):
         folder, records_file = cache / date, CARDS_FILE
     else:
         manifest["ratings"] = count
+        manifest["list_sha256"] = ratings_list_sha256(entries)
         folder, records_file = cache / RATINGS_ROOT / date, LIVE_FILE
     if not network_pending:
         _publish(folder, "manifest.json", records_file, manifest, rows)
@@ -928,10 +938,15 @@ def import_lock(install):
 
 def main(argv=None, *, fetch=None):
     parser = _Parser(description="Download archived Show 20 special cards and Live ratings for the local server.")
-    parser.add_argument("action", choices=("import-cards", "import-ratings"))
-    parser.add_argument("--install", type=Path, required=True)
+    parser.add_argument("action", choices=("import-cards", "import-ratings", "ratings-list-sha256"))
+    parser.add_argument("--install", type=Path)
     parser.add_argument("--pictures", action="store_true", help="Accepted and ignored; art comes from the game files")
     args = parser.parse_args(argv)
+    if args.action == "ratings-list-sha256":
+        print(ratings_list_sha256(), flush=True)
+        return 0
+    if args.install is None:
+        parser.error("the following arguments are required: --install")
     try:
         action = import_cards if args.action == "import-cards" else import_ratings
         with import_lock(args.install):
