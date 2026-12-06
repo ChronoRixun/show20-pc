@@ -2,6 +2,7 @@ import json
 import unittest
 import uuid
 import xml.etree.ElementTree as ET
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -144,6 +145,21 @@ class MomentTests(unittest.TestCase):
         for item in progress:
             self.assertEqual((item.get("state"), item.get("games_completed")), ("2", "0"))
             self.assertEqual(json.loads(item.get("data")), {"winning_totals": [], "losing_totals": []})
+
+    def test_situation_json_sends_accented_names_as_utf8(self):
+        self.start()
+        moments = self.session.moments.moments
+        name = "Suárez Finds the Gap"
+        moments[OPENER] = replace(moments[OPENER], name=name)
+        self.request("singles_mission.view_missions_by_ids", moment_ids=str(OPENER))
+
+        for route in ("singles_mission.view_situations", "arena_tutorial.singles_mission.view_situations"):
+            with self.subTest(route=route):
+                row = self.request(route).find(f"Situation[@id='{OPENER}']")
+                data = row.get("data")
+                self.assertEqual(json.loads(data)["name"], name)
+                # The guest's situation JSON reader stops on backslash escapes.
+                self.assertIn(name, data)
 
     def test_browser_and_opening_situation(self):
         self.start()

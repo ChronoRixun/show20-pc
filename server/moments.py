@@ -7,11 +7,14 @@ import xml.etree.ElementTree as ET
 from contextvars import ContextVar
 from dataclasses import asdict
 
+from april_content import APRIL, APRIL_STAGE_STEP, local_edition, monthly_sets, player_sets
+from may_content import MAY, PLAYER_CHALLENGES as MAY_CHALLENGES, PLAYER_PROGRAMS as MAY_PROGRAMS
 from cpu import ABBREVIATIONS, arena_roster
 from dd import DDRequestError, granderson_disc, request_number, response, team_response
 from moment_content import ART_LARGE, ART_SMALL, GRANDERSON_SET, MOMENTS, SET_ID, SETS
 from pack_types import BY_KEY
-from progression import FIRST_INNING, WALLET_LIMIT, node
+from progression import FIRST_INNING, MONTHLY, WALLET_LIMIT, Tier, node
+from topps_content import TOPPS_SEPTEMBER, TOPPS_SEPTEMBER_MOMENTS
 from shop import grant_pack
 
 
@@ -31,8 +34,8 @@ AVAILABLE = 2
 COMPLETE = 4
 
 
-def encode(value):
-    return json.dumps(value, separators=(",", ":"), sort_keys=True)
+def encode(value, *, ensure_ascii=True):
+    return json.dumps(value, ensure_ascii=ensure_ascii, separators=(",", ":"), sort_keys=True)
 
 
 def id_list(value, default=()):
@@ -97,7 +100,8 @@ def situation(moment):
                 scoreUser=start.user_score, scoreCPU=start.cpu_score, outs=start.outs, balls=start.balls,
                 strikes=start.strikes, runnerOnFirst=first >= 0, runnerOnSecond=second >= 0,
                 runnerOnThird=third >= 0)
-    return ET.Element("Situation", id=str(moment.id), data=encode(data))
+    # The 01.00 situation reader stops at backslash escapes in JSON strings.
+    return ET.Element("Situation", id=str(moment.id), data=encode(data, ensure_ascii=False))
 
 
 def criterion_hint(value):
@@ -168,17 +172,37 @@ def check_score(moment, query, actor):
 
 
 class Moments:
-    def __init__(self, profile, cpu, progression, log, *, art_108=False):
+    def __init__(self, profile, cpu, progression, log, *, art_108=False, topps=False):
         self.profile = profile
         self.cpu = cpu
         self.progression = progression
         self.log = log
+        self.topps = topps
         self.sets = {}
         self.set_moments = {}
-        for entry in SETS:
+        sets = [(entry, [moment for moment in MOMENTS if moment.set_id == entry.id]) for entry in SETS]
+        if topps:
+            sets.append((TOPPS_SEPTEMBER, list(TOPPS_SEPTEMBER_MOMENTS)))
+        player_batches = [player_sets(profile.catalog, cpu.clubs)] if progression.april else []
+        monthly_programs = [APRIL] if progression.april else []
+        if progression.may:
+            player_batches.append(player_sets(profile.catalog, cpu.clubs, MAY_PROGRAMS, MAY_CHALLENGES))
+            monthly_programs.append(MAY)
+        for batch in player_batches:
+            for program_id, reward, entry, members in batch:
+                progression.player_rewards[program_id] = reward
+                sets.append((entry, members))
+        for monthly in monthly_programs:
+            cards = [Tier(points, "card", local_edition(profile.catalog, disc, archive))
+                     for points, disc, archive in monthly.rewards]
+            if all(tier.value is not None for tier in cards) and all(
+                    {stage.club, stage.opponent} <= cpu.clubs.keys() for stage in monthly.stages):
+                others = (Tier(*row) for row in monthly.other_tiers)
+                progression.monthly_tiers[monthly.id] = tuple(sorted((*cards, *others)))
+                sets.extend(monthly_sets(profile.catalog, monthly))
+        for entry, members in sets:
             if entry.id == GRANDERSON_SET and granderson_disc(profile.catalog) is None:
                 continue
-            members = [moment for moment in MOMENTS if moment.set_id == entry.id]
             if not all(moment.start.user_club in cpu.clubs and moment.start.opponent in cpu.clubs
                        and (not moment.featured_card or moment.featured_card in profile.catalog)
                        for moment in members):
@@ -207,7 +231,14 @@ class Moments:
         moment = self.moments.get(mid)
         if moment is None:
             raise DDRequestError("That local Moment is unavailable.")
+        self.require_stage(moment)
         return moment
+
+    def require_stage(self, moment):
+        monthly = MONTHLY.get(moment.program)
+        if monthly and (self.progression.monthly_points(program_id=monthly.id)
+                        < APRIL_STAGE_STEP * monthly.stage_for_set(moment.set_id)):
+            raise DDRequestError(f"Complete the previous {monthly.month} Awards stage first.")
 
     def definition(self, parent, moment, order):
         start = moment.start
@@ -234,7 +265,10 @@ class Moments:
             node(row, "item", **reward)
 
     def browser(self, method, query):
-        group_ids = tuple(entry.group_id for entry in self.sets.values())
+        group_entries = {}
+        for entry in self.sets.values():
+            group_entries.setdefault(entry.group_id, []).append(entry)
+        group_ids = tuple(group_entries)
         groups_requested = id_list(query.get("group_ids"), group_ids)
         if method == "get_checksum":
             return response(ET.Element("Checksum", value=self.checksum))
@@ -243,10 +277,13 @@ class Moments:
             return response(ET.Element("SinglesMissionGroups", ids="" if raid else ",".join(map(str, group_ids))))
         if method == "view_groups":
             groups = ET.Element("SinglesMissionGroups")
-            for order, entry in enumerate(self.sets.values()):
-                if entry.group_id not in groups_requested:
+            for order, (group_id, entries) in enumerate(group_entries.items()):
+                if group_id not in groups_requested:
                     continue
+                entry = entries[0]
                 desc = "Replayable club-roster challenges." if entry.repeatable else entry.description
+                if len(entries) > 1:
+                    desc = "Choose a set to view its Moments."
                 node(groups, "Group", id=entry.group_id, name=entry.group, Description=desc,
                      ddOnly="False", order=order, textureLarge=self.art_large, textureSmall=self.art_small,
                      unlockCriteriaType=0, unlockCriteriaInitialState=AVAILABLE,
@@ -256,23 +293,25 @@ class Moments:
             return response(groups)
         if method == "view_sets":
             sets = ET.Element("SinglesMissionGroup")
-            for entry in self.sets.values():
-                if entry.group_id not in groups_requested:
+            for group_id, entries in group_entries.items():
+                if group_id not in groups_requested:
                     continue
-                node(sets, "Set", Id=entry.id, GroupId=entry.group_id, Name=entry.name, Description=entry.description,
-                     DdOnly="False", Order=0, NumGames=len(self.set_moments[entry.id]), TextureLarge=self.art_large,
-                     TextureSmall=self.art_small, UnlockCriteriaType=0, UnlockCriteriaInitialState=AVAILABLE,
-                     UnlockCriteriaDesc="", UnlockCriteriaDetail="{}", TimeText="", EndDate=0,
-                     Repeatable=str(entry.repeatable).lower(),
-                     RewardsStubs=entry.stubs, RewardsXp=entry.xp, RewardsTix=0,
-                     RewardsItem=0, RewardsItemQty=0, RewardsItemNoSell="False")
+                for order, entry in enumerate(entries):
+                    node(sets, "Set", Id=entry.id, GroupId=entry.group_id, Name=entry.name,
+                         Description=entry.description, DdOnly="False", Order=order,
+                         NumGames=len(self.set_moments[entry.id]), TextureLarge=self.art_large,
+                         TextureSmall=self.art_small, UnlockCriteriaType=0, UnlockCriteriaInitialState=AVAILABLE,
+                         UnlockCriteriaDesc="", UnlockCriteriaDetail="{}", TimeText="", EndDate=0,
+                         Repeatable=str(entry.repeatable).lower(),
+                         RewardsStubs=entry.stubs, RewardsXp=entry.xp, RewardsTix=0,
+                         RewardsItem=0, RewardsItemQty=0, RewardsItemNoSell="False")
             return response(sets)
         if method == "view_group_progress":
             groups = ET.Element("SinglesGroupProgress")
-            for entry in self.sets.values():
-                if not groups_requested or entry.group_id in groups_requested:
-                    cycles = self.set_cycles(self.progress, entry.id)
-                    node(groups, "Group", group_id=entry.group_id, state=COMPLETE if cycles else AVAILABLE,
+            for group_id, entries in group_entries.items():
+                if not groups_requested or group_id in groups_requested:
+                    cycles = min(self.set_cycles(self.progress, entry.id) for entry in entries)
+                    node(groups, "Group", group_id=group_id, state=COMPLETE if cycles else AVAILABLE,
                          repeats_completed=cycles)
             return response(groups)
         sets = ET.Element("SinglesSetProgress")
@@ -326,12 +365,13 @@ class Moments:
                  repeats_completed=wins, data=series.get("data", encode(EMPTY_TOTALS)))
         return response(group)
 
-    def program_goals(self, program_id):
+    def program_goals(self, program_id, *, set_id=None):
         wins = self.progress.get("wins", {})
         return [dict(id=moment.id, name=moment.name, description=moment.objective, tickets=moment.program_stars,
                      progress_current=int(bool(wins.get(str(moment.id)))), progress_max=1)
                 for moment in self.moments.values()
-                if moment.program_stars and (moment.program or FIRST_INNING) == program_id]
+                if moment.program_stars and (moment.program or FIRST_INNING) == program_id
+                and (set_id is None or moment.set_id == set_id)]
 
     def featured_roster(self, moment):
         _, stock = self.cpu.opponent(moment.start.user_club)
@@ -371,6 +411,7 @@ class Moments:
         moment = self.teams.get(ids[0]) if len(ids) == 1 else None
         if moment is None or "raid_team_id" in query:
             raise DDRequestError("That Moment club roster is unavailable.")
+        self.require_stage(moment)
         start = moment.start
         club = start.user_club
         team, _ = self.cpu.opponent(club)
@@ -493,9 +534,18 @@ class Moments:
             wallet["stubs"] = min(WALLET_LIMIT, wallet["stubs"] + stubs)
             xp, tiers = self.progression.award_progress(
                 state, xp, stars=0 if moment.program else moment.program_stars)
-            if moment.program:
+            if moment.program in self.progression.monthly_tiers:
+                tiers.extend(self.progression.award_monthly(state, moment.program_stars, moment.program))
+            elif moment.program:
                 tiers.extend(self.progression.award_player_program(state, moment.program, str(moment.id),
                                                                    moment.program_stars))
+            new_program = (moment.program in self.progression.monthly_tiers
+                           or moment.program in self.progression.player_rewards)
+            if new_program and not item:
+                for reward in tiers:
+                    if reward["program"] == moment.program and reward["kind"] == "card":
+                        item = reward["value"]
+                        break
 
         games = int(won) if entry.repeatable else game + 1 if won or continuing else 0
         status = COMPLETE if won else AVAILABLE if continuing else 0

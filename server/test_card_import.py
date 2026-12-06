@@ -826,6 +826,26 @@ class ListTests(unittest.TestCase):
             for entry in ci.load_list():
                 self.assertEqual(entry["base"] in ids, version in entry["versions"], (version, entry["slug"]))
 
+    def test_content_editions_are_on_the_list(self):
+        """Every imported edition that the April and May content prefers can come from the list."""
+        import april_content
+        import may_content
+        listed = {ci.stand_in_id(entry["uuid"]): entry for entry in ci.load_list()}
+        wanted = {program.edition for program in (*april_content.PLAYER_PROGRAMS.values(),
+                                                   *may_content.PLAYER_PROGRAMS.values()) if program.edition}
+        wanted |= {archive for program in (april_content.APRIL, may_content.MAY)
+                   for _, _, archive in program.rewards if archive}
+        preferred = {ci.stand_in_id(uuid) for uuid in wanted}
+        for key in ("april-inning-henchmen", "april-inning-bosses", "may-inning-henchmen", "may-inning-bosses"):
+            for options in BY_KEY[key]["tiers"][0]["pool"]["item_options"]:
+                preferred |= {item for item in options
+                              if ci.STAND_IN_BASE <= int(item) < ci.STAND_IN_BASE + ci.STAND_IN_SPAN}
+        self.assertEqual(len(preferred), 14)
+        self.assertLessEqual(preferred, set(listed))
+        griffey = listed[ci.stand_in_id("5810733635b8629df4a4badaaef78f6c")]
+        self.assertEqual((griffey["slug"], griffey["base"], griffey["versions"]),
+                         ("20-84-all-star-ken-griffey-sr", 1016281, ("1.00", "1.08")))
+
     def test_live_list_contains_only_unique_identifying_facts(self):
         entries = ci.load_ratings_list()
         self.assertEqual(len(entries), 466)

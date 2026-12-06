@@ -1,14 +1,17 @@
 import hashlib
+import io
 import json
 import random
+import tempfile
 import unittest
 import uuid
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
 from dd import DDRequestError, LocalProfile, TEAM_ID
 from protocol import ACCOUNT_ID
-from server import LocalSession, envelope
+from server import LocalSession, envelope, main
 from test_cpu import catalogue, game_data
 
 
@@ -114,3 +117,37 @@ class DisabledModeResponses(unittest.TestCase):
                 self.assertEqual(actual.keys(), expected.keys())
                 for name, before in expected.items():
                     self.assertEqual(actual[name], before, name)
+
+    def test_cli_modes_and_startup_log(self):
+        all_modes = {"conquest", "exchanges", "showdown", "april-content", "may-content", "topps-content"}
+        cases = [
+            ([], all_modes),
+            (["--enable", "all"], all_modes),
+            (["--enable", "none"], set()),
+            (["--disable", "all"], set()),
+            (["--enable", "may-content"], {"april-content", "may-content"}),
+            (["--enable", "may-content", "--disable", "april-content"], {"may-content"}),
+        ]
+        cases.extend((["--disable", mode], all_modes - {mode}) for mode in sorted(all_modes))
+        with tempfile.TemporaryDirectory(prefix="show20-cli-") as folder:
+            for argv, expected in cases:
+                with (self.subTest(flags=argv), patch("sys.argv", ["server.py", *argv]),
+                      patch("server.PROFILE_DIR", Path(folder)),
+                      patch("server.load_imported", return_value=None),
+                      patch("server.load_imported_ratings", return_value=None),
+                      patch("server.KeyExchange"), patch("server.asyncio.start_server") as start,
+                      redirect_stdout(io.StringIO()) as stdout):
+                    main()
+                    session = start.await_args.args[0].__self__
+                    actual = {
+                        "conquest": session.conquest is not None,
+                        "exchanges": session.exchanges is not None,
+                        "showdown": session.showdown is not None,
+                        "april-content": session.progression.april,
+                        "may-content": session.progression.may,
+                        # The set itself also needs the installed catalogue; the mode is what is tested here.
+                        "topps-content": session.moments.topps,
+                    }
+                    self.assertEqual({mode for mode, active in actual.items() if active}, expected)
+                    modes_line = f"[show20] modes={','.join(sorted(expected)) or 'none'}"
+                    self.assertIn(modes_line, stdout.getvalue().splitlines())

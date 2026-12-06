@@ -44,6 +44,8 @@ REQUEST_NAME = re.compile(r"[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*){1,3}\Z")
 CONTENT_TYPE = re.compile(r"[A-Z][A-Z0-9_]{0,39}\Z")
 PROFILE_ROUTES = DD_ROUTES | CPU_ROUTES | SHOP_ROUTES | PROGRESSION_ROUTES | MOMENT_ROUTES
 OPTIONAL_MODES = {"conquest", "exchanges", "showdown"}
+CONTENT_MODES = {"april-content", "may-content", "topps-content"}
+DEFAULT_MODES = frozenset(OPTIONAL_MODES | CONTENT_MODES)
 VERSIONS = ("1.00", "1.08")
 
 
@@ -200,13 +202,13 @@ def content_type(params):
 
 
 def parse_enabled(text):
-    """Comma-separated optional modes; "all" names every one and "none" none."""
+    """Parse a comma-separated list of local modes."""
     modes = frozenset(part.strip() for part in text.split(",") if part.strip())
     if modes == {"all"}:
-        return frozenset(OPTIONAL_MODES)
+        return DEFAULT_MODES
     if modes == {"none"}:
         return frozenset()
-    unknown = modes - OPTIONAL_MODES
+    unknown = modes - DEFAULT_MODES
     if unknown:
         raise argparse.ArgumentTypeError(f"Unknown optional mode: {', '.join(sorted(unknown))}")
     return modes
@@ -215,7 +217,8 @@ def parse_enabled(text):
 class LocalSession:
     def __init__(self, exchange, port, ping=10, log=print, *,
                  starting_stubs=DEFAULT_STUBS, starting_tickets=DEFAULT_TICKETS, rosters=None, profile=None,
-                 uniform="boston", innings=None, cpu_difficulty=None, enabled=(), art_108=False, version="1.00"):
+                 uniform="boston", innings=None, cpu_difficulty=None, enabled=(), disabled=(), art_108=False,
+                 version="1.00"):
         self.exchange = exchange
         self.port = port
         self.ping = ping
@@ -224,13 +227,21 @@ class LocalSession:
         self.starting_tickets = starting_tickets
         self.rosters = {} if rosters is None else rosters
         self.profile = profile
+        enabled = frozenset(enabled)
+        # May selects April implicitly. Explicit disables take precedence.
+        if "may-content" in enabled:
+            enabled |= {"april-content"}
+        enabled -= frozenset(disabled)
+        self.enabled = enabled
         self.art_108 = art_108 or version == "1.08"
         self.shop = PackShop(profile, log, art_108=self.art_108) if profile is not None else None
-        self.progression = (Progression(profile, self.shop, log, art_108=self.art_108, version=version)
+        self.progression = (Progression(profile, self.shop, log, art_108=self.art_108, version=version,
+                                        april="april-content" in enabled, may="may-content" in enabled)
                             if profile is not None else None)
         self.cpu = (CpuGames(profile, log, self.progression, uniform=uniform, innings=innings,
                              difficulty=cpu_difficulty, version=version) if profile is not None else None)
-        self.moments = Moments(profile, self.cpu, self.progression, log, art_108=self.art_108) if profile is not None else None
+        self.moments = (Moments(profile, self.cpu, self.progression, log, art_108=self.art_108,
+                                topps="topps-content" in enabled) if profile is not None else None)
         self.conquest = (Conquest(profile, self.cpu, self.shop, log, art_108=self.art_108)
                          if profile is not None and "conquest" in enabled else None)
         self.exchanges = Exchanges(profile, self.shop, log) if profile is not None and "exchanges" in enabled else None
@@ -446,24 +457,20 @@ class LocalSession:
 
 
 async def serve(exchange, port, ping, *, rosters, profile, uniform="boston", innings=None, cpu_difficulty=None,
-                enabled=(), art_108=False, version="1.00"):
+                enabled=(), disabled=(), art_108=False, version="1.00"):
     session = LocalSession(exchange, port, ping, lambda line: print(line, flush=True),
                            rosters=rosters, profile=profile, uniform=uniform, innings=innings,
-                           cpu_difficulty=cpu_difficulty, enabled=enabled, art_108=art_108, version=version)
+                           cpu_difficulty=cpu_difficulty, enabled=enabled, disabled=disabled,
+                           art_108=art_108, version=version)
     server = await asyncio.start_server(session.handle, "127.0.0.1", port)
     async with server:
         if version == "1.08":
             print("[show20] version=1.08", flush=True)
         if session.art_108:
             print("[show20] art=01.08", flush=True)
-        print(f"[show20] modes={','.join(sorted(enabled)) or 'none'}", flush=True)
+        print(f"[show20] modes={','.join(sorted(session.enabled)) or 'none'}", flush=True)
         print(f"[show20] listening on 127.0.0.1:{port}", flush=True)
         await server.serve_forever()
-
-
-def enabled_modes(args):
-    """Optional modes for this run: --enable (default all) minus --disable."""
-    return frozenset(args.enable) - frozenset(args.disable)
 
 
 def main():
@@ -478,17 +485,19 @@ def main():
     parser.add_argument("--profile", default="player", help="Local state filename without its extension")
     parser.add_argument("--collection", choices=("all", "fresh"), default="all")
     parser.add_argument("--version", choices=VERSIONS, default="1.00", help="Match the executable version")
-    parser.add_argument("--enable", type=parse_enabled, default=frozenset(OPTIONAL_MODES), metavar="MODE[,MODE...]",
-                        help="Local modes to serve (conquest, exchanges, showdown, all or none); all by default")
+    parser.add_argument("--enable", type=parse_enabled, default=DEFAULT_MODES, metavar="MODE[,MODE...]",
+                        help="Local modes to serve. 'all' and the default enable "
+                             f"{', '.join(sorted(DEFAULT_MODES))}. 'none' turns them all off. "
+                             "'may-content' also selects 'april-content'.")
     parser.add_argument("--disable", type=parse_enabled, default=frozenset(), metavar="MODE[,MODE...]",
-                        help="Switch local modes off (conquest, exchanges, showdown or all)")
+                        help="Switch the named local modes off after --enable, or use 'all' to switch all six off.")
     parser.add_argument("--art-108", action="store_true", help="Use art supplied by the Show 20 01.08 texture overlay")
     parser.add_argument("--uniform", choices=("boston", "custom"), default="boston",
                         help="Field uniform for the local Diamond Dynasty team")
     parser.add_argument("--innings", metavar="N", type=int, choices=range(1, 10),
                         help="Use an N-inning Play vs CPU test preset (1 to 9, omitted uses native defaults)")
     parser.add_argument("--cpu-difficulty", choices=DIFFICULTIES,
-                        help="Set Play vs CPU difficulty (All-Star enables the Granderson CPU goal)")
+                        help="Set a Play vs CPU difficulty preset for program goals")
     parser.add_argument("--card-catalog", type=Path, help="Override the selected version's card catalogue")
     parser.add_argument("--roster-source", type=Path, help="FRONTEND/STATS directory for the selected version")
     parser.add_argument("--import-cache", type=Path,
@@ -537,8 +546,8 @@ def main():
                 print(f"[show20] {len(rosters)} roster bundles ready in {cache}", flush=True)
             asyncio.run(serve(KeyExchange(args.keys), args.port, args.ping,
                               rosters=rosters, profile=profile, uniform=args.uniform, innings=args.innings,
-                              cpu_difficulty=args.cpu_difficulty, enabled=enabled_modes(args), art_108=args.art_108,
-                              version=args.version))
+                              cpu_difficulty=args.cpu_difficulty, enabled=args.enable, disabled=args.disable,
+                              art_108=args.art_108, version=args.version))
     except KeyboardInterrupt:
         pass
     except (OSError, ValueError) as error:

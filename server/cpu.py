@@ -14,7 +14,7 @@ from dd import (
     DDRequestError, NO_DH_GROUP_SIZES, TEAM_ID, average_rating, bounded_int, card_team, face, request_number,
     response, team_response,
 )
-from progression import GRANDERSON_CPU_GOAL, GRANDERSON_CPU_POINTS, GRANDERSON_PROGRAM, WALLET_LIMIT
+from progression import WALLET_LIMIT
 from protocol import ACCOUNT_ID, PROFILE, Reader, WireError
 
 
@@ -340,9 +340,8 @@ class CpuGames:
         # INFERRED local verification: native requests do not transmit the
         # selected difficulty in the known fields. Credit the preset only.
         if (result["sub_mode"] == 3 and record["finished"] and result["totals"][mine]["runs"] >
-                result["totals"][rival]["runs"] and club == 2 and game.get("difficulty") == "All-Star"):
-            record["tier_rewards"].extend(self.progression.award_player_program(
-                state, GRANDERSON_PROGRAM, GRANDERSON_CPU_GOAL, GRANDERSON_CPU_POINTS))
+                result["totals"][rival]["runs"]):
+            record["tier_rewards"].extend(self.progression.award_cpu_goals(state, club, game.get("difficulty")))
         cpu = state["cpu"]
         cpu.setdefault("games", {})[key] = record
         cpu["last"] = key
@@ -376,7 +375,8 @@ class CpuGames:
         xp, mission_rows, receipts = 0, [], []
         if finished:
             state["wallet"]["stubs"] = min(prior_stubs + STUBS_PER_GAME + bonus, WALLET_LIMIT)
-            xp, mission_rows, receipts = self.progression.settle(state, result["mission_stats"][mine], won, XP_PER_GAME)
+            xp, mission_rows, receipts = self.progression.settle(
+                state, result["mission_stats"][mine], won, XP_PER_GAME, play_cpu=result["sub_mode"] == 3)
         stubs = state["wallet"]["stubs"] - prior_stubs
         cpu["wins"] = cpu.get("wins", 0) + int(finished and won)
         cpu["losses"] = cpu.get("losses", 0) + int(finished and not won)

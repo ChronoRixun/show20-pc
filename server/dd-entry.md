@@ -110,6 +110,15 @@ The disc catalogue lacks about 360 special editions that the 2020 live game adde
 - **List fingerprint.** The ratings manifest also records `list_sha256`, a SHA-256 of the ordered `RATINGS_LIST` facts and modes; `python card_import.py ratings-list-sha256` prints the installed server's value. A launcher can compare the two to offer the ratings download again when a newer server's list changes. A player can also rerun it with **Download special cards**: cached pages are reused and only new pages are fetched.
 - **Saved squads.** If a reliever card becomes a hitter, a saved bullpen slot holding it is refilled with the best owned, unused reliever at load; the card stays in the collection.
 
+## 2020 season content (set 0.1.4)
+
+- **Modules.** `april_content.py` (2nd Inning program 10102, Kaline/Gibson/Posada Player Programs 10202-10204, April Monthly Awards 10301), `may_content.py` (3rd Inning program 10103, Hernandez/Dawson Player Programs, May Monthly Awards) and `topps_content.py` (Topps Now September 11 Moments set 61320 and its choose-three pack). Modes `april-content`, `may-content` and `topps-content` are on by default with conquest, exchanges and showdown; `--disable` or `--enable none` switches them off, and with every mode off the replies match `disabled-replies.json`. Sets whose cards are not in the installed catalogue are left out.
+- **Inning credit.** A finished Play vs CPU game credits the 1st, 2nd and 3rd Inning programs at the same time, each on its own ladder (retail may have credited only the current inning; unverified). After each ladder's last tier, every further 100 stars pays five Show packs.
+- **Player Programs and Monthly Awards.** Short local Moments plus one All-Star-or-higher win against a named club; stage locks gate the Monthly tracks. Program and Moment structure follows contemporary guides; local starts and objectives are marked INFERRED in the source.
+- **Reward cards.** Each named reward prefers an imported special edition (card_import.py) and falls back to the same player's disc card, marked INFERRED, where the 2020 edition is not archived. The 3rd Inning Henchman Choice Pack offers Sutter and Griffey Sr.
+- **Art.** On 1.08 the 3rd Inning program tile uses the game's `COLLECT_3RDINNING` image; 1.00 uses generic program art.
+- **Names.** Situation and Moment names are sent as UTF-8 text: a JSON unicode escape in a name stalls the 01.00 situations reader and blanks the Moments sets screen.
+
 ## User Settings
 
 Leaving User Settings (`UserSettingsMain`) sends `player_profile.update`. Its handler at `0x8382e0` reads no reply fields, since the field census lists none for it. The Show 23 server answers the same route with the empty reply. The server now returns `<response/>` with status 0. Before this change the route went unanswered and the client showed a server error. The settings stay in the client's own save.

@@ -5,7 +5,7 @@ Usage (run by the launcher with the server folder as the working directory):
     python -u card_import.py import-cards --install <install root> [--pictures]
     python -u card_import.py import-ratings --install <install root> [--pictures]
 
-The curated list CARD_LIST (end of this file) names 360 special editions that are missing from the
+The curated list CARD_LIST (end of this file) names 361 special editions that are missing from the
 disc catalogue. It holds only facts that identify each page: the ShowZone page slug, the official
 item UUID (the ShowZone card id is the UUID plus "-20"), a Wayback Machine capture timestamp and
 the disc player to clone. No ratings, names or biographies are shipped. This
@@ -999,6 +999,7 @@ CARD_LIST = """
 20-83-rookie-bruce-sutter 5f68d79da98d5ad7e2fa873c8c8c0383 20260218144721 1008029
 20-83-rookie-jackie-robinson cd65710fc56d8163dfaed043e4129690 20250620040140 1003011
 20-83-veteran-fergie-jenkins 5e27fa9f1e017d329261a023f2400ce1 20250623161139 1003055
+20-84-all-star-ken-griffey-sr 5810733635b8629df4a4badaaef78f6c 20251009205339 1016281
 20-84-prospect-jesus-sanchez bea5906ae0b4563109547ec289770553 20250620131244 1018294
 20-84-prospect-miguel-amaya c306791fb7d2c4488fd53630c7e5e91d 20250620050308 1016973
 20-84-prospect-xavier-edwards 8e7af20b649bd58357ffc4aa7cf5e88f 20250918092403 1018010

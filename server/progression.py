@@ -3,9 +3,14 @@
 import xml.etree.ElementTree as ET
 from collections import namedtuple
 
+from april_content import (
+    APRIL, APRIL_AWARDS, APRIL_REPEAT_STEP, APRIL_STAGE_STEP, APRIL_WIN_POINTS, APRIL_WINS_PER_STAGE,
+    PLAYER_PROGRAMS as APRIL_PLAYER_PROGRAMS, SECOND_INNING,
+)
+from may_content import MAY, PLAYER_PROGRAMS as MAY_PLAYER_PROGRAMS, THIRD_INNING, THIRD_INNING_ROWS
 from dd import face, granderson_disc, home_panels, response
 from moment_content import GRANDERSON_CARD, GRANDERSON_PROGRAM, GRANDERSON_SET
-from pack_types import BY_KEY
+from pack_types import BY_KEY, CLUBS
 from shop import CHOICE_TYPE, RANDOM, card_attributes, description, grant_pack, pack_type
 
 
@@ -52,6 +57,7 @@ XP_LADDER = (
 REPEAT_STEP = 5000
 REPEAT_REWARDS = (("pack", "box-5"), ("stubs", 5000), ("pack", "xp-reward"))
 REPEATS_PER_RESULT = 20  # bound one transaction; any remainder pays on the next result
+INNING_REPEAT_STEP = 100
 
 TIERS = {
     XP_PATH: tuple(Tier(level_xp(level), kind, value) for level, kind, value in XP_LADDER),
@@ -66,18 +72,44 @@ TIERS = {
         Tier(950, "pack", "prospect-1"), Tier(1000, "pack", "box-20"),
     ),
     GRANDERSON_PROGRAM: (Tier(GRANDERSON_THRESHOLD, "card", GRANDERSON_CARD),),
+    # CONFIRMED milestones. Stubs at 600 substitute for the stadium choice.
+    SECOND_INNING: (
+        Tier(100, "pack", "headliners-9"), Tier(150, "pack", "april-inning-henchmen"),
+        Tier(200, "pack", "ballin"), Tier(300, "pack", "april-inning-bosses"),
+        Tier(350, "pack", "box-5"), Tier(500, "pack", "prospect-2"), Tier(600, "stubs", 250),
+    ),
+    THIRD_INNING: tuple(Tier(*row) for row in THIRD_INNING_ROWS),
 }
+# Later innings keep separate saved balances and repeat counts. After each
+# ladder's last tier, every INNING_REPEAT_STEP stars pays five Show packs (INFERRED).
+INNING_KEYS = {SECOND_INNING: "second_inning", THIRD_INNING: "third_inning"}
+INNINGS = (FIRST_INNING, SECOND_INNING, THIRD_INNING)
+PLAYER_PROGRAMS = {**APRIL_PLAYER_PROGRAMS, **MAY_PLAYER_PROGRAMS}
+MONTHLY = {APRIL.id: APRIL, MAY.id: MAY}
 REPEAT_START = TIERS[XP_PATH][-1].threshold
 TITLES = {
     XP_PATH: ("XP Reward Path", "Earn XP in Diamond Dynasty Play vs. CPU.", "ANN_XPREWARDPATH"),
     FIRST_INNING: ("1st Inning Program", "Finish CPU games and complete missions to earn Program Stars.", "PRO_1STINN"),
+    SECOND_INNING: ("2nd Inning Program", "Finish CPU games and complete missions to earn Program Stars.", "PRO_2NDINN"),
+    # The 1.08 collection texture serves as the tile. The program background is generic.
+    THIRD_INNING: ("3rd Inning Program", "Finish CPU games and complete missions to earn Program Stars.", "PROGRAM_SM"),
     GRANDERSON_PROGRAM: ("Curtis Granderson", "Clear seven Moments and defeat the Yankees on All-Star in Play vs. CPU.",
                          "PRO_1STINN"),  # INFERRED local art.
 }
+TITLES.update({
+    program_id: (program.name, "Clear the linked Moments and win the Play vs. CPU goal.", "PRO_1STINN")
+    for program_id, program in PLAYER_PROGRAMS.items()
+})
+TITLES.update({
+    program.id: (program.name, "Clear each stage's Moments and win two Play vs. CPU games.", "BKG_MONTHLYAWARDS")
+    for program in MONTHLY.values()
+})
 PROGRESSION_ROUTES = {
     "arena_home.panels", "program.list", "program.view", "mission.view_client",
     "mission.view_slots", "mission.view_group", "mission.view_groups",
 }
+
+APRIL_OTHER_TIERS = tuple(Tier(*row) for row in APRIL.other_tiers)
 
 
 def attrs(**fields):
@@ -116,11 +148,17 @@ def mission_row(parent, mission, units, cycles=0):
 
 
 class Progression:
-    def __init__(self, profile, shop, log, *, art_108=False, version="1.00"):
+    def __init__(self, profile, shop, log, *, art_108=False, version="1.00", april=None, may=False):
         self.profile = profile
         self.shop = shop
         self.log = log
         self.art_108 = art_108
+        self.version = version
+        # Standalone May callers (including the walk seed) inherit April unless specified.
+        self.april = may if april is None else april
+        self.may = may
+        self.player_rewards = {}
+        self.monthly_tiers = {}  # Program ID -> tiers, for each enabled Monthly program.
         # The 1.00 art overlay does not add entries to LiveContent directory scans.
         self.granderson_tile = "PRO_PLAYER_INN_1_GRANDERSON_CURTIS" if version == "1.08" else "PROGRAM_SM"
 
@@ -164,7 +202,7 @@ class Progression:
             return fields
         return attrs(id=0, item_id=0, type_id=-1, quantity=0, name="Stubs", texture_name="", rank=0, rarity_id=0)
 
-    def settle(self, state, stats, won, base_xp):
+    def settle(self, state, stats, won, base_xp, *, play_cpu=False):
         """Update an uncommitted CPU result transaction and return its award receipt."""
         progression = state.setdefault("progression", {})
         units = progression.setdefault("missions", {})
@@ -181,8 +219,19 @@ class Progression:
             mission_xp += new_cycles * mission.xp
             mission_rows.append({"id": mission.id, "progress": remainder, "cycles": new_cycles})
 
-        xp, receipts = self.award_progress(state, base_xp + mission_xp, stars=10 + 15 * completed)
+        stars = 10 + 15 * completed
+        xp, receipts = self.award_progress(state, base_xp + mission_xp, stars=stars)
+        # Route A (supervisor): earlier innings keep their credit and each later inning
+        # advances on its own ladder. Retail may have credited only the current inning.
+        if play_cpu:
+            for program_id in self.innings():
+                receipts.extend(self.award_inning(state, program_id, stars))
         return xp, mission_rows, receipts
+
+    def innings(self):
+        """The enabled innings that keep a separate star balance."""
+        return tuple(program_id for program_id, enabled in ((SECOND_INNING, self.april), (THIRD_INNING, self.may))
+                     if enabled)
 
     def award_progress(self, state, xp, *, stars=0):
         """Credit XP and First Inning stars inside the caller's profile transaction."""
@@ -209,9 +258,58 @@ class Progression:
             progression["xp_repeats"] = index + 1
         return xp, receipts
 
+    def tiers(self, program_id):
+        if program_id in MONTHLY:
+            return self.monthly_tiers.get(program_id, ())
+        if program_id in self.player_rewards:
+            return (Tier(GRANDERSON_THRESHOLD, "card", self.player_rewards[program_id]),)
+        return TIERS[program_id]
+
+    def award_second_inning(self, state, stars):
+        return self.award_inning(state, SECOND_INNING, stars)
+
+    def award_third_inning(self, state, stars):
+        return self.award_inning(state, THIRD_INNING, stars)
+
+    def award_inning(self, state, program_id, stars):
+        if program_id not in self.innings():
+            return []
+        key = INNING_KEYS[program_id]
+        progression = state.setdefault("progression", {})
+        total = progression.get(f"{key}_stars", 0) + stars
+        progression[f"{key}_stars"] = total
+        receipts = self.award_tiers(state, program_id, total)
+        final = TIERS[program_id][-1].threshold
+        paid = progression.get(f"{key}_repeats", 0)
+        earned = max(0, total - final) // INNING_REPEAT_STEP
+        for index in range(paid, min(earned, paid + REPEATS_PER_RESULT)):
+            receipts.append(self.grant(state, program_id, self.inning_repeat_tier(index, program_id)))
+            progression[f"{key}_repeats"] = index + 1
+        return receipts
+
+    @staticmethod
+    def inning_repeat_tier(index, program_id=SECOND_INNING):
+        final = TIERS[program_id][-1].threshold
+        return Tier(final + (index + 1) * INNING_REPEAT_STEP, "pack", "box-5")
+
+    def inning_repeats(self, program_id):
+        return self.state.get(f"{INNING_KEYS[program_id]}_repeats", 0)
+
+    def award_tiers(self, state, program_id, points):
+        claims = state.setdefault("progression", {}).setdefault("claimed", [])
+        receipts = []
+        for tier in self.tiers(program_id):
+            key = tier_key(program_id, tier)
+            if points >= tier.threshold and key not in claims:
+                receipts.append(self.grant(state, program_id, tier))
+                claims.append(key)
+        return receipts
+
     def award_player_program(self, state, program_id, goal, points):
-        if (program_id != GRANDERSON_PROGRAM or GRANDERSON_CARD not in self.profile.catalog
-                or granderson_disc(self.profile.catalog) is None):
+        if program_id == GRANDERSON_PROGRAM:
+            if GRANDERSON_CARD not in self.profile.catalog or granderson_disc(self.profile.catalog) is None:
+                return []
+        elif program_id not in self.player_rewards:
             return []
         progression = state.setdefault("progression", {})
         program = progression.setdefault("player_programs", {}).setdefault(str(program_id), {})
@@ -220,13 +318,68 @@ class Progression:
             return []
         goals.append(goal)
         program["points"] = min(GRANDERSON_THRESHOLD, program.get("points", 0) + points)
-        claims = progression.setdefault("claimed", [])
-        tier, = TIERS[program_id]
-        key = tier_key(program_id, tier)
-        if program["points"] >= tier.threshold and key not in claims:
-            claims.append(key)
-            return [self.grant(state, program_id, tier)]
-        return []
+        receipts = self.award_tiers(state, program_id, program["points"])
+        if receipts and program_id in self.player_rewards:
+            # INFERRED offline substitute for manually collecting the reward card.
+            receipts.extend(self.award_inning(state, PLAYER_PROGRAMS[program_id].inning, 20))
+        return receipts
+
+    @staticmethod
+    def monthly_repeat_tier(index, program_id=APRIL_AWARDS):
+        return Tier(MONTHLY[program_id].final + (index + 1) * APRIL_REPEAT_STEP, "pack", "show")
+
+    @staticmethod
+    def monthly_state(data, program_id=APRIL_AWARDS):
+        return data.get("progression", {}).get(MONTHLY[program_id].state_key, {})
+
+    def monthly_points(self, state=None, program_id=APRIL_AWARDS):
+        data = self.profile.data if state is None else state
+        return self.monthly_state(data, program_id).get("points", 0)
+
+    def award_monthly(self, state, points, program_id=APRIL_AWARDS):
+        program = MONTHLY[program_id]
+        saved = state.setdefault("progression", {}).setdefault(program.state_key, {})
+        total = saved.get("points", 0) + points
+        saved["points"] = total
+        receipts = self.award_tiers(state, program_id, total)
+        paid = saved.get("repeats", 0)
+        earned = max(0, total - program.final) // APRIL_REPEAT_STEP
+        for index in range(paid, min(earned, paid + REPEATS_PER_RESULT)):
+            receipts.append(self.grant(state, program_id, self.monthly_repeat_tier(index, program_id)))
+            saved["repeats"] = index + 1
+        return receipts
+
+    def monthly_cpu_win(self, state, club, program_id=APRIL_AWARDS):
+        program = MONTHLY[program_id]
+        points = self.monthly_points(state, program_id)
+        if points >= program.final:
+            if any(stage.club == club for stage in program.stages):
+                return self.award_monthly(state, APRIL_WIN_POINTS, program_id)
+            return []
+        index = points // APRIL_STAGE_STEP
+        if program.stages[index].club != club:
+            return []
+        saved = state.setdefault("progression", {}).setdefault(program.state_key, {})
+        wins = saved.setdefault("wins", {})
+        stage = str(index)
+        won = wins.get(stage, 0)
+        if won >= APRIL_WINS_PER_STAGE:
+            return []
+        wins[stage] = won + 1
+        return self.award_monthly(state, APRIL_WIN_POINTS, program_id)
+
+    def award_cpu_goals(self, state, club, difficulty):
+        receipts = []
+        if club == 2 and difficulty == "All-Star":
+            receipts.extend(self.award_player_program(
+                state, GRANDERSON_PROGRAM, GRANDERSON_CPU_GOAL, GRANDERSON_CPU_POINTS))
+        if difficulty in ("All-Star", "Hall of Fame", "Legend"):
+            for program_id in self.player_rewards:
+                if PLAYER_PROGRAMS[program_id].club == club:
+                    receipts.extend(self.award_player_program(state, program_id, "cpu_win", 8))
+            for program_id in self.monthly_tiers:
+                receipts.extend(self.monthly_cpu_win(state, club, program_id))
+        return receipts
 
     def grant(self, state, program_id, tier):
         kind, value = self.prize(tier)
@@ -284,14 +437,25 @@ class Progression:
     def points(self, program_id):
         if program_id == XP_PATH:
             return self.profile.data.get("cpu", {}).get("xp", 0)
-        if program_id == GRANDERSON_PROGRAM:
+        if program_id == GRANDERSON_PROGRAM or program_id in self.player_rewards:
             return self.state.get("player_programs", {}).get(str(program_id), {}).get("points", 0)
+        if program_id in INNING_KEYS:
+            return self.state.get(f"{INNING_KEYS[program_id]}_stars", 0)
+        if program_id in MONTHLY:
+            return self.monthly_points(program_id=program_id)
         return self.state.get("stars", 0)
+
+    def monthly_repeats(self, program_id):
+        return self.monthly_state(self.profile.data, program_id).get("repeats", 0)
 
     def maximum(self, program_id):
         if program_id == XP_PATH and self.points(program_id) >= REPEAT_START:
             return self.repeat_tier(self.repeats()[0]).threshold
-        return TIERS[program_id][-1].threshold
+        if program_id in INNING_KEYS and self.points(program_id) >= TIERS[program_id][-1].threshold:
+            return self.inning_repeat_tier(self.inning_repeats(program_id), program_id).threshold
+        if program_id in MONTHLY and self.points(program_id) >= MONTHLY[program_id].final:
+            return self.monthly_repeat_tier(self.monthly_repeats(program_id), program_id).threshold
+        return self.tiers(program_id)[-1].threshold
 
     @staticmethod
     def shown(program_id, value):
@@ -300,25 +464,36 @@ class Progression:
 
     def program_fields(self, program_id):
         name, desc, texture = TITLES[program_id]
+        if program_id == SECOND_INNING and self.version != "1.08":
+            texture = "PROGRAM_SM"
         tile = "COLLECT_1STINNING" if self.art_108 and program_id == FIRST_INNING else texture
+        if program_id == THIRD_INNING and self.version == "1.08":
+            tile = "COLLECT_3RDINNING"
         points = self.shown(program_id, self.points(program_id))
         maximum = self.shown(program_id, self.maximum(program_id))
+        stage = (min(len(MONTHLY[program_id].stages) - 1, points // APRIL_STAGE_STEP)
+                 if program_id in MONTHLY else 0)
         return attrs(id=program_id, name=name, name_short=name, subtitle=desc, description=desc,
-                     texture_name=tile, texture_name_bkg=texture, current_stage=0, remaining_time=0,
+                     texture_name=tile, texture_name_bkg=texture, current_stage=stage, remaining_time=0,
                      tickets_earned=min(points, maximum), max_program_tickets=maximum,
                      total_program_tickets=maximum, percent_complete=100 * min(points, maximum) // maximum,
-                     is_complete=int(program_id != XP_PATH and points >= maximum), ui_type=0,
+                     is_complete=int(program_id not in (XP_PATH, *INNING_KEYS, *MONTHLY)
+                                     and points >= maximum), ui_type=0,
                      is_xp=int(program_id == XP_PATH),
                      is_prestige=0, has_unlimited_reward="False", just_completed_program="False")
 
-    def program_view(self, program_id, moment_goals=()):
+    def program_view(self, program_id, moment_goals=(), *, monthly_goals=()):
         program = ET.Element("program", self.program_fields(program_id))
         xp = self.points(program_id)
         points = self.shown(program_id, xp)
         maximum = self.shown(program_id, self.maximum(program_id))
-        stage = node(node(program, "stages"), "stage", stage=0, is_unlocked=1, name=program.get("name"),
-                     current_tickets=min(points, maximum), max_tickets=maximum)
-        if program_id == XP_PATH:
+        stages = node(program, "stages")
+        if program_id not in MONTHLY:
+            stage = node(stages, "stage", stage=0, is_unlocked=1, name=program.get("name"),
+                         current_tickets=min(points, maximum), max_tickets=maximum)
+        if program_id in MONTHLY:
+            self.monthly_stages(stages, MONTHLY[program_id], monthly_goals, points, maximum)
+        elif program_id == XP_PATH:
             program.set("xp_earned", str(xp))
             program.set("level_prog", profile_xp_fields(xp)["level_prog"])
             goals = node(stage, "goals", id=1, type=10, is_group=0, is_complete=0, type_tab=0,
@@ -329,27 +504,32 @@ class Progression:
                         tickets=0, type_tab=0, stat="Level", mission_criteria_id=0, preview_count=0)
             node(goal, "items")
         else:
-            if program_id == FIRST_INNING:
+            if program_id in INNINGS:
                 self.program_goals(stage)
-            else:
+            elif program_id == GRANDERSON_PROGRAM:
                 self.granderson_cpu_goal(stage)
+            else:
+                self.april_cpu_goal(stage, program_id)
             if moment_goals:
-                desc = ("Play the linked Moment to earn Program Stars." if program_id == FIRST_INNING
-                        else "Complete each linked Moment once for six Program points.")
-                group = node(stage, "goals", id=3, type=1, is_group=1, name="Moments",
-                             description=desc,
-                             mode_name="Moments", is_complete=0, type_tab=0, tickets=0)
-                for fields in moment_goals:
-                    goal = node(group, "goal", type=1, type_tab=0, is_complete=int(fields["progress_current"] > 0),
-                                mission_criteria_id=0, preview_count=0, mode_name="Moments", **fields)
-                    node(goal, "items")
+                descriptions = {
+                    FIRST_INNING: "Play the linked Moment to earn Program Stars.",
+                    GRANDERSON_PROGRAM: "Complete each linked Moment once for six Program points.",
+                }
+                self.moment_goal_group(stage, moment_goals, descriptions.get(
+                    program_id, "Complete each linked Moment to earn Program points."))
 
         rewards = node(program, "rewards")
         claims = self.state.get("claimed", ())
-        tiers = [(tier, int(tier_key(program_id, tier) in claims)) for tier in TIERS[program_id]]
+        tiers = [(tier, int(tier_key(program_id, tier) in claims)) for tier in self.tiers(program_id)]
         if program_id == XP_PATH:
             # The repeatable last row always shows the next unpaid repeat.
             tiers.append((self.repeat_tier(self.repeats()[0]), 0))
+        elif program_id in INNING_KEYS:
+            tiers.append((self.inning_repeat_tier(self.inning_repeats(program_id), program_id), 0))
+        elif program_id in MONTHLY:
+            tiers.append((self.monthly_repeat_tier(self.monthly_repeats(program_id), program_id), 0))
+        stage_starts = MONTHLY[program_id].stage_starts([tier.threshold for tier, _ in tiers]) \
+            if program_id in MONTHLY else ()
         for index, (tier, unlocked) in enumerate(tiers, 1):
             kind, value = self.prize(tier)
             item_attrs = self.reward_attrs(kind, value, preview=True)
@@ -357,27 +537,74 @@ class Progression:
             repeat = program_id == XP_PATH and tier.threshold > REPEAT_START
             label = (f"Repeatable every {REPEAT_STEP // XP_PER_LEVEL} levels: {item_attrs['name']}"
                      if repeat else item_attrs["name"])
+            if program_id in INNING_KEYS and tier.threshold > TIERS[program_id][-1].threshold:
+                label = f"Repeatable every {INNING_REPEAT_STEP} stars: {item_attrs['name']}"
+            if program_id in MONTHLY and tier.threshold > MONTHLY[program_id].final:
+                label = f"Repeatable every {APRIL_REPEAT_STEP} points: {item_attrs['name']}"
+            start_of_stage = int(tier.threshold in stage_starts)
             row = node(rewards, "reward", id=item_attrs["id"], level=level, name=label,
                        type_id=item_attrs["type_id"], tickets_required=self.shown(program_id, tier.threshold),
                        cur_val=min(points, maximum),
                        is_claimed=unlocked, status_index=unlocked, display_index=2 if kind == "stubs" else 1,
-                       label_index=2 if kind == "stubs" else 1, start_of_stage=0, is_featured=0, no_sell=1)
+                       label_index=2 if kind == "stubs" else 1, start_of_stage=start_of_stage, is_featured=0, no_sell=1)
             node(ET.SubElement(row, "item", item_attrs), "item_exclusives")
             node(node(row, "extras"), "extra", amount=value if kind == "stubs" else 0,
                  type_index=0, label="Stubs")
         return response(program)
 
+    def monthly_stages(self, parent, program, monthly_goals, points, maximum):
+        saved = self.monthly_state(self.profile.data, program.id)
+        for index, definition in enumerate(program.stages):
+            start = index * APRIL_STAGE_STEP
+            last = index == len(program.stages) - 1
+            end = maximum if last else start + APRIL_STAGE_STEP
+            stage = node(parent, "stage", stage=index, name=definition.player,
+                         current_tickets=max(0, min(points, end) - start), max_tickets=end - start,
+                         is_unlocked=int(points >= start))
+            club = CLUBS[definition.club][0]
+            wins = saved.get("wins", {}).get(str(index), 0)
+            self.cpu_goal(stage, program.goal_base + index, f"Defeat the {club}",
+                          f"Win two Play vs. CPU games against the {club} on All-Star or higher. "
+                          "Each win earns five points.", APRIL_WIN_POINTS, wins, target=APRIL_WINS_PER_STAGE)
+            self.moment_goal_group(stage, monthly_goals[index],
+                                   f"Complete each Moment for three {program.month} points.")
+            if last and points >= program.final:
+                self.cpu_goal(stage, program.repeat_goal, f"Repeat {program.month} CPU Wins",
+                              f"Win against {program.clubs_text} on All-Star or higher.",
+                              APRIL_WIN_POINTS, (points - program.final) % APRIL_REPEAT_STEP // APRIL_WIN_POINTS,
+                              target=APRIL_WINS_PER_STAGE, group_id=4)
+
+    @staticmethod
+    def moment_goal_group(stage, goals, desc):
+        group = node(stage, "goals", id=3, type=1, is_group=1, name="Moments", description=desc,
+                     mode_name="Moments", is_complete=0, type_tab=0, tickets=0)
+        for fields in goals:
+            goal = node(group, "goal", type=1, type_tab=0, is_complete=int(fields["progress_current"] > 0),
+                        mission_criteria_id=0, preview_count=0, mode_name="Moments", **fields)
+            node(goal, "items")
+
     def granderson_cpu_goal(self, stage):
         saved = self.state.get("player_programs", {}).get(str(GRANDERSON_PROGRAM), {})
         complete = int(GRANDERSON_CPU_GOAL in saved.get("goals", ()))
-        # INFERRED local goal ID and reuse of the known CPU goal view shape.
-        name = "Defeat the Yankees on All-Star"
-        desc = "Win a completed Play vs. CPU game against the Yankees on All-Star (local All-Star preset)."
-        group = node(stage, "goals", id=2, type=2, name="Play vs. CPU", description=desc, mode_name="Play vs. CPU",
+        self.cpu_goal(stage, 50201, "Defeat the Yankees on All-Star",
+                      "Win a completed Play vs. CPU game against the Yankees on All-Star (local All-Star preset).",
+                      GRANDERSON_CPU_POINTS, complete)
+
+    def april_cpu_goal(self, stage, program_id):
+        club = CLUBS[PLAYER_PROGRAMS[program_id].club][0]
+        saved = self.state.get("player_programs", {}).get(str(program_id), {})
+        complete = int("cpu_win" in saved.get("goals", ()))
+        self.cpu_goal(stage, 40000 + program_id, f"Defeat the {club}",
+                      f"Win a completed Play vs. CPU game against the {club} on All-Star or higher.", 8, complete)
+
+    @staticmethod
+    def cpu_goal(stage, goal_id, name, desc, points, progress, *, target=1, group_id=2):
+        complete = int(progress >= target)
+        group = node(stage, "goals", id=group_id, type=2, name="Play vs. CPU", description=desc, mode_name="Play vs. CPU",
                      is_group=1, is_complete=complete, tickets=0, type_tab=0)
-        goal = node(group, "goal", id=50201, type=2, name=name, description=desc, mode_name="Play vs. CPU",
-                    tickets=GRANDERSON_CPU_POINTS, type_tab=0, is_complete=complete, mission_criteria_id=0,
-                    progress_current=complete, progress_max=1, preview_count=0, stat="Wins")
+        goal = node(group, "goal", id=goal_id, type=2, name=name, description=desc, mode_name="Play vs. CPU",
+                    tickets=points, type_tab=0, is_complete=complete, mission_criteria_id=0,
+                    progress_current=progress, progress_max=target, preview_count=0, stat="Wins")
         node(goal, "items")
 
     def program_goals(self, stage):
@@ -399,7 +626,8 @@ class Progression:
         if name == "program.list":
             group = str(query.get("program_group_id", 10000))
             program_id = (FIRST_INNING if group in ("10000", "10001") else
-                          GRANDERSON_PROGRAM if group == "10005" and granderson else 0)
+                          GRANDERSON_PROGRAM if group == "10005" and granderson else
+                          next(iter(self.monthly_tiers)) if group == "10006" and self.monthly_tiers else 0)
             active = (self.program_fields(program_id) if program_id else
                       attrs(id=0, name="", name_short="", subtitle="", texture_name="",
                             is_complete=0, percent_complete=0))
@@ -407,25 +635,52 @@ class Progression:
             programs = ET.Element("programs", display_mode="1" if program_id == FIRST_INNING else "0")
             if program_id:
                 # Show 20 draws each grid cell from the indexed row's texture.
-                texture = "PRO_TILE_1STINN" if program_id == FIRST_INNING else self.granderson_tile
+                texture = ("PRO_TILE_1STINN" if program_id == FIRST_INNING else
+                           self.granderson_tile if program_id == GRANDERSON_PROGRAM else "PROGRAM_SM")
                 ET.SubElement(programs, "program", dict(active, texture_name=texture))
+            if group == "10005":
+                for player in self.player_rewards:
+                    tile = PLAYER_PROGRAMS[player].tile_108 if self.version == "1.08" else "PROGRAM_SM"
+                    node(programs, "program", **dict(self.program_fields(player), texture_name=tile))
+            if self.april and group in ("10000", "10001"):
+                tile = "PRO_TILE_2NDINN" if self.version == "1.08" else "PROGRAM_SM"
+                node(programs, "program", **dict(self.program_fields(SECOND_INNING), texture_name=tile))
+            if self.may and group in ("10000", "10001"):
+                node(programs, "program", **self.program_fields(THIRD_INNING))
+            if group == "10006":
+                for monthly in list(self.monthly_tiers)[1:]:
+                    node(programs, "program", **dict(self.program_fields(monthly), texture_name="PROGRAM_SM"))
             self.log(f"[show20] program_list group={group!r} count={len(programs)}")
             return response(ET.Element("active_program", active), programs)
         if name == "program.view":
+            players = {str(player): player for player in self.player_rewards}
+            if granderson:
+                players[str(GRANDERSON_PROGRAM)] = GRANDERSON_PROGRAM
             requested = str(query.get("program_id", 0))
             if requested in ("0", str(FIRST_INNING)):
                 program_id = FIRST_INNING
             elif requested == str(XP_PATH):
                 program_id = XP_PATH
-            elif requested == str(GRANDERSON_PROGRAM) and granderson:
-                program_id = GRANDERSON_PROGRAM
+            elif self.april and requested == str(SECOND_INNING):
+                program_id = SECOND_INNING
+            elif self.may and requested == str(THIRD_INNING):
+                program_id = THIRD_INNING
+            elif requested.isdecimal() and int(requested) in self.monthly_tiers:
+                program_id = int(requested)
+            elif requested in players:
+                program_id = players[requested]
             else:
                 return response()
             event = "xp_path" if program_id == XP_PATH else "program_view"
-            unit = "xp" if program_id == XP_PATH else "points" if program_id == GRANDERSON_PROGRAM else "stars"
+            unit = "xp" if program_id == XP_PATH else "stars" if program_id in INNINGS else "points"
             repeats = f" repeats={self.repeats()[0]}" if program_id == XP_PATH else ""
             self.log(f"[show20] {event} program={program_id} {unit}={self.points(program_id)} "
-                     f"tiers={len(TIERS[program_id])}{repeats}")
+                     f"tiers={len(self.tiers(program_id))}{repeats}")
+            if program_id in MONTHLY:
+                monthly = MONTHLY[program_id]
+                monthly_goals = [moments.program_goals(program_id, set_id=monthly.group + index * 10)
+                                 for index in range(1, len(monthly.stages) + 1)]
+                return self.program_view(program_id, monthly_goals=monthly_goals)
             return self.program_view(program_id, moments.program_goals(program_id))
         if name == "mission.view_groups":
             groups = ET.Element("mission_groups")

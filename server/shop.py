@@ -159,7 +159,12 @@ class PackShop:
         key = json.dumps(spec, sort_keys=True)
         if key not in self.pools:
             selected = []
-            if "names" in spec:
+            if "item_options" in spec:
+                for options in spec["item_options"]:
+                    item = next((item for item in options if item in self.profile.catalog), None)
+                    if item is not None:
+                        selected.append(item)
+            elif "names" in spec:
                 for name in spec["names"]:
                     items = self.names.get(player_name(name), ())
                     candidates = [self.profile.catalog[item][0] for item in items
@@ -377,6 +382,9 @@ class PackShop:
             self.log(f"[show20] choice_open item={item} replay=1")
             return offer["choice_open"]
         pack = offer["pack"]
+        if pack.get("key") == "may-inning-henchmen":
+            # Use the updated pool for packs earned before the change and still unopened.
+            pack = BY_KEY["may-inning-henchmen"]
         tiers = self.choice_tiers(pack)
         if not tiers:
             raise DDRequestError("That choice pack has too few eligible local cards.")

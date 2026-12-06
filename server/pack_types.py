@@ -1,5 +1,7 @@
 """Show 20 pack shelf prices, draw rules, and artwork."""
 
+from card_import import stand_in_id
+
 # Ordinary draw weights are Common, Bronze, Silver, Gold, Diamond.
 REGULAR = [50, 32, 12, 5, 1]
 BELOW_DIAMOND = [50, 32, 12, 6, 0]
@@ -332,6 +334,61 @@ AUGUST_TOPPS_REWARD = choice(
     picks=2, detail="Choose two Topps Now cards. The local pool fills missing weekly editions from the same series.",
 )
 BY_KEY[AUGUST_TOPPS_REWARD["key"]] = AUGUST_TOPPS_REWARD
+
+# CONFIRMED choose three of the six Diamond players SDS listed for September 11.
+# Each slot prefers the player's Topps Now edition: Turner's is in the local
+# catalogue and Suarez's comes from the opt-in import. The four others have no
+# archived card data, so each slot falls back to the same player's disc Live card
+# (INFERRED). Earned only, behind the topps-content switch.
+SEPTEMBER_TOPPS_REWARD = choice(
+    "topps-september-11", "September 11 Topps Now Choice Pack", "CPACK_DIAMOND", 0, 6,
+    [tier(100, {"item_options": [
+        ["137951794", "1015887"],
+        ["1015534"],
+        [stand_in_id("424a86714113e18879e2ddd853473aa8"), "1015506"],
+        ["1015216"],
+        ["1016725"],
+        ["1015873"],
+    ]})],
+    picks=3, detail="Choose three players. Local catalogue editions fill the named choices.",
+)
+BY_KEY[SEPTEMBER_TOPPS_REWARD["key"]] = SEPTEMBER_TOPPS_REWARD
+BY_KEY["april-show-3"] = bundle("april-show-3", "The Show 3-Pack Bundle", "PACK_THESHOW", 0, ["show"] * 3)
+
+# CONFIRMED choice names. Each slot prefers its documented edition where the
+# catalogue has it. The same player's other listed editions are INFERRED fallbacks.
+for key, name, art, item_options in (
+    ("april-inning-henchmen", "2nd Inning Henchman Choice Pack", "CPACK_2ND_B",
+     [["323994451", "1015297"],
+      [stand_in_id("0a3c2b2b0922d062bea48a0172f8025f"), "1017147"],
+      [stand_in_id("19476197eb1991bedc8ce1c956fc9829"), "1015888"]]),
+    ("april-inning-bosses", "2nd Inning Boss Choice Pack", "CPACK_2ND_C",
+     # Both Hanley editions are INFERRED substitutes for the unresolved launch edition.
+     [[stand_in_id("4e4dfebee38dd25062b6888505bcca50"), "1016857"],
+      ["166595569", "1015644"],
+      ["705564818", "1003047"]]),
+):
+    BY_KEY[key] = choice(key, name, art, 0, 3, [tier(100, {"item_options": item_options})],
+                         detail="Pick one player. Local catalogue editions fill the named choices.")
+
+# Third Inning rewards (May 1). CONFIRMED names. The henchman series are PARTIAL:
+# the guide says only Gold. The imported Rookie Sutter and All-Star Griffey Sr. are
+# each player's only Gold edition in the archive, with their disc cards as INFERRED
+# fallbacks. Gold (Veteran) Trammell has no archived card data, so he is omitted.
+# Chipper and Victorino use INFERRED disc editions. Roberts uses the local archived Prime.
+# No 1.08 choice-pack art exists for this inning, so the generic Diamond face is used.
+BY_KEY["show-2"] = bundle("show-2", "The Show 2-Pack Bundle", "PACK_THESHOW", 0, ["show"] * 2)
+for key, name, art, item_options in (
+    ("may-inning-henchmen", "3rd Inning Henchman Choice Pack", "CPACK_DIAMOND",
+     [[stand_in_id("5f68d79da98d5ad7e2fa873c8c8c0383"), "1008029"],
+      [stand_in_id("5810733635b8629df4a4badaaef78f6c"), "1016281"]]),
+    ("may-inning-bosses", "3rd Inning Boss Choice Pack", "CPACK_DIAMOND",
+     [["1000761"],
+      ["970870121", "1017155"],
+      ["1017201"]]),
+):
+    BY_KEY[key] = choice(key, name, art, 0, len(item_options), [tier(100, {"item_options": item_options})],
+                         detail="Pick one player. Local catalogue editions fill the named choices.")
 
 PACK_ART_108 = {
     **{f"headliners-{number}": f"PACK_SET{number}" for number in range(2, 26)},
