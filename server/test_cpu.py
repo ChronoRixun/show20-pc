@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from cards import DISC_ITEM_OFFSET, GROUP_SIZES
 from cpu import STUBS_PER_GAME, XP_PER_GAME, decode_result
-from dd import DDRequestError, TEAM_ID, LocalProfile
+from dd import DDRequestError, TEAM_ID, LocalProfile, lineup_element
 from protocol import ACCOUNT_ID, string
 from server import LocalSession
 
@@ -124,6 +124,119 @@ class CpuGameTests(unittest.TestCase):
         self.assertEqual(list(self.dispatch("game_option.view")), [])
         self.assertIsNotNone(self.dispatch("mission.view_client").find("missions"))
         self.assertEqual(list(self.dispatch("player.set_player_settings", data="{}")), [])
+
+    def add_two_way(self):
+        item = str(DISC_ITEM_OFFSET + 981)
+        alt = str(DISC_ITEM_OFFSET + 982)
+        card = dict(self.catalog["1000414"][0], id=item, roster_player_id="981", last_name="Fixture",
+                    display_position="SP", display_secondary_positions="LF,CF,RF", rank="72",
+                    contact_left="56", contact_right="56", power_left="70", power_right="70",
+                    speed="42", fielding_ability="28")
+        self.catalog[item] = (card, False)
+        self.catalog[alt] = (dict(card, id=alt), False)
+        self.open()
+        self.dispatch("arena_team.create", name="Home Club")
+        return item, alt
+
+    def test_two_way_dh_is_in_game_roster_and_loading_preview(self):
+        item, _ = self.add_two_way()
+        self.dispatch("arena_squad.assign_player", type="lineup", slot=8, item_mlb_player_id=item)
+        self.dispatch("arena_squad.swap_position", slot_from=8, slot_to=1)
+        self.open()
+
+        self.dispatch("game_player.create_game_and_join_server_cpu")
+        lineup = self.dispatch("arena_squad.view_lineup").find("arena_lineups")
+        row = lineup.find(f"lineup/position[@id='{item}']")
+        fields = ("position", "role", "new_position", "display_new_position", "order", "is_oop", "sec_positions")
+        self.assertEqual([row.get(k) for k in fields], ["0", "0", "9", "DH", "2", "0", "6,7,8"])
+        panel = self.dispatch("arena_home.panels").find(f"roster/position[@id='{item}']")
+        self.assertEqual(panel.get("new_position"), "9")
+        stats = lineup.find("stats")
+        self.assertEqual([stats.get(k) for k in ("con", "pwr", "spd", "def", "pit")], ["4", "5", "3", "2", "82"])
+
+        roster = self.dispatch("arena_team.view", player_id=ACCOUNT_ID).find("arena_players")
+        games = roster.findall(f"arena_player[@roster_player_id='981']")
+        self.assertEqual(len(games), 1)
+        fields = ("position", "role", "display_position", "rwdh_pos", "lwdh_pos", "rwdh_ord", "lwdh_ord",
+                  "pitching_role", "pitching_position", "rwodh_pos", "lwodh_pos", "rwodh_ord", "lwodh_ord")
+        self.assertEqual([games[0].get(k) for k in fields],
+                         ["0", "0", "SP", "9", "9", "1", "1", "0", "0", None, None, None, None])
+        preview = self.dispatch("arena_squad.get_loading_screen", home_team_id=TEAM_ID, away_team_id=1)
+        self.assertEqual(preview.findall("cards/player")[1].get("id"), item)
+
+    def test_two_way_picker_and_batting_slots(self):
+        item, _ = self.add_two_way()
+        prior = self.profile.path.read_bytes()
+        for position, kind, eligible in ((9, 0, True), (6, 1, True), (7, 1, True), (8, 1, True),
+                                         (8, 2, False), (5, 1, False), (5, 2, False), (0, 0, True)):
+            with self.subTest(position=position, kind=kind):
+                result = self.dispatch("arena_squad.filter_inventory", filt_pos=position, filt_type=kind, per_page=100)
+                self.assertEqual(result.find(f"arena_cards/arena_card[@id='{item}']") is not None, eligible)
+        for candidate, slot in (("1000514", 8), (item, 4)):
+            with self.assertRaises(DDRequestError):
+                self.dispatch("arena_squad.assign_player", type="lineup", slot=slot, item_mlb_player_id=candidate)
+            self.assertEqual(self.profile.path.read_bytes(), prior)
+        field = self.dispatch("arena_squad.assign_player", type="lineup", slot=6, item_mlb_player_id=item)
+        row = field.find(f"arena_lineups/lineup/position[@id='{item}']")
+        self.assertEqual((row.get("new_position"), row.get("display_new_position"), row.get("is_oop")), ("7", "CF", "0"))
+        roster = self.dispatch("arena_team.view", player_id=ACCOUNT_ID)
+        player = roster.find(f"arena_players/arena_player[@item_id='{item}']")
+        self.assertEqual([player.get(k) for k in ("rwdh_pos", "lwdh_pos", "rwodh_pos", "lwodh_pos")], ["7"] * 4)
+
+    def test_two_way_bench_and_rotation_stats_and_duplicate_player(self):
+        item, alt = self.add_two_way()
+        bat = self.profile.data["squad"]["bench"][0][0]
+        bench = self.dispatch("arena_squad.assign_player", type="bench", slot=0, item_mlb_player_id=item)
+        self.assertIsNotNone(bench.find(f"arena_lineups/bench/position[@id='{item}']"))
+        self.assertEqual(bench.find("arena_lineups/stats").get("con"), "4")
+        # Move the same player out of the bench before using him in the rotation.
+        self.dispatch("arena_squad.assign_player", type="bench", slot=0, item_mlb_player_id=bat)
+        rotation = self.dispatch("arena_squad.assign_player", type="starters", slot=0, item_mlb_player_id=item)
+        stats = rotation.find("arena_lineups/stats")
+        self.assertEqual((stats.get("con"), stats.get("pit")), ("0", "81"))
+        before = self.profile.path.read_bytes()
+        with self.assertRaises(DDRequestError):
+            self.dispatch("arena_squad.assign_player", type="lineup", slot=8, item_mlb_player_id=alt)
+        self.assertEqual(self.profile.path.read_bytes(), before)
+
+    def test_duplicate_two_way_is_rejected_on_load_and_averaged_only_at_dh(self):
+        item, alt = self.add_two_way()
+        self.dispatch("arena_squad.assign_player", type="lineup", slot=8, item_mlb_player_id=item)
+        groups = {group: list(self.profile.lineup_cards(group)) for group in GROUP_SIZES}
+        stats = lineup_element(groups, "Fixture", True).find("stats").attrib
+        duplicate = dict(self.catalog[alt][0], rank="99", contact_left="99", power_left="99")
+        for group in ("starters", "relief"):
+            with self.subTest(group=group):
+                duplicates = dict(groups, **{group: [*groups[group], (duplicate, 0, len(groups[group]) + 1)]})
+                self.assertEqual(lineup_element(duplicates, "Fixture", True).find("stats").attrib, stats)
+        state = json.loads(self.path.read_text(encoding="utf-8"))
+        state["squad"]["starters"][0][0] = alt
+        self.path.write_text(json.dumps(state), encoding="utf-8")
+        before = self.path.read_bytes()
+        with self.assertRaisesRegex(ValueError, "duplicate player"):
+            self.open()
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_saved_converted_reliever_is_replaced_with_owned_unused_pitcher(self):
+        self.dispatch("arena_team.create", name="Home Club")
+        item = self.profile.data["squad"]["relief"][0][0]
+        before = json.loads(self.path.read_text(encoding="utf-8"))
+        card, starter = self.catalog[item]
+        self.catalog[item] = (dict(card, position="3", role="7", display_position="2B"), starter)
+        self.open()
+        after = self.profile.data
+        replacement = after["squad"]["relief"][0][0]
+        self.assertNotEqual(replacement, item)
+        self.assertIn(replacement, before["inventory"])
+        self.assertEqual(after["inventory"], before["inventory"])
+        self.assertEqual(after["squad"]["relief"][1:], before["squad"]["relief"][1:])
+        for group in ("lineup", "bench", "starters"):
+            self.assertEqual(after["squad"][group], before["squad"][group])
+        new = self.catalog[replacement][0]
+        self.assertEqual(new["position"], "0")
+        self.assertIn(new["role"], ("1", "2"))
+        self.open()
+        self.assertEqual(self.profile.data, after)
 
     def test_finished_game_rewards_once_across_requests_and_restart(self):
         self.setup_game()

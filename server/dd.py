@@ -17,6 +17,7 @@ from moment_content import GRANDERSON_CARD
 TEAM_ID = 10001
 NO_DH_GROUP_SIZES = dict(GROUP_SIZES, lineup=8, bench=5)
 DH_SQUAD_GROUP_SIZES = dict(GROUP_SIZES, bench=5)
+FIELD_POSITIONS = POSITIONS[1:9]
 PROFILE_NAME = re.compile(r"[a-zA-Z0-9_-]{1,40}\Z")
 ATTRIBUTE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}\Z")
 UNIFORM_ATTRIBUTE = re.compile(r"uniform_[a-z0-9_]{1,55}\Z")
@@ -128,7 +129,7 @@ class LocalProfile:
         self.data = None
         if path.exists():
             self.data = json.loads(path.read_text(encoding="utf-8"))
-            self.validate(self.data)
+            self.validate(self.data, catalog)
             state = copy.deepcopy(self.data)
         else:
             state = {
@@ -136,10 +137,11 @@ class LocalProfile:
                 "inventory": {}, "squad_name": "Squad 1",
             }
         self.grant_cards(state)
+        self.repair_converted_relievers(state)
         self.save(state)
 
     @staticmethod
-    def validate(state):
+    def validate(state, catalog=None):
         if not isinstance(state, dict) or state.get("schema") != 1:
             raise ValueError("invalid local profile schema")
         wallet, inventory, team = (state.get(key) for key in ("wallet", "inventory", "team"))
@@ -160,12 +162,18 @@ class LocalProfile:
                     or {group: len(slots) for group, slots in squad.items()} not in (
                         GROUP_SIZES, NO_DH_GROUP_SIZES, DH_SQUAD_GROUP_SIZES)):
                 raise ValueError("invalid squad groups")
+            players = set()
             for group, slots in squad.items():
                 for slot in slots:
                     if (not isinstance(slot, list) or len(slot) != 2 or not isinstance(slot[0], str)
                             or slot[0] not in inventory
                             or type(slot[1]) is not int or not 0 <= slot[1] <= 9):
                         raise ValueError("invalid squad slot")
+                    if catalog is not None and slot[0] in catalog:
+                        player = catalog[slot[0]][0]["roster_player_id"]
+                        if player in players:
+                            raise ValueError("duplicate player in local squad")
+                        players.add(player)
                 if group == "lineup" and {slot[1] for slot in slots} != set(range(1, len(slots) + 1)):
                     raise ValueError("invalid fielding positions")
         if team is not None:
@@ -194,18 +202,42 @@ class LocalProfile:
         used = {self.catalog[item][0]["roster_player_id"] for rows in squad.values()
                 for item, _ in rows if item in self.catalog}
         candidates = ((item, card) for item, (card, _) in self.catalog.items()
-                      if card["position"] != "0" and card["roster_player_id"] not in used)
+                      if (card["position"] != "0" or item in inventory and is_two_way(card))
+                      and card["roster_player_id"] not in used)
 
         def preference(entry):
             item, card = entry
             unowned = item not in inventory
-            return unowned, unowned and card.get("series") != "Live", -int(card.get("rank", 0)), int(item)
+            return (card["position"] == "0", unowned, unowned and card.get("series") != "Live",
+                    -int(card.get("rank", 0)), int(item))
 
         chosen = min(candidates, key=preference, default=None)
         if chosen is not None:
             item, card = chosen
             inventory.setdefault(item, 1)
             squad["bench"].append([item, int(card["position"])])
+
+    def repair_converted_relievers(self, state):
+        """Fill legacy bullpen slots after a Live card changes from pitcher to hitter."""
+        squad = state.get("squad")
+        if not squad:
+            return
+        converted = [slot for slot in squad["relief"] if slot[1] == 0 and slot[0] in self.catalog
+                     and self.catalog[slot[0]][0]["position"] != "0"]
+        if not converted:
+            return
+        used = {self.catalog[item][0]["roster_player_id"] for rows in squad.values()
+                for item, _ in rows if item in self.catalog}
+        candidates = ordered_cards(self.catalog[item][0] for item in state["inventory"] if item in self.catalog
+                                   and self.catalog[item][0]["position"] == "0"
+                                   and self.catalog[item][0].get("role") in ("1", "2"))
+        for card in candidates:
+            pid = card["roster_player_id"]
+            if pid not in used:
+                converted.pop(0)[0] = card["id"]
+                used.add(pid)
+                if not converted:
+                    break
 
     def save(self, state):
         if state == self.data:
@@ -287,9 +319,11 @@ class LocalProfile:
                     raise DDRequestError("That card is unavailable in the local inventory.")
                 pid = card["roster_player_id"]
                 position, role = int(card["position"]), int(card.get("role", 0))
-                legal = ((group == "starters" and position == 0 and role == 0)
-                         or (group == "relief" and position == 0 and role in (1, 2))
-                         or (group in ("lineup", "bench") and position != 0))
+                if group in ("lineup", "bench"):
+                    legal = position != 0 or (is_two_way(card) and (
+                        group == "bench" or entry[1] == 9 or POSITIONS[entry[1]] in field_secondaries(card)))
+                else:
+                    legal = position == 0 and (role == 0 if group == "starters" else role in (1, 2))
                 if pid in players or not legal:
                     raise DDRequestError("That change would make the squad ineligible.")
                 if group != "lineup":
@@ -405,10 +439,17 @@ def face(card, **extra):
     return attrs
 
 
+def field_secondaries(card):
+    return [pos for pos in card.get("display_secondary_positions", "").split(",") if pos in FIELD_POSITIONS]
+
+
+def is_two_way(card):
+    return card["position"] == "0" and bool(field_secondaries(card))
+
+
 def squad_face(card, position, order, group=None):
     attrs = face(card, new_position=position, order=order, display_order=order, out_of_season=0)
-    secondary = [POSITIONS.index(pos) for pos in card.get("display_secondary_positions", "").split(",")
-                 if pos in POSITIONS[1:9]]
+    secondary = [POSITIONS.index(pos) for pos in field_secondaries(card)]
     primary = int(card["position"])
     oop = position not in (primary, *secondary) and 1 <= position <= 8
     attrs.update({key: card.get(key, "0") for key in COMPARISON_FIELDS})
@@ -432,20 +473,34 @@ def lineup_response(profile):
     return response(lineup_element(groups, profile.data["squad_name"], profile.has_dh))
 
 
+def unique_squad_players(groups):
+    # Prefer the batting assignment if an upstream roster includes both assignments.
+    seen = set()
+    for group in GROUP_SIZES:
+        for card, _, _ in groups[group]:
+            pid = card["roster_player_id"]
+            if pid not in seen:
+                seen.add(pid)
+                yield group, card
+
+
 def lineup_element(groups, name, has_dh):
     attrs = {"id": "0", "name": name, "is_dd": "1",
              "has_dh": str(int(has_dh)),
              "draft_state": "0", "wins": "0", "losses": "0"}
     lineup = ET.Element("arena_lineups", attrs)
     stats = ET.SubElement(lineup, "stats")
-    players = []
     for group in GROUP_SIZES:
         group_node = ET.SubElement(lineup, group)
         for card, position, order in groups[group]:
             ET.SubElement(group_node, "position", squad_face(card, position, order, group))
-            players.append(card)
-    hitters = [card for card in players if card["position"] != "0"]
-    pitchers = [card for card in players if card["position"] == "0"]
+    players, hitters, pitchers = [], [], []
+    for group, card in unique_squad_players(groups):
+        players.append(card)
+        if card["position"] != "0" or (group in ("lineup", "bench") and is_two_way(card)):
+            hitters.append(card)
+        else:
+            pitchers.append(card)
     stats.attrib.update({
         "ovr": str(average_rating(players, "rank")),
         "con": str(average_rating(hitters, "contact_left", "contact_right")),
@@ -480,7 +535,8 @@ def rarity_response(profile):
         for rarity, amount in enumerate(amounts[position]):
             ET.SubElement(row, "rarity", id=str(rarity), amount=str(amount))
     squads = ET.Element("squads", active="0", has_curr_szn_squad="0")
-    active = [card for group in GROUP_SIZES for card, _, _ in profile.lineup_cards(group)]
+    groups = {group: profile.lineup_cards(group) for group in GROUP_SIZES}
+    active = [card for _, card in unique_squad_players(groups)]
     ET.SubElement(squads, "squad", id="0", name=profile.data["squad_name"], is_active="1",
                   ovr=str(average_rating(active, "rank")), is_season_squad="0", season_name="")
     options = ET.Element("squad_options")
@@ -515,10 +571,10 @@ def filter_inventory(profile, params):
         if pos == 0:
             own = role < 0 or (role == 0) == (card.get("role", "0") == "0")
             return primary == 0 and ((kind == 0 and own) or (kind == 2 and not own))
+        secondary = POSITIONS[pos] in field_secondaries(card)
         if primary == 0:
-            return False
+            return (pos == 9 and kind == 0 and is_two_way(card)) or (secondary and kind == 1)
         own = pos in (primary, 9)
-        secondary = POSITIONS[pos] in card.get("display_secondary_positions", "").split(",")
         return (own, not own and secondary, not own and not secondary)[kind]
 
     pool = [card for card in ordered_cards(profile.owned_cards()) if card["id"] not in active and matches(card)]

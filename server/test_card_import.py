@@ -554,6 +554,72 @@ class LiveRatingsTests(unittest.TestCase):
                 self.assertEqual(pitch_attributes.split(",")[:6], [after[key] for key in PITCHER_RATINGS])
                 self.assertEqual((after["hits_per_bf"], after["pitch_velocity"]), ("65", "73"))
 
+    def test_hitter_overlay_changes_primary_role_and_secondaries(self):
+        entry = dict(self.entries[0], mode="hitter")
+        base = disc_card(901, 0, 1)
+        base.update(display_position="RP", display_secondary_positions="2B,3B,SS", secondary_pos_2b="true")
+        card_page = player(entry, series="Live", display_position="2B",
+                           display_secondary_positions=["1B", "3B", "SS", "2B", "1B", "DH", "RP"])
+        record = ci.validate_live_record(ci.extract(card_page, entry, entry["capture"], NOW.isoformat()), entry)
+        catalog = {base["id"]: (base, False)}
+        self.assertEqual(ci.merge_live_ratings(catalog, [record]), 1)
+        card = catalog[base["id"]][0]
+        self.assertEqual([card[k] for k in ("position", "role", "display_position")], ["3", "7", "2B"])
+        self.assertEqual(card["display_secondary_positions"], "1B,3B,SS")
+        self.assertEqual({key for key, value in card.items() if key.startswith("secondary_pos_") and value == "true"},
+                         {"secondary_pos_1b", "secondary_pos_3b", "secondary_pos_ss"})
+        self.assertEqual(card["secondary_pos_2b"], "false")
+        self.assertTrue(all(card[k] == str(record["ovr"]) for k in ("rank", "ovr", "original_rank")))
+        self.assertEqual(card["contact_left"], str(card_page["contact_right"]))
+        self.assertEqual(card["blocking"], base["blocking"])
+        packed, *pitch = card["player_attributes"].split("|")
+        self.assertEqual(packed.split(","), [card[k] for k in RATINGS])
+        self.assertEqual(pitch, base["player_attributes"].split("|")[1:])
+
+    def test_two_way_overlays_only_the_explicit_hitting_fields(self):
+        entry = dict(self.entries[1], mode="two-way")
+        base = disc_card(902, 0, 0)
+        base.update(display_secondary_positions="LF,CF,RF", secondary_pos_cf="true", ovr="69")
+        card_page = player(entry, series="Live", display_position="RF", display_secondary_positions=["LF", "CF"])
+        record = ci.validate_live_record(ci.extract(card_page, entry, entry["capture"], NOW.isoformat()), entry)
+        # Exercise the merge itself with nonempty values even for fields a hitter page normally omits.
+        record["ratings"] = dict.fromkeys(ci.RATING_FIELDS, 67)
+        record["ratings"]["blocking"] = None
+        catalog = {base["id"]: (base, True)}
+        self.assertEqual(ci.merge_live_ratings(catalog, [record]), 1)
+        card, starter = catalog[base["id"]]
+        self.assertTrue(starter)
+        changed = {key for key in base if card[key] != base[key]} - {"player_attributes", "fielding_durability"}
+        expected = {
+            "contact_left", "contact_right", "power_left", "power_right", "plate_vision", "plate_discipline",
+            "batting_clutch", "bunting_ability", "drag_bunting_ability", "hitting_durability", "durability",
+            "fielding_ability", "arm_strength", "arm_accuracy", "reaction_time", "speed",
+            "baserunning_ability", "baserunning_aggression",
+        }
+        self.assertEqual(ci.HITTING_FIELDS, expected | {"blocking"})
+        self.assertEqual(changed, expected)
+        packed, *pitch = card["player_attributes"].split("|")
+        self.assertEqual(packed.split(","), [card[key] for key in RATINGS])
+        self.assertEqual(pitch, base["player_attributes"].split("|")[1:])
+
+    def test_new_modes_reuse_legacy_snapshot_and_bind_mode_at_load(self):
+        self.run_import(FakeFetch(self.pages))
+        new = ci.load_ratings_list(
+            f"20-71-live-new-fixture {'ab' * 16} 20250102000000 1000903 two-way"
+        )[0]
+        self.entries.append(new)
+        self.assertEqual(len(self.load()[1]), 2)
+        new_page = player(new, series="Live", display_position="RF")
+        self.pages[new["slug"]] = next_data_page(new_page)
+        fetch = FakeFetch(self.pages)
+        self.assertEqual(self.run_import(fetch), (3, 0))
+        self.assertEqual(fetch.calls, [ci.replay_url(new)])
+        records = {r["base"]: r for r in self.load()[1]}
+        self.assertEqual(records[new["base"]]["mode"], "two-way")
+        self.assertNotIn("mode", records[self.entries[0]["base"]])
+        untrusted = dict(records[new["base"]], mode="hitter")
+        self.assertEqual(ci.validate_live_record(untrusted, new)["mode"], "two-way")
+
     def test_missing_id_is_version_specific_and_wrong_role_is_rejected(self):
         self.run_import(FakeFetch(self.pages))
         records = self.load()[1]
@@ -681,6 +747,10 @@ class FetchTests(unittest.TestCase):
         future = NOW + datetime.timedelta(seconds=61)
         self.assertEqual(ci.retry_delay(format_datetime(future, usegmt=True), 5, now=lambda: NOW), 61)
         self.assertEqual(ci.retry_delay("not a date", 5, now=lambda: NOW), 5)
+        self.assertEqual(ci.retry_delay("86400", 5), ci.MAX_RETRY_AFTER)
+        far = NOW + datetime.timedelta(days=3)
+        self.assertEqual(ci.retry_delay(format_datetime(far, usegmt=True), 5, now=lambda: NOW), ci.MAX_RETRY_AFTER)
+        self.assertEqual(ci.retry_delay("30", 5), 30)
         fetch, _ = self.fetcher([http_error(429, "30"), b"a"])
         cooldown = ci.ArchiveBackoff()
         fetch.backoff = cooldown
@@ -742,11 +812,12 @@ class ListTests(unittest.TestCase):
 
     def test_live_list_contains_only_unique_identifying_facts(self):
         entries = ci.load_ratings_list()
-        self.assertEqual(len(entries), 464)
+        self.assertEqual(len(entries), 466)
         for entry in entries:
-            self.assertEqual(set(entry), {"id", "slug", "uuid", "capture", "base"})
+            self.assertEqual(set(entry) - {"mode"}, {"id", "slug", "uuid", "capture", "base"})
         lines = [line for line in ci.RATINGS_LIST.strip().splitlines() if not line.startswith("#")]
-        self.assertTrue(all(len(line.split()) == 4 for line in lines))
+        self.assertEqual({e["base"]: e["mode"] for e in entries if "mode" in e},
+                         {1016578: "two-way", 1017525: "hitter"})
         for key in ("slug", "uuid", "base"):
             self.assertEqual(len({entry[key] for entry in entries}), len(entries))
         self.assertTrue({e["uuid"] for e in entries}.isdisjoint(e["uuid"] for e in ci.load_list()))
@@ -755,13 +826,22 @@ class ListTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             ci.load_ratings_list(lines[0] + "\n" + lines[0])
 
+    def test_live_list_accepts_only_the_two_optional_modes(self):
+        fixture = f"20-71-live-test-fixture {'cd' * 16} 20250102000000 1000999"
+        self.assertNotIn("mode", ci.load_ratings_list(fixture)[0])
+        for mode in ("hitter", "two-way"):
+            self.assertEqual(ci.load_ratings_list(f"# comment\n{fixture} {mode}")[0]["mode"], mode)
+        for suffix in ("HITTER", "two_way", "two-way hitter", "two-way # comment"):
+            with self.subTest(suffix=suffix), self.assertRaises(ValueError):
+                ci.load_ratings_list(f"{fixture} {suffix}")
+
     def test_live_ids_match_installed_100_catalogue(self):
         from cards import CATALOGUE
-        self.check_live_ids(CATALOGUE, 448)
+        self.check_live_ids(CATALOGUE, 450)
 
     def test_live_ids_match_installed_108_catalogue(self):
         from cards import CATALOGUE_108
-        self.check_live_ids(CATALOGUE_108, 464)
+        self.check_live_ids(CATALOGUE_108, 466)
 
     def check_live_ids(self, path, expected):
         if not path.is_file():

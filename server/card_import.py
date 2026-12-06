@@ -70,6 +70,7 @@ MAX_PAGE = 8 * 1024 * 1024
 TIMEOUT = 60
 TRIES = 5
 PAUSE = (3.0, 5.0)
+MAX_RETRY_AFTER = 120  # seconds; a longer upstream Retry-After would stall every worker
 WORKERS = 2
 MAX_CONSECUTIVE_NETWORK_FAILURES = 3
 # Game versions in play order. A list entry may name the first version whose disc has its base card.
@@ -107,6 +108,13 @@ RATING_MAP = (
 RATING_FIELDS = tuple(field for _, fields in RATING_MAP for field in fields)
 PITCHING_FIELDS = {"stamina", "pitching_clutch", "hits_per_bf", "k_per_bf", "bb_per_bf", "hr_per_bf",
                    "pitch_velocity", "pitch_control", "pitch_movement"}
+HITTING_FIELDS = frozenset({
+    "contact_left", "contact_right", "power_left", "power_right", "plate_vision", "plate_discipline",
+    "batting_clutch", "bunting_ability", "drag_bunting_ability", "hitting_durability", "durability",
+    "fielding_ability", "arm_strength", "arm_accuracy", "reaction_time", "blocking", "speed",
+    "baserunning_ability", "baserunning_aggression",
+})
+LIVE_MODES = ("hitter", "two-way")
 RARITY = {"Common": 0, "Bronze": 1, "Silver": 2, "Gold": 3, "Diamond": 4}
 # Series ids from the archived market filter, under the labels the local catalogue uses.
 SERIES = {
@@ -186,19 +194,23 @@ def load_list(text=None):
 
 
 def load_ratings_list(text=None):
-    """Parse the four identifying facts for each archived Live ratings page."""
+    """Parse each archived Live page's four identifying facts and optional overlay mode."""
     lines = [line.split() for line in (RATINGS_LIST if text is None else text).splitlines()
              if line.strip() and not line.lstrip().startswith("#")]
     if not 0 < len(lines) <= 5000:
         raise ValueError("invalid Live ratings list")
     entries = []
     for fields in lines:
-        if (len(fields) != 4 or not SLUG.fullmatch(fields[0]) or fields[0].split("-")[2] != "live"
+        if (len(fields) not in (4, 5) or not SLUG.fullmatch(fields[0]) or fields[0].split("-")[2] != "live"
                 or not UUID.fullmatch(fields[1]) or not CAPTURE.fullmatch(fields[2])
-                or not re.fullmatch(r"1[0-9]{6}", fields[3]) or int(fields[3]) <= 1_000_000):
+                or not re.fullmatch(r"1[0-9]{6}", fields[3]) or int(fields[3]) <= 1_000_000
+                or (len(fields) == 5 and fields[4] not in LIVE_MODES)):
             raise ValueError("invalid Live ratings list entry")
-        slug, item_uuid, capture, base = fields
-        entries.append(dict(id=item_uuid + "-20", slug=slug, uuid=item_uuid, capture=capture, base=int(base)))
+        slug, item_uuid, capture, base = fields[:4]
+        entry = dict(id=item_uuid + "-20", slug=slug, uuid=item_uuid, capture=capture, base=int(base))
+        if len(fields) == 5:
+            entry["mode"] = fields[4]
+        entries.append(entry)
     if any(len({entry[key] for entry in entries}) != len(entries) for key in ("slug", "uuid", "base")):
         raise ValueError("duplicate Live ratings list entry")
     return entries
@@ -310,9 +322,15 @@ def validate_record(record, entry=None):
 def validate_live_record(record, entry):
     """Validate the archived card and its binding to the curated disc item."""
     checked = validate_record(record, entry)
+    mode = entry.get("mode")
     if (record["base"] != entry["base"] or checked["series"] != "Live"
+            or (mode is not None and (mode not in LIVE_MODES or checked["position"] not in FIELD_POSITIONS))
             or not any(value is not None for value in checked["ratings"].values())):
         raise BadPage("invalid Live ratings record")
+    # The curated list controls how a record applies, including records from older page caches.
+    checked.pop("mode", None)
+    if mode is not None:
+        checked["mode"] = mode
     return checked
 
 
@@ -349,14 +367,15 @@ def read_body(reply):
 
 
 def retry_delay(header, default, *, now=None):
+    """Seconds to wait before retrying; an upstream Retry-After is honoured up to MAX_RETRY_AFTER."""
     if not header:
         return default
     if header.isascii() and header.isdecimal():
-        return max(default, int(header))
+        return min(MAX_RETRY_AFTER, max(default, int(header)))
     try:
         stamp = parsedate_to_datetime(header)
         current = now() if now is not None else datetime.datetime.now(datetime.timezone.utc)
-        return max(default, math.ceil((stamp - current).total_seconds()))
+        return min(MAX_RETRY_AFTER, max(default, math.ceil((stamp - current).total_seconds())))
     except (TypeError, ValueError, OverflowError):
         return default
 
@@ -728,13 +747,21 @@ def load_imported_ratings(cache, *, entries=None):
         return None
     entries = load_ratings_list() if entries is None else entries
     expected = {entry["uuid"]: entry for entry in entries}
+    legacy = {uid: entry for uid, entry in expected.items() if "mode" not in entry}
     for folder in folders:
         try:
             snapshot = _read_manifest(folder, "manifest.json")
             ratings, missing = snapshot.get("ratings"), snapshot.get("missing")
             if (snapshot.get("complete") is not True or type(ratings) is not int or type(missing) is not int
-                    or ratings < 0 or missing < 0 or ratings + missing != len(expected)
-                    or "records_file" not in snapshot):
+                    or ratings < 0 or missing < 0 or "records_file" not in snapshot):
+                continue
+            # The previous list contained just the ordinary overlays.
+            total = ratings + missing
+            if total == len(expected):
+                allowed = expected
+            elif total == len(legacy) and snapshot.get("pages") == total:
+                allowed = legacy
+            else:
                 continue
             stamp = datetime.datetime.fromisoformat(snapshot.get("finished_utc", ""))
             if stamp.utcoffset() != datetime.timedelta(0) or stamp.date().isoformat() != folder.name:
@@ -747,9 +774,9 @@ def load_imported_ratings(cache, *, entries=None):
                 if not isinstance(row, dict) or not isinstance(row.get("uuid"), str):
                     raise BadPage("invalid Live ratings record")
                 item_uuid = row["uuid"]
-                if item_uuid in records or item_uuid not in expected:
+                if item_uuid in records or item_uuid not in allowed:
                     raise BadPage("unexpected Live ratings record")
-                records[item_uuid] = validate_live_record(row, expected[item_uuid])
+                records[item_uuid] = validate_live_record(row, allowed[item_uuid])
         except (OSError, TypeError, ValueError, RecursionError):
             continue
         return folder.name, list(records.values())
@@ -776,10 +803,21 @@ def _card_pitches(card):
     return None
 
 
-def _with_ratings(base, record):
-    card = dict(base, rank=record["ovr"])
-    card.update({field: value for field, value in record["ratings"].items() if value is not None})
+def _with_ratings(base, record, *, fields=RATING_FIELDS, keep_rank=False):
+    card = dict(base)
+    if not keep_rank:
+        card["rank"] = record["ovr"]
+    card.update({field: value for field, value in record["ratings"].items() if field in fields and value is not None})
     return card
+
+
+def _set_hitter_position(card, record):
+    position = record["position"]
+    secondary = [pos for pos in dict.fromkeys(record["secondary"]) if pos in FIELD_POSITIONS and pos != position]
+    card.update(position=POSITIONS.index(position), role=7, display_position=position,
+                display_secondary_positions=",".join(secondary))
+    for name in FIELD_POSITIONS:
+        card["secondary_pos_" + name.lower()] = "true" if name in secondary else "false"
 
 
 def merge_live_ratings(catalog, records):
@@ -790,13 +828,28 @@ def merge_live_ratings(catalog, records):
         if item not in catalog:
             continue  # Some disc IDs only exist in the update catalogue.
         base, starter = catalog[item]
-        if base.get("series") != "Live" or record["pitcher"] != (base.get("position") == "0"):
+        mode = record.get("mode")
+        base_pitcher = base.get("position") == "0"
+        if base.get("series") != "Live":
+            return 0
+        if mode is None:
+            if record["pitcher"] != base_pitcher:
+                return 0
+        elif (mode not in LIVE_MODES or not base_pitcher or record["pitcher"]
+              or record["position"] not in FIELD_POSITIONS):
             return 0
         pitch = _card_pitches(base)
         if pitch is None:
             return 0
-        card = _with_ratings(base, record)
+        card = _with_ratings(base, record, fields=HITTING_FIELDS if mode else RATING_FIELDS,
+                             keep_rank=mode == "two-way")
+        if mode == "hitter":
+            _set_hitter_position(card, record)
         pack_ratings(card, pitch)
+        if mode == "two-way":
+            for key in ("ovr", "original_rank"):
+                if key in base:
+                    card[key] = base[key]
         updated[item] = ({key: str(value) for key, value in card.items()}, starter)
     catalog.update(updated)
     return len(updated)
@@ -836,11 +889,7 @@ def merge_stand_ins(catalog, records):
             if record["pitcher"]:
                 card.update(position=0, role=PITCH_ROLES.index(position), display_position=position)
             else:
-                secondary = [pos for pos in dict.fromkeys(record["secondary"]) if pos in FIELD_POSITIONS and pos != position]
-                card.update(position=POSITIONS.index(position), role=7, display_position=position,
-                            display_secondary_positions=",".join(secondary))
-                for name in FIELD_POSITIONS:
-                    card["secondary_pos_" + name.lower()] = "true" if name in secondary else "false"
+                _set_hitter_position(card, record)
         pack_ratings(card, pitch)
         catalog[item] = ({key: str(value) for key, value in card.items()}, False)
         known.add(record["uuid"])
@@ -1264,7 +1313,7 @@ CARD_LIST = """
 """
 
 
-# Archived Live ratings: ShowZone slug, official item UUID, capture timestamp, disc Live item id.
+# Archived Live ratings: ShowZone slug, official item UUID, capture timestamp, disc Live item id, optional overlay mode.
 # Two rows were removed because their archived captures hold no card data.
 RATINGS_LIST = """
 20-50-live-joe-mantiply 771a83c3aab78a8115be5e2e93d2b534 20250714092724 1016243
@@ -1656,6 +1705,8 @@ RATINGS_LIST = """
 20-77-live-masahiro-tanaka 386db06624c16f236b9815a220896e90 20250807005704 1015377
 20-77-live-miles-mikolas a48884d23209d41ff619426412acae4f 20250418233059 1014908
 20-77-live-rowdy-tellez ba3f349ccf03db34ffe32da4a234cad2 20250617164711 1016945
+# Ohtani keeps his disc pitching role and gets his season-end hitting attributes.
+20-77-live-shohei-ohtani 53da08266aad6be6bdb9da7f238c6c38 20250716083706 1016578 two-way
 20-77-live-starlin-castro 4d9d05d77cf26dc3bf32f66728a43787 20250710142622 1014258
 20-77-live-victor-robles 4551fd9a0e034446ba3df68bd6655523 20260305232043 1016276
 20-78-live-jose-leclerc 6c1aec706ffc46d4bb34dadd5b853be9 20250807065327 1016153
@@ -1693,6 +1744,8 @@ RATINGS_LIST = """
 20-81-live-trevor-may 9874e7748b87210dab60a15f1757d02f 20251119053108 1015576
 20-81-live-zack-wheeler 367212e1884fa0267c1499116ca75407 20250218214045 1015201
 20-82-live-alex-verdugo 28eac2b741744f6a013131ae3e77d7e7 20251018175028 1016519
+# Cronenworth moves from disc relief pitcher to his season-end infield position.
+20-82-live-jake-cronenworth 4c3419c75074a0734e4d1851aa66eb8b 20250620045044 1017525 hitter
 20-82-live-jason-heyward 632fb5fbe4d5514c423d7622626e7ee7 20250620050338 1014154
 20-82-live-josh-donaldson fcc1ab387e9247cd26c69dec1ef956f1 20250619182722 1014361
 20-82-live-kyle-hendricks 1e8e96e5a2857a7645534e99f20928b7 20260123015832 1015546

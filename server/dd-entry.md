@@ -100,6 +100,13 @@ The disc catalogue lacks about 360 special editions that the 2020 live game adde
 - **Records.** Cards: `import-cache/<UTC date>/manifest.json` as before, plus `cards_by_version` (`"1.00"`, `"1.08"`); before the first Play the count is the 1.00 count (one card's base exists only in 1.08). Ratings: `import-cache/ratings/<UTC date>/manifest.json` with `complete`, `date`, `ratings`, `finished_utc` and `missing`, written last.
 - **Server merge.** At start the server overlays the newest complete ratings record on the matching disc Live cards in memory: ratings (same field mapping as above) and OVR; ids, teams, positions, hands, art, pitches and rarity stay. The catalogue files never change. Without a record nothing changes and `disabled-replies.json` stays the baseline.
 
+## Two-way cards and role changes (set 0.1.3)
+
+- **List modes.** A `RATINGS_LIST` row may end with a mode. `hitter` turns the disc card into a position player at the archived primary position, with its field secondaries and the archived hitting ratings and OVR (Cronenworth, a reliever on the March 2020 disc, plays 2B in the 2020 season). `two-way` lays only the hitting, fielding and baserunning fields over the disc card and keeps its pitching, role and OVR (Ohtani).
+- **Squads.** A pitcher card with at least one field position among its secondaries is two-way: besides its pitching group it may fill the lineup at DH or a listed field position, and the bench, and the card picker offers it there. A player still fills one squad slot. Squad averages count him once: as a hitter when he is in the lineup or bench, as a pitcher when he is on the staff.
+- **In game.** Play vs CPU uses the no-DH batting order, so a two-way card bats from a field slot; the pregame lineup lists that row as "Random Pitcher", the label the client uses for pitcher cards there, while the at-bat shows the player.
+- **Saved squads.** If a reliever card becomes a hitter, a saved bullpen slot holding it is refilled with the best owned, unused reliever at load; the card stays in the collection.
+
 ## User Settings
 
 Leaving User Settings (`UserSettingsMain`) sends `player_profile.update`. Its handler at `0x8382e0` reads no reply fields, since the field census lists none for it. The Show 23 server answers the same route with the empty reply. The server now returns `<response/>` with status 0. Before this change the route went unanswered and the client showed a server error. The settings stay in the client's own save.
