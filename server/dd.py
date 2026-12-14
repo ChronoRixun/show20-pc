@@ -636,6 +636,16 @@ class LiveCollection:
 
 
 LIVE_ART = "COLLECT_LIVESERIES"
+# Division, league and MLB tiles on the 1.00 disc (LIVECONTENT names, 2026-12-14 scan).
+DIVISION_ART = ("COLLECT_ALEAST", "COLLECT_ALCENTRAL", "COLLECT_ALWEST",
+                "COLLECT_NLEAST", "COLLECT_NLCENTRAL", "COLLECT_NLWEST")
+LEAGUE_ART = ("COLLECT_AL", "COLLECT_NL")
+MLB_ART = "COLLECT_MLB"
+# Series tiles on the 1.00 disc, keyed by the local series label. Others keep the Live Series tile.
+SERIES_ART = {"Rookie": "COLLECT_ROOKIE", "Breakout": "COLLECT_BREAKOUT", "Veteran": "COLLECT_VETERAN",
+              "All-Star": "COLLECT_ALLSTAR", "Postseason": "COLLECT_POSTSEASON", "2020 Postseason": "COLLECT_POSTSEASON",
+              "Signature": "COLLECT_SIGNATURE"}
+SPECIAL_ART = "COLLECT_SERIES"  # INFERRED group tile.
 # INFERRED local group and ids for imported special-edition stand-ins, one collection per series.
 # They carry no reward; completing one records the receipt only.
 SPECIAL_GROUP = "2"
@@ -657,17 +667,17 @@ def live_collections(catalog):
             cards[0].get("team_name", ""), cards[0].get("collection_texture", LIVE_ART),
             tuple(card["id"] for card in ordered_cards(cards)), CLUB_REWARDS[club])
 
-    def add(cid, title, children, reward):
+    def add(cid, title, children, reward, texture):
         if all(child in entries and entries[child].reward[2] in catalog for child in children):
             members = tuple(entries[child].reward[2] for child in children)
-            entries[cid] = LiveCollection(title, LIVE_ART, members, reward, children)
+            entries[cid] = LiveCollection(title, texture, members, reward, children)
 
-    # INFERRED local IDs and texture for division, league and MLB tiles.
+    # INFERRED local IDs for division, league and MLB tiles.
     for cid, (title, club_ids, reward) in enumerate(DIVISIONS, 131):
-        add(cid, title, tuple(101 + club for club in club_ids), reward)
+        add(cid, title, tuple(101 + club for club in club_ids), reward, DIVISION_ART[cid - 131])
     for index, (title, reward) in enumerate(LEAGUE_REWARDS):
-        add(137 + index, title, tuple(range(131 + 3 * index, 134 + 3 * index)), reward)
-    add(139, "MLB", (137, 138), MLB_REWARD)
+        add(137 + index, title, tuple(range(131 + 3 * index, 134 + 3 * index)), reward, LEAGUE_ART[index])
+    add(139, "MLB", (137, 138), MLB_REWARD, MLB_ART)
     return entries
 
 
@@ -679,7 +689,8 @@ def special_collections(profile):
             by_series[entry[0].get("series", "")].append(entry[0])
     entries = {}
     for cid, (title, cards) in zip(range(SPECIAL_FIRST, SPECIAL_LAST + 1), sorted(by_series.items())):
-        entries[cid] = LiveCollection(title, LIVE_ART, tuple(card["id"] for card in ordered_cards(cards)), None)
+        entries[cid] = LiveCollection(title, SERIES_ART.get(title, LIVE_ART),
+                                      tuple(card["id"] for card in ordered_cards(cards)), None)
     return entries
 
 
@@ -768,7 +779,7 @@ def collections(profile, name, params):
         if live:
             ET.SubElement(groups, "collection_group", id="1", name="Live Series", texture_name=LIVE_ART)
         if special:
-            ET.SubElement(groups, "collection_group", id=SPECIAL_GROUP, name="Special Editions", texture_name=LIVE_ART)
+            ET.SubElement(groups, "collection_group", id=SPECIAL_GROUP, name="Special Editions", texture_name=SPECIAL_ART)
         return response(groups)
     if name == "collection.view_collections":
         items = ET.Element("collections")

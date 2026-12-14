@@ -104,6 +104,8 @@ TITLES.update({
     program.id: (program.name, "Clear each stage's Moments and win two Play vs. CPU games.", "BKG_MONTHLYAWARDS")
     for program in MONTHLY.values()
 })
+# Monthly list tiles found on the 1.00 disc. May has none on either build.
+MONTHLY_TILES = {APRIL.id: "PRO_MONTHLY_APRIL"}
 PROGRESSION_ROUTES = {
     "arena_home.panels", "program.list", "program.view", "mission.view_client",
     "mission.view_slots", "mission.view_group", "mission.view_groups",
@@ -467,7 +469,10 @@ class Progression:
         if program_id == SECOND_INNING and self.version != "1.08":
             texture = "PROGRAM_SM"
         tile = "COLLECT_1STINNING" if self.art_108 and program_id == FIRST_INNING else texture
-        if program_id == THIRD_INNING and self.version == "1.08":
+        # INFERRED: the 1.00 disc also carries COLLECT_2NDINNING and COLLECT_3RDINNING (1.08 replaces them).
+        if program_id == SECOND_INNING and self.version != "1.08":
+            tile = "COLLECT_2NDINNING"
+        if program_id == THIRD_INNING:
             tile = "COLLECT_3RDINNING"
         points = self.shown(program_id, self.points(program_id))
         maximum = self.shown(program_id, self.maximum(program_id))
@@ -636,20 +641,22 @@ class Progression:
             if program_id:
                 # Show 20 draws each grid cell from the indexed row's texture.
                 texture = ("PRO_TILE_1STINN" if program_id == FIRST_INNING else
-                           self.granderson_tile if program_id == GRANDERSON_PROGRAM else "PROGRAM_SM")
+                           self.granderson_tile if program_id == GRANDERSON_PROGRAM else
+                           MONTHLY_TILES.get(program_id, "PROGRAM_SM"))
                 ET.SubElement(programs, "program", dict(active, texture_name=texture))
             if group == "10005":
                 for player in self.player_rewards:
                     tile = PLAYER_PROGRAMS[player].tile_108 if self.version == "1.08" else "PROGRAM_SM"
                     node(programs, "program", **dict(self.program_fields(player), texture_name=tile))
             if self.april and group in ("10000", "10001"):
-                tile = "PRO_TILE_2NDINN" if self.version == "1.08" else "PROGRAM_SM"
+                tile = "PRO_TILE_2NDINN" if self.version == "1.08" else "COLLECT_2NDINNING"
                 node(programs, "program", **dict(self.program_fields(SECOND_INNING), texture_name=tile))
             if self.may and group in ("10000", "10001"):
                 node(programs, "program", **self.program_fields(THIRD_INNING))
             if group == "10006":
                 for monthly in list(self.monthly_tiers)[1:]:
-                    node(programs, "program", **dict(self.program_fields(monthly), texture_name="PROGRAM_SM"))
+                    node(programs, "program", **dict(self.program_fields(monthly),
+                                                     texture_name=MONTHLY_TILES.get(monthly, "PROGRAM_SM")))
             self.log(f"[show20] program_list group={group!r} count={len(programs)}")
             return response(ET.Element("active_program", active), programs)
         if name == "program.view":

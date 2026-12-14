@@ -256,6 +256,12 @@ class DDEntryTests(unittest.TestCase):
         profile = self.open_profile(catalog=catalog)
         entries = self.reply(profile, "collection.view_collections").findall("collections/collection")
         self.assertEqual([int(row.get("id")) for row in entries], list(range(101, 140)))
+        self.assertEqual([row.get("texture_name") for row in entries[30:]],
+                         ["COLLECT_ALEAST", "COLLECT_ALCENTRAL", "COLLECT_ALWEST", "COLLECT_NLEAST",
+                          "COLLECT_NLCENTRAL", "COLLECT_NLWEST", "COLLECT_AL", "COLLECT_NL", "COLLECT_MLB"])
+        self.assertEqual(entries[30].get("name"), "AL East")
+        self.assertTrue(all(row.get("texture_name").startswith("COLLECT_") and
+                            row.get("texture_name") != "COLLECT_LIVESERIES" for row in entries[:30]))
 
         def detail(cid):
             return self.reply(profile, "collection.view", {"collection_id": cid}).find("collection")

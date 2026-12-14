@@ -122,7 +122,7 @@ class MayContentTests(unittest.TestCase):
                     for program_id in (10103, 10205, 10206, 10302):
                         self.assertEqual(self.program(program_id) is not None, "may-content" in enabled)
                 third = self.program(10103)
-                tile = "COLLECT_3RDINNING" if version == "1.08" else "PROGRAM_SM"
+                tile = "COLLECT_3RDINNING"
                 for group in (10000, 10001):
                     entry = self.request("program.list", program_group_id=group).find("programs/program[@id='10103']")
                     self.assertEqual(entry.get("texture_name"), tile)
@@ -151,6 +151,17 @@ class MayContentTests(unittest.TestCase):
                          ("25", "50", "75", "90", "100")]
                 self.assertEqual(cards, list(MAY_CARDS))
                 self.assertTrue(all(card in self.catalogue for card in cards))
+
+    def test_disc_program_tiles_on_100(self):
+        featured = self.request("program.list", program_group_id=10000)
+        tiles = {row.get("id"): row.get("texture_name") for row in featured.findall("programs/program")}
+        self.assertEqual(tiles, {"10101": "PRO_TILE_1STINN", "10102": "COLLECT_2NDINNING",
+                                 "10103": "COLLECT_3RDINNING"})
+        monthly = self.request("program.list", program_group_id=10006)
+        self.assertEqual(monthly.find("active_program").get("texture_name"), "BKG_MONTHLYAWARDS")
+        self.assertEqual([row.get("texture_name") for row in monthly.findall("programs/program")],
+                         ["PRO_MONTHLY_APRIL", "PROGRAM_SM"])
+        self.assertEqual(self.program(10301).get("texture_name_bkg"), "BKG_MONTHLYAWARDS")
 
     def test_cpu_game_credits_all_three_innings(self):
         payload = self.play_cpu(1)
