@@ -18,6 +18,10 @@ SUB_MODE = 7
 CHALLENGE = 62001
 NAME = "Fenway Foothold"
 PREVIEW = "CONQUEST_STARTER_PREVIEW"
+# CONFIRMED from the compiled chooser expressions: the 1.00 chooser card draws cover_texture on top and
+# preview_texture as the map; the campaign title exists only as lettering in the cover. The disc has no Run It Back
+# cover or map (its only other pair reads "1st Inning"), so that card leaves both empty and names itself in text.
+COVERS = {CHALLENGE: ("CONQUEST_STARTER", PREVIEW)}
 INNINGS = 3
 OPPONENT = 1
 MINE, EMPTY = 30, 63
@@ -188,8 +192,10 @@ class Conquest:
             if wanted not in (0, challenge) or not self.available(campaign):
                 continue
             run = conquest.get(campaign.key) or fresh_run(campaign=campaign)
-            board = node(group, "challenge", id=challenge, name=campaign.name, description=campaign.description,
-                         preview_texture=PREVIEW, texture_name=self.texture, requires_szn=0, timed=0, time_text="")
+            cover, preview = COVERS.get(challenge, ("", ""))
+            board = node(group, "challenge", id=challenge, name=campaign.name,
+                         description=f"{campaign.name}: {campaign.description}", cover_texture=cover,
+                         preview_texture=preview, texture_name=self.texture, requires_szn=0, timed=0, time_text="")
             if challenge == RUN_IT_BACK:
                 self.rib_goals(node(board, "goals"), conquest, run)
                 if wanted and run.get("presented"):

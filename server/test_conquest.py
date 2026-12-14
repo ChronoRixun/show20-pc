@@ -191,6 +191,9 @@ class ConquestTests(unittest.TestCase):
         self.open()
         choices = self.cq("view_challenges").findall("challenges/challenge")
         self.assertEqual([row.get("name") for row in choices], ["Fenway Foothold", "Run It Back"])
+        self.assertEqual([(row.get("cover_texture"), row.get("preview_texture")) for row in choices],
+                         [("CONQUEST_STARTER", "CONQUEST_STARTER_PREVIEW"), ("", "")])
+        self.assertTrue(all(row.get("description").startswith(row.get("name") + ": ") for row in choices))
         self.cq("update_active", challenge_id=choices[1].get("id"))
         return choices[1].get("id")
 
