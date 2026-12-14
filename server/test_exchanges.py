@@ -62,6 +62,7 @@ class ExchangeTests(unittest.TestCase):
         self.assertEqual(len(rows), 5)
         self.assertEqual(rows[0].get("criteria_id"), "2")
         self.assertEqual(rows[0].find("reward/item").get("texture_name"), "PACK_EXCHANGE_BRONZE_LIVE")
+        self.assertEqual({row.find("reward").get("display_index") for row in rows}, {"1"})
         return rows[0].get("id")
 
     def feed(self, offer, page=1):

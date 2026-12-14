@@ -107,7 +107,8 @@ class Exchanges:
             row = node(missions, "mission", id=token, name=recipe.label, description=recipe.text, criteria_id=2,
                        is_complete="false", is_repeatable=1, timed_tab=0, time_remaining=0, repeatable_tab=0,
                        **{REPEAT_LIMIT_TAB: 0, REPEAT_COUNT: data.get("counts", {}).get(rarity, 0)})
-            reward = node(row, "reward", display_index=0)
+            # The reward widget shows the item at display index 1 (0 draws the unknown-item card).
+            reward = node(row, "reward", display_index=1)
             kind = pack_type(pack)
             preview = node(reward, "item", id=0, item_id=0, type_id=kind, name=pack["name"],
                            texture_name=pack["texture"], description=description(pack), quantity=1, rarity_id=0,
