@@ -161,8 +161,8 @@ class Progression:
         self.may = may
         self.player_rewards = {}
         self.monthly_tiers = {}  # Program ID -> tiers, for each enabled Monthly program.
-        # The 1.00 art overlay does not add entries to LiveContent directory scans.
-        self.granderson_tile = "PRO_PLAYER_INN_1_GRANDERSON_CURTIS" if version == "1.08" else "PROGRAM_SM"
+        # 1.08 art: native 1.08, or 1.00 with the engine's art overlay (which also lists update-only files).
+        self.granderson_tile = "PRO_PLAYER_INN_1_GRANDERSON_CURTIS" if art_108 else "PROGRAM_SM"
 
     def prize(self, tier):
         if tier.kind == "card" and tier.value not in self.profile.catalog:
@@ -466,11 +466,11 @@ class Progression:
 
     def program_fields(self, program_id):
         name, desc, texture = TITLES[program_id]
-        if program_id == SECOND_INNING and self.version != "1.08":
+        if program_id == SECOND_INNING and not self.art_108:
             texture = "PROGRAM_SM"
         tile = "COLLECT_1STINNING" if self.art_108 and program_id == FIRST_INNING else texture
         # INFERRED: the 1.00 disc also carries COLLECT_2NDINNING and COLLECT_3RDINNING (1.08 replaces them).
-        if program_id == SECOND_INNING and self.version != "1.08":
+        if program_id == SECOND_INNING and not self.art_108:
             tile = "COLLECT_2NDINNING"
         if program_id == THIRD_INNING:
             tile = "COLLECT_3RDINNING"
@@ -646,10 +646,10 @@ class Progression:
                 ET.SubElement(programs, "program", dict(active, texture_name=texture))
             if group == "10005":
                 for player in self.player_rewards:
-                    tile = PLAYER_PROGRAMS[player].tile_108 if self.version == "1.08" else "PROGRAM_SM"
+                    tile = PLAYER_PROGRAMS[player].tile_108 if self.art_108 else "PROGRAM_SM"
                     node(programs, "program", **dict(self.program_fields(player), texture_name=tile))
             if self.april and group in ("10000", "10001"):
-                tile = "PRO_TILE_2NDINN" if self.version == "1.08" else "COLLECT_2NDINNING"
+                tile = "PRO_TILE_2NDINN" if self.art_108 else "COLLECT_2NDINNING"
                 node(programs, "program", **dict(self.program_fields(SECOND_INNING), texture_name=tile))
             if self.may and group in ("10000", "10001"):
                 node(programs, "program", **self.program_fields(THIRD_INNING))

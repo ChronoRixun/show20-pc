@@ -17,7 +17,7 @@ from urllib.request import Request
 import card_import as ci
 import server as show20_server
 from cards import DISC_ITEM_OFFSET, PITCHER_RATINGS, RATINGS, pack_ratings
-from dd import SERIES_ART, LocalProfile, collections
+from dd import SERIES_ART, SERIES_ART_108, LocalProfile, collections
 from pack_types import BY_KEY
 from server import LocalSession, envelope
 from shop import PackShop
@@ -989,6 +989,12 @@ class MergeTests(unittest.TestCase):
         # None of these three series has its own tile on the 1.00 disc.
         self.assertEqual({row.get("texture_name") for row in listed.iter("collection")}, {"COLLECT_LIVESERIES"})
         self.assertLessEqual(set(SERIES_ART), {label for label, _ in ci.SERIES.values()})
+        self.assertLessEqual(set(SERIES_ART_108), {label for label, _ in ci.SERIES.values()})
+        updated = ET.fromstring(collections(profile, "collection.view_collections", {"collection_group_id": 2},
+                                            art_108=True))
+        self.assertEqual({row.get("name"): row.get("texture_name") for row in updated.iter("collection")},
+                         {"Faces of the Franchise": "COLLECT_FOF", "Prestige": "COLLECT_PRESTIGE",
+                          "Topps Now": "COLLECT_LIVESERIES"})
         cid = int(names["Prestige"])
         state = dict(profile.data, inventory=dict(profile.data["inventory"], **{prestige: 1}))
         profile.save(state)

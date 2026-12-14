@@ -239,7 +239,7 @@ class ProgressionTests(unittest.TestCase):
     def test_disc_catalogues_supply_the_player_program_and_keep_the_archive_edition(self):
         for name, version, art_108, texture in (
             ("catalogue-local.json", "1.00", False, "PROGRAM_SM"),
-            ("catalogue-local.json", "1.00", True, "PROGRAM_SM"),
+            ("catalogue-local.json", "1.00", True, "PRO_PLAYER_INN_1_GRANDERSON_CURTIS"),
             ("catalogue-108.json", "1.08", False, "PRO_PLAYER_INN_1_GRANDERSON_CURTIS"),
         ):
             with self.subTest(version=version, art_108=art_108):

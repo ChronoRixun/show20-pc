@@ -25,11 +25,12 @@ class AprilContentTests(unittest.TestCase):
         self.open()
         self.request("arena_team.create", name="April fixture")
 
-    def open(self, *, enabled=("april-content",), version="1.00", difficulty="All-Star"):
+    def open(self, *, enabled=("april-content",), version="1.00", difficulty="All-Star", art_108=False):
         self.profile = LocalProfile(self.path, starting_stubs=1000, starting_tickets=0,
                                     collection="fresh", catalog=self.catalogue)
         self.session = LocalSession(None, 10200, profile=self.profile, log=lambda _: None,
-                                    enabled=enabled, version=version, innings=3, cpu_difficulty=difficulty)
+                                    enabled=enabled, version=version, innings=3, cpu_difficulty=difficulty,
+                                    art_108=art_108)
 
     def request(self, route, *, blob=None, **query):
         blobs = {} if blob is None else {"game_data": blob}
@@ -69,9 +70,13 @@ class AprilContentTests(unittest.TestCase):
         return payload
 
     def test_player_groups_and_version_art(self):
-        for version, gibson_art in (("1.00", "PROGRAM_SM"), ("1.08", "PRO_PLAYER_INN_2_GIBSON")):
-            with self.subTest(version=version):
-                self.open(version=version)
+        for version, art_108, gibson_art in (("1.00", False, "PROGRAM_SM"), ("1.08", False, "PRO_PLAYER_INN_2_GIBSON"),
+                                             ("1.00", True, "PRO_PLAYER_INN_2_GIBSON")):
+            with self.subTest(version=version, art_108=art_108):
+                self.open(version=version, art_108=art_108)
+                featured = self.request("program.list", program_group_id=10000)
+                self.assertEqual(featured.find("programs/program[@id='10102']").get("texture_name"),
+                                 "PRO_TILE_2NDINN" if version == "1.08" or art_108 else "COLLECT_2NDINNING")
                 rows = self.request("program.list", program_group_id=10005).findall("programs/program")
                 self.assertEqual([row.get("name") for row in rows],
                                  ["Curtis Granderson", "Al Kaline", "Bob Gibson", "Jorge Posada"])

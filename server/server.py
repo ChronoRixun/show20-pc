@@ -296,7 +296,7 @@ class LocalSession:
                 elif name in PROGRESSION_ROUTES:
                     inner = self.progression.reply(name, query, self.moments)
                 elif name in PROFILE_ROUTES:
-                    inner = entry_reply(self.profile, name, query, blobs)
+                    inner = entry_reply(self.profile, name, query, blobs, self.art_108)
                 if name in PROFILE_ROUTES:
                     return envelope(inner) if inner is not None else None
             stubs = self.profile.wallet["stubs"]

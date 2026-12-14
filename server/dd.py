@@ -646,6 +646,10 @@ SERIES_ART = {"Rookie": "COLLECT_ROOKIE", "Breakout": "COLLECT_BREAKOUT", "Veter
               "All-Star": "COLLECT_ALLSTAR", "Postseason": "COLLECT_POSTSEASON", "2020 Postseason": "COLLECT_POSTSEASON",
               "Signature": "COLLECT_SIGNATURE"}
 SPECIAL_ART = "COLLECT_SERIES"  # INFERRED group tile.
+# Series tiles that only the 1.08 update carries (native 1.08 or the 1.00 art overlay).
+SERIES_ART_108 = {"Awards": "COLLECT_AWARDS", "Future Stars": "COLLECT_FUTURESTARS", "Prime": "COLLECT_PRIME",
+                  "Prestige": "COLLECT_PRESTIGE", "Faces of the Franchise": "COLLECT_FOF",
+                  "Prospect": "COLLECT_PROSPECTS"}
 # INFERRED local group and ids for imported special-edition stand-ins, one collection per series.
 # They carry no reward; completing one records the receipt only.
 SPECIAL_GROUP = "2"
@@ -681,7 +685,7 @@ def live_collections(catalog):
     return entries
 
 
-def special_collections(profile):
+def special_collections(profile, art_108=False):
     by_series = defaultdict(list)
     for item in profile.imported:
         entry = profile.catalog.get(item)
@@ -689,7 +693,8 @@ def special_collections(profile):
             by_series[entry[0].get("series", "")].append(entry[0])
     entries = {}
     for cid, (title, cards) in zip(range(SPECIAL_FIRST, SPECIAL_LAST + 1), sorted(by_series.items())):
-        entries[cid] = LiveCollection(title, SERIES_ART.get(title, LIVE_ART),
+        art = {**SERIES_ART, **SERIES_ART_108} if art_108 else SERIES_ART
+        entries[cid] = LiveCollection(title, art.get(title, LIVE_ART),
                                       tuple(card["id"] for card in ordered_cards(cards)), None)
     return entries
 
@@ -770,9 +775,9 @@ def advance_collection(profile, cid, entry, params):
     return reply
 
 
-def collections(profile, name, params):
+def collections(profile, name, params, art_108=False):
     live = live_collections(profile.catalog)
-    special = special_collections(profile) if profile.imported else {}
+    special = special_collections(profile, art_108) if profile.imported else {}
     state = profile.data
     if name == "collection.view_groups":
         groups = ET.Element("collection_groups")
@@ -862,7 +867,7 @@ DD_ROUTES = frozenset(ENTRY_LISTS) | TEAM_WRITES | LINEUP_READS | SQUAD_WRITES |
 }
 
 
-def entry_reply(profile, name, params, blobs):
+def entry_reply(profile, name, params, blobs, art_108=False):
     if name in CONTENT_ACTIONS:
         raise DDRequestError("This action is unavailable in the local DD profile.")
     if name in TEAM_WRITES:
@@ -917,7 +922,7 @@ def entry_reply(profile, name, params, blobs):
         attrs.pop("card_team_name", None)
         return response(ET.Element("player", attrs))
     if name in COLLECTION_ROUTES:
-        return collections(profile, name, params)
+        return collections(profile, name, params, art_108)
     if name in {"arena_buy_stadiums.unlocked_stadiums", "arena_buy_stadiums.unlocked_stadiums2"}:
         stadiums = ET.Element("stadiums")
         for index in range(30):
