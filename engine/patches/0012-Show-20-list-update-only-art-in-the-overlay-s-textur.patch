@@ -1,0 +1,84 @@
+From 93e14907218ceac07b15e20928a142c02df32a4f Mon Sep 17 00:00:00 2001
+From: ChronoRixun <174843372+ChronoRixun@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 04:09:39 -0600
+Subject: [PATCH] Show 20: list update-only art in the overlay's texture
+ folders
+
+The 1.00 game registers LiveContent textures by scanning the folder, so the art overlay now adds its .TX4 names to listings of its three texture trees. Without this, textures that exist only in the update were never registered and drew blank.
+---
+ src/runtime_file.c | 38 ++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 36 insertions(+), 2 deletions(-)
+
+diff --git a/src/runtime_file.c b/src/runtime_file.c
+index 5438634..b069772 100644
+--- a/src/runtime_file.c
++++ b/src/runtime_file.c
+@@ -259,6 +259,33 @@ static int translate_read(const char *guest,char *out,size_t size,int *overlay)
+     return 0;
+ }
+ 
++/* The overlay folder for a guest directory in one of the art trees, so listings
++   (the game registers LiveContent textures by scanning) also show update-only names. */
++static int overlay_directory(const char *guest,char *out,size_t size) {
++    if (!*art_overlay_root) return 0;
++    const char *relative=guest;
++    if (!strncmp(guest,"/app0/",6)) relative+=6;
++    else if (!strncmp(guest,"/hostapp/",9)) relative+=9;
++    else if (*guest=='/') return 0;
++    if (strpbrk(relative,"\\:")) return 0;
++    static const char *trees[]={"PS4/UI/ART/MUGS","PS4/UI/ART/ACTIONSHOTS","PS4/LIVECONTENT"};
++    size_t i=0;
++    for (; i<sizeof(trees)/sizeof(*trees); ++i) {
++        size_t n=strlen(trees[i]);
++        if (!strncasecmp(relative,trees[i],n) && (!relative[n] || relative[n]=='/')) break;
++    }
++    if (i==sizeof(trees)/sizeof(*trees)) return 0;
++    for (const char *part=relative,*slash; (slash=strchr(part,'/')); part=slash+1)
++        if (slash==part || slash[-1]=='.' || slash[-1]==' ') return 0;
++    int count=snprintf(out,size,"%s/%s",art_overlay_root,relative);
++    if (count<0 || (size_t)count>=size) return 0;
++#ifndef _WIN32
++    fix_case(out,strlen(art_overlay_root));
++#endif
++    HostStat st;
++    return !host_stat(out,&st) && S_ISDIR(st.st_mode);
++}
++
+ static int host_flags(int flags) {
+     int r;
+     switch (flags&3) { case 0: r=O_RDONLY; break; case 1: r=O_WRONLY; break; default: r=O_RDWR; }
+@@ -275,7 +302,8 @@ static int host_flags(int flags) {
+     return r|O_CLOEXEC;
+ }
+ static void free_listing(Listing *l) { if (l) { free(l->names); free(l->offsets); free(l->types); free(l); } }
+-static Listing *list_directory(const char *path,const char *inherited) {
++/* inherited_tx4: the second layer contributes only .TX4 names (the art overlay). */
++static Listing *list_directory(const char *path,const char *inherited,int inherited_tx4) {
+     DIR *d=opendir(path);
+     if (!d) return NULL;
+     Listing *l=calloc(1,sizeof(*l));
+@@ -293,6 +321,10 @@ static Listing *list_directory(const char *path,const char *inherited) {
+             if (!(d=opendir(path))) return l;
+             continue;
+         }
++        if (preferred_count && inherited_tx4) {
++            size_t length=strlen(e->d_name);
++            if (length<5 || strcasecmp(e->d_name+length-4,".TX4")) continue;
++        }
+         size_t i=0;
+         while (i<preferred_count && strcasecmp(l->names+l->offsets[i],e->d_name)) ++i;
+         if (i<preferred_count) continue;
+@@ -373,7 +405,9 @@ static Listing *list_open_directory(const char *guest,const char *path) {
+     const char *inherited=NULL;
+     if (*update_root && game_path(guest) && !translate_base(guest,base,sizeof(base)) && strcmp(path,base))
+         inherited=base;
+-    return list_directory(path,inherited);
++    if (!inherited && overlay_directory(guest,base,sizeof(base)))
++        return list_directory(path,base,1);
++    return list_directory(path,inherited,0);
+ }
+ 
+ /* All operations return >=0 or -(host errno); wrappers adapt the convention. */
+-- 
+2.50.1.windows.1
+
