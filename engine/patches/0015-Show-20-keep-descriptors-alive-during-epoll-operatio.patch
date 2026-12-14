@@ -1,0 +1,161 @@
+From 6057b56b0edaabc2494d3ed2b4bdaa135098624c Mon Sep 17 00:00:00 2001
+From: ChronoRixun <174843372+ChronoRixun@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 16:53:34 -0600
+Subject: [PATCH 15/15] Show 20: keep descriptors alive during epoll operations
+ and protect reused handles
+
+---
+ gpu/shadps4/core/libraries/network/net.cpp | 26 +++++++++++-----------
+ gpu/shim/core/file_sys/fs.h                | 19 +++++++++-------
+ 2 files changed, 24 insertions(+), 21 deletions(-)
+
+diff --git a/gpu/shadps4/core/libraries/network/net.cpp b/gpu/shadps4/core/libraries/network/net.cpp
+index 5ad052b..6294eaa 100644
+--- a/gpu/shadps4/core/libraries/network/net.cpp
++++ b/gpu/shadps4/core/libraries/network/net.cpp
+@@ -643,8 +643,8 @@ int PS4_SYSV_ABI sceNetEpollAbort() {
+ 
+ int PS4_SYSV_ABI sceNetEpollControl(OrbisNetId epollid, OrbisNetEpollFlag op, OrbisNetId id,
+                                     OrbisNetEpollEvent* event) {
+-    auto file = FDTable::Instance()->GetEpoll(epollid);
+-    if (!file) {
++    auto file = FDTable::Instance()->PinFile(epollid);
++    if (!file || file->type != Core::FileSys::FileType::Epoll) {
+         *sceNetErrnoLoc() = ORBIS_NET_EBADF;
+         return ORBIS_NET_ERROR_EBADF;
+     }
+@@ -668,7 +668,7 @@ int PS4_SYSV_ABI sceNetEpollControl(OrbisNetId epollid, OrbisNetEpollFlag op, Or
+             return ORBIS_NET_ERROR_EEXIST;
+         }
+ 
+-        auto file = FDTable::Instance()->GetFile(id);
++        auto file = FDTable::Instance()->PinFile(id);
+         if (!file) {
+             *sceNetErrnoLoc() = ORBIS_NET_EBADF;
+             LOG_ERROR(Lib_Net, "file id is invalid = {}", id);
+@@ -721,7 +721,7 @@ int PS4_SYSV_ABI sceNetEpollControl(OrbisNetId epollid, OrbisNetEpollFlag op, Or
+             return ORBIS_NET_ERROR_EBADF;
+         }
+ 
+-        auto file = FDTable::Instance()->GetFile(id);
++        auto file = FDTable::Instance()->PinFile(id);
+         if (!file) {
+             *sceNetErrnoLoc() = ORBIS_NET_EBADF;
+             LOG_ERROR(Lib_Net, "file id is invalid = {}", id);
+@@ -767,7 +767,7 @@ int PS4_SYSV_ABI sceNetEpollControl(OrbisNetId epollid, OrbisNetEpollFlag op, Or
+             return ORBIS_NET_ERROR_EBADF;
+         }
+ 
+-        auto file = FDTable::Instance()->GetFile(id);
++        auto file = FDTable::Instance()->PinFile(id);
+         if (!file) {
+             *sceNetErrnoLoc() = ORBIS_NET_EBADF;
+             LOG_ERROR(Lib_Net, "file id is invalid = {}", id);
+@@ -822,15 +822,15 @@ int PS4_SYSV_ABI sceNetEpollCreate(const char* name, int flags) {
+     auto fd = FDTable::Instance()->CreateHandle();
+     auto* epoll = FDTable::Instance()->GetFile(fd);
+     epoll->is_opened = true;
+-    epoll->type = Core::FileSys::FileType::Epoll;
+     epoll->epoll = std::make_shared<Epoll>(name);
+     epoll->m_guest_name = name;
++    epoll->type = Core::FileSys::FileType::Epoll;
+     return fd;
+ }
+ 
+ int PS4_SYSV_ABI sceNetEpollDestroy(OrbisNetId epollid) {
+-    auto file = FDTable::Instance()->GetEpoll(epollid);
+-    if (!file) {
++    auto file = FDTable::Instance()->PinFile(epollid);
++    if (!file || file->type != Core::FileSys::FileType::Epoll) {
+         *sceNetErrnoLoc() = ORBIS_NET_EBADF;
+         return ORBIS_NET_ERROR_EBADF;
+     }
+@@ -838,7 +838,7 @@ int PS4_SYSV_ABI sceNetEpollDestroy(OrbisNetId epollid) {
+     LOG_DEBUG(Lib_Net, "called, epollid = {} ({})", epollid, file->epoll->name);
+ 
+     file->epoll->Destroy();
+-    FDTable::Instance()->DeleteHandle(epollid);
++    FDTable::Instance()->DeleteHandle(epollid, file.get());
+ 
+     return ORBIS_OK;
+ }
+@@ -848,8 +848,8 @@ int PS4_SYSV_ABI sceNetEpollWait(OrbisNetId epollid, OrbisNetEpollEvent* events,
+ #ifdef __FreeBSD__
+     return 0;
+ #else
+-    auto file = FDTable::Instance()->GetEpoll(epollid);
+-    if (!file) {
++    auto file = FDTable::Instance()->PinFile(epollid);
++    if (!file || file->type != Core::FileSys::FileType::Epoll) {
+         *sceNetErrnoLoc() = ORBIS_NET_EBADF;
+         return ORBIS_NET_ERROR_EBADF;
+     }
+@@ -935,8 +935,8 @@ int PS4_SYSV_ABI sceNetEpollWait(OrbisNetId epollid, OrbisNetEpollEvent* events,
+             }
+             auto rid = epoll->async_resolutions.front();
+             epoll->async_resolutions.pop_front();
+-            auto file = FDTable::Instance()->GetResolver(rid);
+-            if (!file) {
++            auto file = FDTable::Instance()->PinFile(rid);
++            if (!file || file->type != Core::FileSys::FileType::Resolver) {
+                 LOG_ERROR(Lib_Net, "resolver {} does not exist", rid);
+                 continue;
+             }
+diff --git a/gpu/shim/core/file_sys/fs.h b/gpu/shim/core/file_sys/fs.h
+index 08f3fb1..1da3820 100644
+--- a/gpu/shim/core/file_sys/fs.h
++++ b/gpu/shim/core/file_sys/fs.h
+@@ -32,11 +32,11 @@ struct File {
+ class HandleTable {
+ public:
+     // Ids 0-2 stay unused, as stdin/stdout/stderr do on the console.
+-    HandleTable() : m_files(3, nullptr) {}
++    HandleTable() : m_files(3) {}
+ 
+     int CreateHandle() {
+         std::scoped_lock lock{m_mutex};
+-        auto* file = new File{};
++        auto file = std::make_shared<File>();
+         for (size_t index = 3; index < m_files.size(); ++index) {
+             if (!m_files[index]) {
+                 m_files[index] = file;
+@@ -46,19 +46,22 @@ public:
+         m_files.push_back(file);
+         return int(m_files.size() - 1);
+     }
+-    void DeleteHandle(int d) {
++    void DeleteHandle(int d, const File* expected = nullptr) {
+         std::scoped_lock lock{m_mutex};
+-        if (d >= 3 && size_t(d) < m_files.size()) {
+-            delete m_files[d];
+-            m_files[d] = nullptr;
++        if (d >= 3 && size_t(d) < m_files.size() &&
++            (!expected || expected == m_files[d].get())) {
++            m_files[d].reset();
+         }
+     }
+     File* GetFile(int d) {
++        return PinFile(d).get();
++    }
++    // Epoll control and wait retain the file while other threads may close its descriptor.
++    std::shared_ptr<File> PinFile(int d) {
+         std::scoped_lock lock{m_mutex};
+         return d >= 0 && size_t(d) < m_files.size() ? m_files[d] : nullptr;
+     }
+     File* GetSocket(int d) { return Typed(d, FileType::Socket); }
+-    File* GetEpoll(int d) { return Typed(d, FileType::Epoll); }
+     File* GetResolver(int d) { return Typed(d, FileType::Resolver); }
+ 
+ private:
+@@ -67,7 +70,7 @@ private:
+         return file && file->type == type ? file : nullptr;
+     }
+ 
+-    std::vector<File*> m_files;
++    std::vector<std::shared_ptr<File>> m_files;
+     std::mutex m_mutex;
+ };
+ 
+-- 
+2.50.1.windows.1
+
