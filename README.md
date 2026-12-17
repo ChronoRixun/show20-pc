@@ -126,6 +126,7 @@ ratings or pictures.
 
 ## Licence
 
-The scripts and documentation in this repository are under the MIT licence (`LICENSE`). The
-engine patches modify GPL-2.0-or-later code and are under the same licence as the engine
-(see the engine's `LICENSE`).
+The scripts, documentation and local server are under the [MIT licence](LICENSE).
+The engine patches are under [GPL-2.0-or-later](LICENSE-GPL-2.0), the licence of the
+[pinned engine](https://github.com/ChronoRixun/show24-pc/tree/show23-0.2.0).
+The fetched engine and its dependencies retain their own licence and copyright notices.
