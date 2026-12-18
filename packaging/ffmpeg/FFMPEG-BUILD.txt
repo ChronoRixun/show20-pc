@@ -1,0 +1,23 @@
+FFmpeg Windows shared libraries
+
+Version: 9.1
+Official source: https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz
+Tarball SHA-256: 1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433
+Build recipe: FFMPEG-build-recipe.sh in this folder
+
+Configure command as recorded in ffbuild/config.log (the two local folder names are shortened):
+<ffmpeg-9.1 source>/configure --prefix=<install folder> --arch=x86_64 --target-os=mingw32 --cc=clang --cxx=clang++ --ar=llvm-ar --nm=llvm-nm --ranlib=llvm-ranlib --strip=llvm-strip --windres=llvm-windres --enable-shared --disable-static --disable-programs --disable-doc --disable-autodetect --enable-zlib --enable-w32threads --disable-pthreads --disable-avdevice --disable-avfilter --disable-network --disable-encoders --disable-muxers --disable-devices --disable-filters --disable-debug
+
+Embedded licence strings and byte offsets in the shipped DLLs:
+avcodec-63.dll  0xd3cd15  libavcodec license: LGPL version 2.1 or later
+avformat-63.dll  0x152585  libavformat license: LGPL version 2.1 or later
+avutil-61.dll  0xc4459  libavutil license: LGPL version 2.1 or later
+swresample-7.dll  0x21825  libswresample license: LGPL version 2.1 or later
+swscale-10.dll  0x1a5032  libswscale license: LGPL version 2.1 or later
+
+The libraries are separate DLLs. A user can replace them with an ABI-compatible
+build of the same version using the same DLL filenames.
+
+This software is based in part on the work of the Independent JPEG Group.
+The three IJG-derived source files listed in FFmpeg-LICENSE.md are unchanged from
+the FFmpeg 9.1 source tarball for this build.
