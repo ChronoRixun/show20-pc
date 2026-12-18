@@ -1,0 +1,63 @@
+From 5d2b824adab19c15f0836277db2d0d1ffecb7d63 Mon Sep 17 00:00:00 2001
+From: ChronoRixun <174843372+ChronoRixun@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 14:18:19 -0600
+Subject: [PATCH 18/19] Show 20: hide restart without a command and log only
+ the IME character count
+
+---
+ gpu/shim/bbport_overlay.cpp |  3 ++-
+ src/runtime_services.c      | 12 ++++++++----
+ 2 files changed, 10 insertions(+), 5 deletions(-)
+
+diff --git a/gpu/shim/bbport_overlay.cpp b/gpu/shim/bbport_overlay.cpp
+index 5973f21..d45ab15 100644
+--- a/gpu/shim/bbport_overlay.cpp
++++ b/gpu/shim/bbport_overlay.cpp
+@@ -442,7 +442,8 @@ void Menu() {
+     if (restart) {
+         ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f),
+                            "Changes apply after restarting the game");
+-        if (ImGui::Button("Apply and restart the game")) {
++        const char* command = std::getenv("BB_RESTART_COMMAND");
++        if (command && *command && ImGui::Button("Apply and restart the game")) {
+             BbSettings::Save();
+             runtime_restart();
+         }
+diff --git a/src/runtime_services.c b/src/runtime_services.c
+index 27cddec..5d61966 100644
+--- a/src/runtime_services.c
++++ b/src/runtime_services.c
+@@ -365,8 +365,8 @@ static size_t utf16_to_utf8(const uint16_t *in, size_t limit, char *out, size_t
+     }
+     out[n]=0; return n;
+ }
+-static void utf8_to_utf16(const char *in, uint16_t *out, uint32_t max) {
+-    uint32_t n=0;
++static uint32_t utf8_to_utf16(const char *in, uint16_t *out, uint32_t max) {
++    uint32_t n=0, chars=0;
+     for (const unsigned char *p=(const unsigned char *)in; *p && n<max;) {
+         uint32_t c; int extra;
+         if (*p<0x80) { c=*p; extra=0; } else if ((*p&0xE0)==0xC0) { c=*p&31; extra=1; }
+@@ -375,13 +375,17 @@ static void utf8_to_utf16(const char *in, uint16_t *out, uint32_t max) {
+         for (int k=0;k<extra && (*p&0xC0)==0x80;++k) c=(c<<6)|(*p++&63);
+         if (c>=0x10000) { if (n+2>max) break; c-=0x10000; out[n++]=(uint16_t)(0xD800+(c>>10)); out[n++]=(uint16_t)(0xDC00+(c&1023)); }
+         else out[n++]=(uint16_t)c;
++        ++chars;
+     }
+     out[n<max ? n : max]=0;
++    return chars;
+ }
+ static void ime_complete(int end_status, const char *text) {
+-    if (!end_status && ime.buffer && ime.max_length) utf8_to_utf16(text,ime.buffer,ime.max_length);
++    uint32_t chars=0;
++    if (!end_status && ime.buffer && ime.max_length) chars=utf8_to_utf16(text,ime.buffer,ime.max_length);
+     ime.end_status=end_status; ime.finished=1; ime.running=0;
+-    printf("Runtime: ImeDialog %s%s%s\n",end_status ? "cancelled" : "text: ",end_status ? "" : text,"");
++    if (end_status) puts("Runtime: ImeDialog cancelled");
++    else printf("Runtime: ImeDialog text: %u chars\n",(unsigned)chars);
+ }
+ static ABI int32_t ime_init(const ImeParam *param, const void *extended) {
+     (void)extended;
+-- 
+2.50.1.windows.1
+

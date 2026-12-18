@@ -1,0 +1,148 @@
+From 7196e775dc9301dcfd6467df862250d47c8e63e5 Mon Sep 17 00:00:00 2001
+From: ChronoRixun <174843372+ChronoRixun@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 18:14:57 -0600
+Subject: [PATCH 19/19] Show 20: name the running game in the settings menu and
+ error dialog titles
+
+Both said MLB The Show 24. The menu title and the unsupported-processor dialog now use the
+TITLE from the game's param.sfo, kept to printable ASCII (MLB The Show 20 here), with
+MLB The Show when no title is known. The menu logs its title once at startup, and
+bb-probe --dialog-title --app0 <game> prints the dialog title for tests.
+---
+ gpu/shim/bbgpu.cpp          |  1 +
+ gpu/shim/bbport_overlay.cpp | 23 +++++++++++++++++++++--
+ gpu/shim/bbport_overlay.h   |  4 ++++
+ src/probe.c                 | 28 +++++++++++++++++++++++++---
+ 4 files changed, 51 insertions(+), 5 deletions(-)
+
+diff --git a/gpu/shim/bbgpu.cpp b/gpu/shim/bbgpu.cpp
+index 04961f7..444ad76 100644
+--- a/gpu/shim/bbgpu.cpp
++++ b/gpu/shim/bbgpu.cpp
+@@ -248,6 +248,7 @@ extern "C" int bbgpu_init(const BbGpuConfig* config) {
+ #endif
+     Core::Emulator::FillElfInfo(*config);
+     const std::string title = config->title ? config->title : "Bloodborne";
++    BbOverlay::SetGameTitle(config->title);
+     s32 width = config->width, height = config->height;
+     // bbport: BB_WINDOW_SIZE=WxH: the window's size (the game's frame is scaled to it, with
+     // FSR 1 when BB_FSR1=1). Fullscreen uses the desktop's size.
+diff --git a/gpu/shim/bbport_overlay.cpp b/gpu/shim/bbport_overlay.cpp
+index d45ab15..45cb0df 100644
+--- a/gpu/shim/bbport_overlay.cpp
++++ b/gpu/shim/bbport_overlay.cpp
+@@ -55,6 +55,8 @@ namespace BbOverlay {
+ 
+ namespace {
+ 
++std::string game_title = "MLB The Show";
++
+ std::mutex imgui_mutex; // the ImGui context: window thread (input) and present thread
+ bool initialized = false;
+ std::atomic<bool> menu_open{false};
+@@ -69,6 +71,22 @@ float base_scale = 1.0f;
+ std::chrono::steady_clock::time_point last_present{};
+ float frame_ms_avg = 0.0f, last_present_ms = 0.0f;
+ 
++} // namespace
++
++void SetGameTitle(const char* title) {
++    std::string clean;
++    for (const char* p = title ? title : ""; *p; ++p) {
++        const unsigned char c = static_cast<unsigned char>(*p);
++        if (c < 0x20 || c > 0x7e || (c == ' ' && (clean.empty() || clean.back() == ' '))) continue;
++        clean.push_back(static_cast<char>(c));
++    }
++    while (!clean.empty() && clean.back() == ' ') clean.pop_back();
++    if (!clean.empty()) game_title = clean;
++    std::printf("Overlay: menu title \"%s — settings\"\n", game_title.c_str());
++}
++
++namespace {
++
+ void SetOpen(bool value) {
+     if (menu_open.exchange(value) == value) {
+         return;
+@@ -216,8 +234,9 @@ void Menu() {
+                             ImGuiCond_Appearing);
+     ImGui::SetNextWindowSize(ImVec2(620.0f * base_scale, 0.0f), ImGuiCond_Appearing);
+     bool keep_open = true;
+-    if (!ImGui::Begin("MLB The Show 24 — settings  (Insert / L3+R3)", &keep_open,
+-                      ImGuiWindowFlags_NoCollapse)) {
++    // "###" keeps the window's ImGui identity (position, size) independent of the shown title.
++    const std::string window_title = game_title + " — settings  (Insert / L3+R3)###bbport-settings";
++    if (!ImGui::Begin(window_title.c_str(), &keep_open, ImGuiWindowFlags_NoCollapse)) {
+         ImGui::End();
+         return;
+     }
+diff --git a/gpu/shim/bbport_overlay.h b/gpu/shim/bbport_overlay.h
+index cae622b..dbba867 100644
+--- a/gpu/shim/bbport_overlay.h
++++ b/gpu/shim/bbport_overlay.h
+@@ -19,6 +19,10 @@ class Instance;
+ 
+ namespace BbOverlay {
+ 
++/// Startup, before the first frame: the game's name for the menu title (from param.sfo; only
++/// printable ASCII is kept, so the menu font can draw it; empty keeps "MLB The Show").
++void SetGameTitle(const char* title);
++
+ /// Present thread, once: the ImGui context and its Vulkan backend.
+ void Init(const Vulkan::Instance& instance, vk::Format format, u32 image_count);
+ 
+diff --git a/src/probe.c b/src/probe.c
+index 9b0b322..6cd7b48 100644
+--- a/src/probe.c
++++ b/src/probe.c
+@@ -157,7 +157,25 @@ static ABI void guest_exit(void) { puts("Runtime: process finalizer callback rea
+  * while module 0 initialized), except LZCNT, which older Intel CPUs run as BSR (other results).
+  * Exit code 24 with a message instead; BB_SKIP_CPU_CHECK=1 starts anyway. BMI1, LZCNT and MOVBE
+  * are rewritten before the game starts (cpu_patch.c) unless BB_CPU_PATCH=0. */
+-static void check_cpu(void) {
++static int sfo_value(const char *path, const char *key, char *text, size_t text_size, uint32_t *number);
++/* The game's name for dialogs: param.sfo TITLE under --app0, printable ASCII only (the ANSI
++ * message box cannot show the (R)/(TM) signs), else "MLB The Show". */
++static void game_title_for_dialogs(int argc, char **argv, char *out, size_t size) {
++    snprintf(out,size,"MLB The Show");
++    const char *app0=NULL;
++    for (int i=1; i+1<argc; ++i) if (!strcmp(argv[i],"--app0")) app0=argv[i+1];
++    char sfo[1024], raw[128]="";
++    if (!app0 || snprintf(sfo,sizeof(sfo),"%s/sce_sys/param.sfo",app0)>=(int)sizeof(sfo) ||
++        !sfo_value(sfo,"TITLE",raw,sizeof(raw),NULL)) return;
++    size_t n=0;
++    for (const unsigned char *p=(const unsigned char *)raw; *p && n+1<size; ++p) {
++        if (*p<0x20 || *p>0x7e || (*p==' ' && (!n || out[n-1]==' '))) continue;
++        out[n++]=(char)*p;
++    }
++    while (n && out[n-1]==' ') --n;
++    if (n) out[n]=0; else snprintf(out,size,"MLB The Show");
++}
++static void check_cpu(const char *title) {
+     if (getenv("BB_SKIP_CPU_CHECK")) return;
+     unsigned a=0, b=0, c=0, d=0, basic=0, leaf7=0, extended=0;
+     if (__get_cpuid(1,&a,&b,&c,&d)) basic=c;
+@@ -206,7 +224,7 @@ static void check_cpu(void) {
+     snprintf(text,sizeof(text),"This processor cannot run the game:\n%s\n\nMissing instructions: %s\n\n"
+              "The game uses instructions of the PS4's processor. They need an Intel Core of the 4th "
+              "generation (Haswell, 2013) or newer, or an AMD Ryzen.",name,missing);
+-    MessageBoxA(NULL,text,"MLB The Show 24",MB_OK|MB_ICONERROR|MB_SETFOREGROUND);
++    MessageBoxA(NULL,text,title,MB_OK|MB_ICONERROR|MB_SETFOREGROUND);
+ #endif
+     exit(24);
+ }
+@@ -1483,7 +1501,11 @@ int main(int argc, char **argv) {
+     if (argc == 2 && !strcmp(argv[1], "--controller-info")) return runtime_pad_tool(0,100);
+     if (argc == 3 && !strcmp(argv[1], "--controller-test"))
+         return runtime_pad_tool(1,atoi(argv[2]));
+-    check_cpu();
++    char dialog_title[128];
++    game_title_for_dialogs(argc,argv,dialog_title,sizeof(dialog_title));
++    /* --dialog-title --app0 <game>: prints the title error dialogs use, for tests. */
++    if (argc >= 2 && !strcmp(argv[1], "--dialog-title")) { printf("Dialog title: %s\n",dialog_title); return 0; }
++    check_cpu(dialog_title);
+ #ifdef _WIN32
+     /* The PS4 user range must stay free of host allocations (GPU driver, heaps), and the guest
+      * TCB needs one of the 64 TEB TLS slots before DLLs (Vulkan drivers) take them. */
+-- 
+2.50.1.windows.1
+

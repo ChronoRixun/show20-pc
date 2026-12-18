@@ -1,0 +1,819 @@
+From 6eed5b682e8a309be2241d8dc2d53a6a70361d96 Mon Sep 17 00:00:00 2001
+From: ChronoRixun <174843372+ChronoRixun@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 14:14:47 -0600
+Subject: [PATCH 17/19] Show 20: lower centroid interpolation on Pascal and add
+ optional GTX crash logs
+
+---
+ gpu/CMakeLists.txt                            |   8 +
+ .../spirv/emit_spirv_context_get_set.cpp      |   9 ++
+ .../frontend/translate/translate.cpp          |   5 +-
+ .../translate/vector_interpolation.cpp        | 143 ++++++++++++++++++
+ gpu/shadps4/shader_recompiler/ir/attribute.h  |   5 +
+ .../shader_recompiler/ir/passes/ir_passes.h   |   1 +
+ gpu/shadps4/shader_recompiler/recompiler.cpp  |   5 +
+ .../video_core/buffer_cache/buffer_cache.cpp  |  18 ++-
+ .../renderer_vulkan/vk_depth_transfer.cpp     |  10 ++
+ .../renderer_vulkan/vk_instance.cpp           |  37 ++++-
+ .../renderer_vulkan/vk_presenter.cpp          |   6 +
+ .../renderer_vulkan/vk_scheduler.cpp          |   8 +-
+ .../video_core/renderer_vulkan/vk_scheduler.h |   6 +
+ .../renderer_vulkan/vk_semaphore.cpp          |  83 +++++++++-
+ .../video_core/renderer_vulkan/vk_semaphore.h |   4 +-
+ .../renderer_vulkan/vk_swapchain.cpp          |   7 +
+ tests/test_pascal_interpolation.cpp           | 132 ++++++++++++++++
+ 17 files changed, 470 insertions(+), 17 deletions(-)
+ create mode 100644 tests/test_pascal_interpolation.cpp
+
+diff --git a/gpu/CMakeLists.txt b/gpu/CMakeLists.txt
+index 2a19bb7..210dde6 100644
+--- a/gpu/CMakeLists.txt
++++ b/gpu/CMakeLists.txt
+@@ -339,6 +339,14 @@ add_executable(fsr4-guard-test EXCLUDE_FROM_ALL ../tests/test_fsr4_guard.cpp
+ target_include_directories(fsr4-guard-test PRIVATE shim)
+ target_compile_options(fsr4-guard-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+ 
++add_executable(pascal-interp-test EXCLUDE_FROM_ALL ../tests/test_pascal_interpolation.cpp
++    ../tests/test_gpu_runtime_stubs.cpp)
++target_include_directories(pascal-interp-test PRIVATE shim shadps4 third_party/gcn/include)
++target_link_libraries(pascal-interp-test PRIVATE bbgpu)
++if (WIN32)
++    target_link_libraries(pascal-interp-test PRIVATE onecore)
++endif()
++
+ # bbport: FSR 4 benchmark outside the game (tools/fsr4_bench.cpp): ninja -C out/gpu fsr4-bench.
+ add_executable(upscaler-support-test EXCLUDE_FROM_ALL ../tests/test_upscaler_support.cpp
+     shim/bbport_settings.cpp)
+diff --git a/gpu/shadps4/shader_recompiler/backend/spirv/emit_spirv_context_get_set.cpp b/gpu/shadps4/shader_recompiler/backend/spirv/emit_spirv_context_get_set.cpp
+index d8e4d7b..a9ed6a7 100644
+--- a/gpu/shadps4/shader_recompiler/backend/spirv/emit_spirv_context_get_set.cpp
++++ b/gpu/shadps4/shader_recompiler/backend/spirv/emit_spirv_context_get_set.cpp
+@@ -92,6 +92,15 @@ Id EmitGetAttribute(EmitContext& ctx, IR::Attribute attr, u32 comp, u32 index) {
+     if (IR::IsParam(attr)) {
+         const u32 param_index{u32(attr) - u32(IR::Attribute::Param0)};
+         const auto& param{ctx.input_params.at(param_index)};
++        if (ctx.sw_stage == SwStage::Fragment && index == IR::AttributeIndexCentroid) {
++            ASSERT(!param.is_array && !param.is_integer && !param.is_loaded);
++            ctx.AddCapability(spv::Capability::InterpolationFunction);
++            const Id pointer = param.num_components > 1
++                                   ? ctx.OpAccessChain(param.pointer_type, param.id,
++                                                       ctx.ConstU32(comp))
++                                   : param.id;
++            return ctx.OpInterpolateAtCentroid(ctx.F32[1], pointer);
++        }
+         const Id value = [&] {
+             if (param.is_array) {
+                 ASSERT(param.num_components > 1);
+diff --git a/gpu/shadps4/shader_recompiler/frontend/translate/translate.cpp b/gpu/shadps4/shader_recompiler/frontend/translate/translate.cpp
+index f09ad93..15f9bad 100644
+--- a/gpu/shadps4/shader_recompiler/frontend/translate/translate.cpp
++++ b/gpu/shadps4/shader_recompiler/frontend/translate/translate.cpp
+@@ -173,7 +173,10 @@ void Translator::EmitPrologue(IR::Block* first_block) {
+         dst_vreg =
+             IterateBarycentrics(runtime_info, [this](u32 vreg, IR::Attribute attrib, u32 comp) {
+                 if (profile.supports_amd_shader_explicit_vertex_parameter ||
+-                    profile.supports_fragment_shader_barycentric) {
++                    profile.supports_fragment_shader_barycentric ||
++                    attrib == IR::Attribute::BaryCoordSmoothCentroid) {
++                    // Keep centroid operands symbolic for the no-extension MOV expression
++                    // lowering. It consumes them or rejects unsupported remaining uses.
+                     ir.SetVectorReg(IR::VectorReg(vreg), ir.GetAttribute(attrib, comp));
+                 }
+             });
+diff --git a/gpu/shadps4/shader_recompiler/frontend/translate/vector_interpolation.cpp b/gpu/shadps4/shader_recompiler/frontend/translate/vector_interpolation.cpp
+index e7f02d1..06a1e8d 100644
+--- a/gpu/shadps4/shader_recompiler/frontend/translate/vector_interpolation.cpp
++++ b/gpu/shadps4/shader_recompiler/frontend/translate/vector_interpolation.cpp
+@@ -1,7 +1,9 @@
+ // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <cstdio>
+ #include "shader_recompiler/frontend/translate/translate.h"
++#include "shader_recompiler/ir/passes/ir_passes.h"
+ #include "shader_recompiler/profile.h"
+ 
+ namespace Shader::Gcn {
+@@ -102,6 +104,24 @@ void Translator::V_INTERP_MOV_F32(const GcnInst& inst) {
+     auto& interp = info.fs_interpolation[attr_index];
+     const u32 src_select = inst.src[0].code;
+     ASSERT_MSG(src_select < 3, "Invalid V_INTERP_MOV_F32 selector {}", src_select);
++    if (!attr.is_flat && !profile.supports_amd_shader_explicit_vertex_parameter &&
++        !profile.supports_fragment_shader_barycentric) {
++        // Preserve the vertex expression until SSA exposes its users. The lowering below
++        // recognizes manual centroid interpolation; arbitrary vertex reads remain unsupported.
++        const auto vertex = [&](u32 index) {
++            return ir.GetAttribute(attrib, inst.control.vintrp.chan,
++                                   IR::AttributeIndexDeferredVertex + index);
++        };
++        IR::F32 result = vertex((src_select + 1) % 3);
++        if (src_select != 2) {
++            result = ir.FPSub(result, vertex(0));
++        } else {
++            // Preserve the legacy P0 qualifier ordering if this is not a matched expression.
++            interp.primary = Qualifier::Flat;
++        }
++        SetDst(inst.dst[0], result);
++        return;
++    }
+     ASSERT(attr.is_flat || src_select == 2 ||
+            profile.supports_amd_shader_explicit_vertex_parameter ||
+            profile.supports_fragment_shader_barycentric);
+@@ -122,3 +142,126 @@ void Translator::V_INTERP_MOV_F32(const GcnInst& inst) {
+ }
+ 
+ } // namespace Shader::Gcn
++
++namespace Shader::Optimization {
++namespace {
++IR::Inst* Instruction(IR::Value value, IR::Opcode opcode) {
++    auto* inst = value.TryInst();
++    return inst && inst->GetOpcode() == opcode ? inst : nullptr;
++}
++
++bool MultiplyAdd(IR::Inst* inst, IR::Value& a, IR::Value& b, IR::Value& c) {
++    if (!inst) {
++        return false;
++    }
++    if (inst->GetOpcode() == IR::Opcode::FPFma32) {
++        a = inst->Arg(0); b = inst->Arg(1); c = inst->Arg(2);
++        return true;
++    }
++    if (inst->GetOpcode() == IR::Opcode::FPAdd32) {
++        for (u32 i = 0; i < 2; ++i) {
++            if (auto* mul = Instruction(inst->Arg(i), IR::Opcode::FPMul32)) {
++                a = mul->Arg(0); b = mul->Arg(1); c = inst->Arg(1 - i);
++                return true;
++            }
++        }
++    }
++    return false;
++}
++
++IR::Inst* Vertex(IR::Value value, u32 index) {
++    auto* inst = Instruction(value, IR::Opcode::GetAttribute);
++    return inst && IR::IsParam(inst->Arg(0).Attribute()) &&
++                   inst->Arg(2).U32() == IR::AttributeIndexDeferredVertex + index
++               ? inst : nullptr;
++}
++
++bool SameComponent(IR::Inst* a, IR::Inst* b) {
++    return a && b && a->Arg(0) == b->Arg(0) && a->Arg(1) == b->Arg(1);
++}
++
++bool CentroidTerm(IR::Value a, IR::Value b, IR::Inst* p0, u32 vertex) {
++    // (Pn - P0) * centroid.{i,j}; multiplication may commute.
++    for (u32 i = 0; i < 2; ++i) {
++        auto* delta = Instruction(i ? b : a, IR::Opcode::FPSub32);
++        auto* bary = Instruction(i ? a : b, IR::Opcode::GetAttribute);
++        if (delta && bary &&
++            bary->Arg(0).Attribute() == IR::Attribute::BaryCoordSmoothCentroid &&
++            bary->Arg(1).U32() == vertex - 1 &&
++            SameComponent(Vertex(delta->Arg(0), vertex), p0) &&
++            SameComponent(Vertex(delta->Arg(1), 0), p0)) {
++            return true;
++        }
++    }
++    return false;
++}
++
++IR::Inst* ManualCentroid(IR::Inst& inst) {
++    IR::Value a, b, partial, i, j, base;
++    if (!MultiplyAdd(&inst, a, b, partial) ||
++        !MultiplyAdd(partial.TryInst(), i, j, base)) {
++        return nullptr;
++    }
++    auto* p0 = Vertex(base, 0);
++    if (p0 && ((CentroidTerm(a, b, p0, 2) && CentroidTerm(i, j, p0, 1)) ||
++               (CentroidTerm(a, b, p0, 1) && CentroidTerm(i, j, p0, 2)))) {
++        return p0;
++    }
++    return nullptr;
++}
++} // namespace
++
++void LowerManualInterpolation(IR::Program& program, const RuntimeInfo& runtime_info) {
++    std::array<bool, IR::NumParams> lowered{};
++    u32 count = 0;
++    for (auto* block : program.blocks) {
++        for (auto& inst : block->Instructions()) {
++            auto* p0 = ManualCentroid(inst);
++            if (!p0) {
++                continue;
++            }
++            const auto attr = p0->Arg(0).Attribute();
++            const auto param = u32(attr) - u32(IR::Attribute::Param0);
++            auto& interpolation = program.info.fs_interpolation[param];
++            // Other components may use center interpolation of this same smooth varying.
++            if (!runtime_info.hw.fs.addr_flags.persp_centroid_ena ||
++                runtime_info.hw.fs.inputs[param].IsDefault() ||
++                (interpolation.primary != Qualifier::None &&
++                 interpolation.primary != Qualifier::Flat &&
++                 interpolation.primary != Qualifier::Smooth)) {
++                continue;
++            }
++            interpolation.primary = Qualifier::Smooth;
++            IR::IREmitter ir{*block, IR::Block::InstructionList::s_iterator_to(inst)};
++            inst.ReplaceUsesWith(ir.GetAttribute(attr, p0->Arg(1).U32(),
++                                                IR::AttributeIndexCentroid));
++            lowered[param] = true;
++            ++count;
++        }
++    }
++    if (count) {
++        DeadCodeEliminationPass(program);
++        std::printf("Shader: Pascal centroid interpolation, %u components in %016llx\n", count,
++                    static_cast<unsigned long long>(program.info.pgm_hash));
++    }
++    // Do not silently flatten unrelated per-vertex operations. Retain the old standalone-P0
++    // fallback, and reject any raw delta or mixed flat/centroid use left after the rewrite.
++    for (auto* block : program.blocks) {
++        for (auto& inst : block->Instructions()) {
++            if (inst.GetOpcode() != IR::Opcode::GetAttribute) {
++                continue;
++            }
++            ASSERT_MSG(inst.Arg(0).Attribute() != IR::Attribute::BaryCoordSmoothCentroid,
++                       "Unsupported raw centroid barycentrics in shader {:#x}", program.info.pgm_hash);
++            if (!IR::IsParam(inst.Arg(0).Attribute()) ||
++                inst.Arg(2).U32() < IR::AttributeIndexDeferredVertex) {
++                continue;
++            }
++            const auto param = u32(inst.Arg(0).Attribute()) - u32(IR::Attribute::Param0);
++            ASSERT_MSG(inst.Arg(2).U32() == IR::AttributeIndexDeferredVertex && !lowered[param],
++                       "Unsupported raw vertex interpolation in shader {:#x}", program.info.pgm_hash);
++            inst.SetArg(2, IR::Value{0u});
++        }
++    }
++}
++} // namespace Shader::Optimization
+diff --git a/gpu/shadps4/shader_recompiler/ir/attribute.h b/gpu/shadps4/shader_recompiler/ir/attribute.h
+index 79f6809..e6b30f5 100644
+--- a/gpu/shadps4/shader_recompiler/ir/attribute.h
++++ b/gpu/shadps4/shader_recompiler/ir/attribute.h
+@@ -102,6 +102,11 @@ constexpr size_t NumAttributes = static_cast<size_t>(Attribute::Max);
+ constexpr size_t NumRenderTargets = 8;
+ constexpr size_t NumParams = 32;
+ 
++// Fragment GetAttribute indices beyond the three vertices. Deferred vertex reads must be
++// consumed by LowerManualInterpolation before SPIR-V emission on GPUs without vertex access.
++constexpr u32 AttributeIndexCentroid = 3;
++constexpr u32 AttributeIndexDeferredVertex = 4;
++
+ constexpr bool IsPosition(Attribute attribute) noexcept {
+     return attribute >= Attribute::Position0 && attribute <= Attribute::Position3;
+ }
+diff --git a/gpu/shadps4/shader_recompiler/ir/passes/ir_passes.h b/gpu/shadps4/shader_recompiler/ir/passes/ir_passes.h
+index d130cbb..4c605e5 100644
+--- a/gpu/shadps4/shader_recompiler/ir/passes/ir_passes.h
++++ b/gpu/shadps4/shader_recompiler/ir/passes/ir_passes.h
+@@ -25,6 +25,7 @@ void LowerPhisToRegsPass(IR::Program& program);
+ void DeadCodeEliminationPass(IR::Program& program);
+ /// bbport: exact integers from interpolated float varyings on GPUs without manual interpolation.
+ void InterpolatedIntegerPass(IR::Program& program);
++void LowerManualInterpolation(IR::Program& program, const RuntimeInfo& runtime_info);
+ void ConstantPropagationPass(IR::BlockList& program);
+ void FlattenExtendedUserdataPass(IR::Program& program);
+ void ReadLaneEliminationPass(IR::Program& program);
+diff --git a/gpu/shadps4/shader_recompiler/recompiler.cpp b/gpu/shadps4/shader_recompiler/recompiler.cpp
+index b422f42..a48cda4 100644
+--- a/gpu/shadps4/shader_recompiler/recompiler.cpp
++++ b/gpu/shadps4/shader_recompiler/recompiler.cpp
+@@ -181,6 +181,11 @@ IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Inf
+     Shader::Optimization::LowerWave64BallotPass(program, runtime_info, profile);
+     Shader::Optimization::ConstantPropagationPass(program.post_order_blocks);
+     Shader::Optimization::DeadCodeEliminationPass(program);
++    if (info.sw_stage == SwStage::Fragment &&
++        !profile.supports_amd_shader_explicit_vertex_parameter &&
++        !profile.supports_fragment_shader_barycentric) {
++        Shader::Optimization::LowerManualInterpolation(program, runtime_info);
++    }
+     if (info.sw_stage == SwStage::Fragment && profile.needs_integer_interpolation_fix) {
+         Shader::Optimization::InterpolatedIntegerPass(program);
+     }
+diff --git a/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp b/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
+index 831c79c..f9264c7 100644
+--- a/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
++++ b/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
+@@ -321,7 +321,11 @@ void BufferCache::SideQueueReadBack(const Buffer* arena, std::span<const vk::Buf
+             .commandBufferCount = 1,
+             .pCommandBuffers = &side.cmdbuf,
+         };
+-        Vulkan::Check(side.queue.submit(submit, *side.fence));
++        const auto submit_result = side.queue.submit(submit, *side.fence);
++        if (submit_result == vk::Result::eErrorDeviceLost && Vulkan::GtxDepthDiagnosticsEnabled()) {
++            Vulkan::DeviceLost(side.device, "vkQueueSubmit (side copy)");
++        }
++        Vulkan::Check(submit_result);
+         Vulkan::Check(side.device.waitForFences(*side.fence, true, UINT64_MAX));
+         Vulkan::Check(side.device.resetFences(*side.fence));
+         side.staging.Invalidate(0, total);
+@@ -515,7 +519,7 @@ bool BufferCache::WaitLandingTick(u64 tick) {
+             return true;
+         }
+         if (result == vk::Result::eErrorDeviceLost) {
+-            Vulkan::DeviceLost(device);
++            Vulkan::DeviceLost(device, "vkWaitSemaphores (landing)");
+         }
+         if (result != vk::Result::eTimeout) {
+             std::printf("Landing: waiting for tick %llu failed (%s); the copy lands without data\n",
+@@ -568,7 +572,11 @@ bool BufferCache::ExecuteLanding(Landing& landing) {
+             .commandBufferCount = 1,
+             .pCommandBuffers = &side.cmdbuf,
+         };
+-        Vulkan::Check(side.queue.submit(submit, *side.fence));
++        const auto submit_result = side.queue.submit(submit, *side.fence);
++        if (submit_result == vk::Result::eErrorDeviceLost && Vulkan::GtxDepthDiagnosticsEnabled()) {
++            Vulkan::DeviceLost(side.device, "vkQueueSubmit (side copy)");
++        }
++        Vulkan::Check(submit_result);
+         // The tick has been reached, so the copy is short. In slices anyway: at shutdown it gets
+         // half a second more.
+         u32 slices_after_stop = 0;
+@@ -578,7 +586,7 @@ bool BufferCache::ExecuteLanding(Landing& landing) {
+                 break;
+             }
+             if (result == vk::Result::eErrorDeviceLost) {
+-                Vulkan::DeviceLost(side.device);
++                Vulkan::DeviceLost(side.device, "vkWaitForFences (landing)");
+             }
+             if (result != vk::Result::eTimeout) {
+                 Vulkan::Check(result);
+@@ -2034,7 +2042,7 @@ void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info) {
+     auto submit_result = instance.GetGraphicsQueue().bindSparse(sparse_info);
+     if (submit_result == vk::Result::eErrorDeviceLost) {
+         std::printf("Device lost during a sparse bind\n");
+-        Vulkan::DeviceLost(instance.GetDevice());
++        Vulkan::DeviceLost(instance.GetDevice(), "vkQueueBindSparse");
+     }
+     static const bool arena_log = [] {
+         const char* env = std::getenv("BB_ARENA_LOG");
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_depth_transfer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_depth_transfer.cpp
+index 5aad967..5fadc22 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_depth_transfer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_depth_transfer.cpp
+@@ -102,6 +102,16 @@ bool Runtime::TransferPromotedDepth(VideoCore::Image& image, const VideoCore::Bu
+     const u64 texel_span = (slices - 1) * slice_pitch + last_slice;
+     const auto host_format = image.backing->image.image_ci.format;
+     const bool floating = host_format == vk::Format::eD32SfloatS8Uint;
++    if (GtxDepthDiagnosticsEnabled()) {
++        static std::atomic<unsigned> reported{};
++        if (reported.fetch_add(1, std::memory_order_relaxed) < 8) {
++            std::printf("GTX test: promoted D16 depth %s via %s %ux%u\n",
++                        upload ? "upload" : "readback", vk::to_string(host_format).c_str(),
++                        extent.width, extent.height);
++            std::fflush(stdout);
++        }
++        scheduler.NoteDiagnosticPass(upload ? "promoted depth upload" : "promoted depth readback");
++    }
+     // Reserve examples for each opponent-screen geometry even after a long front-end session.
+     static std::atomic<u32> reports[2][2][3]{};
+     const bool crossed_block = texel_span > remaining / 2;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp
+index 185d45d..44eb222 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp
+@@ -20,6 +20,7 @@
+ #include "video_core/renderer_vulkan/vk_instance.h"
+ #include "video_core/renderer_vulkan/vk_vram.h"
+ #include "video_core/renderer_vulkan/vk_platform.h"
++#include "video_core/renderer_vulkan/vk_semaphore.h"
+ 
+ #include <vk_mem_alloc.h>
+ 
+@@ -336,11 +337,17 @@ bool Instance::CreateDevice() {
+         LOG_INFO(Render_Vulkan, "- primitiveTopologyPatchListRestart: {}",
+                  list_restart_features.primitiveTopologyPatchListRestart);
+     }
+-    amd_shader_explicit_vertex_parameter =
+-        add_extension(VK_AMD_SHADER_EXPLICIT_VERTEX_PARAMETER_EXTENSION_NAME);
+-    if (!amd_shader_explicit_vertex_parameter) {
+-        fragment_shader_barycentric =
+-            add_extension(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
++    // Exercise the no-per-vertex-input shader path even on a GPU that supports it.
++    const char* force_pascal_interp = std::getenv("BB_FORCE_PASCAL_INTERP");
++    if (force_pascal_interp && std::string_view{force_pascal_interp} == "1") {
++        LOG_INFO(Render_Vulkan, "BB_FORCE_PASCAL_INTERP=1: per-vertex fragment inputs disabled");
++    } else {
++        amd_shader_explicit_vertex_parameter =
++            add_extension(VK_AMD_SHADER_EXPLICIT_VERTEX_PARAMETER_EXTENSION_NAME);
++        if (!amd_shader_explicit_vertex_parameter) {
++            fragment_shader_barycentric =
++                add_extension(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
++        }
+     }
+     provoking_vertex = add_extension(VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME);
+     shader_stencil_export = add_extension(VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME);
+@@ -883,6 +890,26 @@ void Instance::CollectDeviceParameters() {
+     LOG_INFO(Render_Vulkan, "GPU_Vulkan_Driver: {}", driver_name);
+     LOG_INFO(Render_Vulkan, "GPU_Vulkan_Version: {}", api_version);
+     LOG_INFO(Render_Vulkan, "GPU_Vulkan_Extensions: {}", extensions);
++    if (GtxDepthDiagnosticsEnabled()) {
++        const auto depth_features =
++            physical_device.getFeatures2<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceVulkan11Features>();
++        std::printf("GTX test: %s | driver %s | Vulkan %s | shaderInt16=%u storageBuffer16BitAccess=%u\n",
++                    model_name.c_str(), driver_name.c_str(), api_version.c_str(),
++                    depth_features.get().features.shaderInt16,
++                    depth_features.get<vk::PhysicalDeviceVulkan11Features>().storageBuffer16BitAccess);
++        for (const auto format : {vk::Format::eD16UnormS8Uint, vk::Format::eD24UnormS8Uint,
++                                  vk::Format::eD32SfloatS8Uint, vk::Format::eD16Unorm,
++                                  vk::Format::eD32Sfloat}) {
++            const auto flags = GetFormatProperties(physical_device, format).optimalTilingFeatures;
++            std::printf("GTX test: %s optimal depth/stencil=%d transfer src=%d dst=%d sampled=%d\n",
++                        vk::to_string(format).c_str(),
++                        bool(flags & vk::FormatFeatureFlagBits2::eDepthStencilAttachment),
++                        bool(flags & vk::FormatFeatureFlagBits2::eTransferSrc),
++                        bool(flags & vk::FormatFeatureFlagBits2::eTransferDst),
++                        bool(flags & vk::FormatFeatureFlagBits2::eSampledImage));
++        }
++        std::fflush(stdout);
++    }
+ }
+ 
+ void Instance::CollectPhysicalMemoryInfo() {
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp
+index 0416f45..1db906e 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp
+@@ -324,6 +324,9 @@ Frame* Presenter::PrepareLastFrame() {
+         if (result == vk::Result::eTimeout) {
+             continue;
+         }
++        if (result == vk::Result::eErrorDeviceLost && GtxDepthDiagnosticsEnabled()) {
++            DeviceLost(instance.GetDevice(), "vkWaitForFences (present)");
++        }
+         ASSERT_MSG(result != vk::Result::eErrorDeviceLost,
+                    "Device lost during waiting for a frame");
+     }
+@@ -957,6 +960,9 @@ Frame* Presenter::GetRenderFrame() {
+ 
+     // Wait for the presentation to be finished so all frame resources are free
+     while (wait() != vk::Result::eSuccess) {
++        if (result == vk::Result::eErrorDeviceLost && GtxDepthDiagnosticsEnabled()) {
++            DeviceLost(instance.GetDevice(), "vkWaitForFences (present)");
++        }
+         ASSERT_MSG(result != vk::Result::eErrorDeviceLost,
+                    "Device lost during waiting for a frame");
+         // Retry if the waiting times out
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
+index 1d34070..e213132 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
+@@ -590,10 +590,16 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
+         }
+     }
+     ImGui::Core::TextureManager::Submit();
++    if (GtxDepthDiagnosticsEnabled()) {
++        const char* pass = diagnostic_pass ? diagnostic_pass
++                                          : (on_submit ? "graphics/compute" : "present/copy");
++        RememberDiagnosticSubmission(pass, signal_value);
++        diagnostic_pass = nullptr;
++    }
+     auto submit_result = instance.GetGraphicsQueue().submit(submit_info, info.fence);
+     if (submit_result == vk::Result::eErrorDeviceLost) {
+         std::printf("Device lost during submit\n");
+-        DeviceLost(instance.GetDevice());
++        DeviceLost(instance.GetDevice(), "vkQueueSubmit");
+     }
+ 
+     work_semaphore.Refresh();
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.h b/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.h
+index b4dbbea..893f408 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.h
+@@ -765,6 +765,11 @@ public:
+         }
+     }
+ 
++    // Call alongside the recorded commands. The submit thread reads it after SyncRecording.
++    void NoteDiagnosticPass(const char* pass) {
++        Record([this, pass](vk::CommandBuffer) { diagnostic_pass = pass; });
++    }
++
+     /// True when Record() defers commands (and RecordData() copies into chunks).
+     [[nodiscard]] bool IsRecordingDeferred() const noexcept {
+         return recording_threaded && !direct_mode &&
+@@ -929,6 +934,7 @@ private:
+     CommandPool command_pool;
+     DynamicState dynamic_state;
+     SubmitFunc on_submit{};
++    const char* diagnostic_pass = nullptr;
+     vk::CommandBuffer current_cmdbuf;
+     std::condition_variable_any event_cv;
+     struct PendingOp {
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_semaphore.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_semaphore.cpp
+index ecb7ecb..7362a86 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_semaphore.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_semaphore.cpp
+@@ -1,10 +1,17 @@
+ // SPDX-FileCopyrightText: Copyright 2020 yuzu Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <chrono>
+ #include <cstdio>
+ #include <cstdlib>
++#include <filesystem>
+ #include <iterator>
+ #include <limits>
++#include <mutex>
++#include <thread>
+ #include <vector>
+ #include "video_core/renderer_vulkan/vk_instance.h"
+ #include "video_core/renderer_vulkan/vk_platform.h"
+@@ -30,11 +37,76 @@ void DumpBuffersNear(u64 address);
+ }
+ namespace Vulkan {
+ 
++namespace {
++struct DiagnosticSubmission {
++    const char* pass;
++    u64 tick;
++};
++std::mutex diagnostic_mutex;
++std::array<DiagnosticSubmission, 12> diagnostic_submissions{};
++size_t diagnostic_count = 0;
++}
++
++bool GtxDepthDiagnosticsEnabled() {
++    static const bool enabled = [] {
++        const char* value = std::getenv("BB_GTX_DEPTH_DIAGNOSTICS");
++        return value && value[0] == '1' && value[1] == '\0';
++    }();
++    return enabled;
++}
++
++void RememberDiagnosticSubmission(const char* pass, u64 tick) {
++    std::scoped_lock lock{diagnostic_mutex};
++    diagnostic_submissions[diagnostic_count++ % diagnostic_submissions.size()] = {pass, tick};
++}
++
+ // bbport: the GPU crashed (device lost). The driver's description of the fault is printed and
+ // the game ends: every later GPU wait would fail the same way (it used to wait forever).
+ // Also called where a submission or present reports the loss (vk_semaphore.h).
+-[[noreturn]] void DeviceLost(vk::Device device) {
+-    std::printf("GPU crash: the graphics device was lost\n");
++[[noreturn]] void DeviceLost(vk::Device device, const char* operation) {
++    if (GtxDepthDiagnosticsEnabled()) {
++        static std::atomic_flag reporting;
++        if (reporting.test_and_set()) {
++            // Another thread owns the report and exits the process after flushing it.
++            for (;;) {
++                std::this_thread::sleep_for(std::chrono::seconds(1));
++            }
++        }
++        std::printf("GPU crash: the graphics device was lost in %s\n", operation);
++        std::fprintf(stderr, "GTX test: VK_ERROR_DEVICE_LOST in %s\n", operation);
++        std::printf("GTX test: VK_ERROR_DEVICE_LOST in %s\n", operation);
++        std::error_code path_error;
++        const auto log_dir = std::filesystem::temp_directory_path(path_error);
++        const auto note_path = log_dir / "device-lost-gtx-test.txt";
++#ifdef _WIN32
++        auto* note = path_error ? nullptr : _wfopen(note_path.c_str(), L"w");
++#else
++        auto* note = path_error ? nullptr : std::fopen(note_path.c_str(), "w");
++#endif
++        if (note) {
++            std::fprintf(note, "VK_ERROR_DEVICE_LOST in %s\n", operation);
++        }
++        {
++            std::scoped_lock lock{diagnostic_mutex};
++            const auto count = std::min(diagnostic_count, diagnostic_submissions.size());
++            for (size_t i = 0; i < count; ++i) {
++                const auto& entry = diagnostic_submissions[
++                    (diagnostic_count - count + i) % diagnostic_submissions.size()];
++                std::printf("GTX test: submitted %s, timeline tick %llu\n", entry.pass,
++                            static_cast<unsigned long long>(entry.tick));
++                if (note) {
++                    std::fprintf(note, "Submitted %s, timeline tick %llu\n", entry.pass,
++                                 static_cast<unsigned long long>(entry.tick));
++                }
++            }
++        }
++        if (note) {
++            std::fclose(note);
++        }
++        std::fflush(stdout);
++    } else {
++        std::printf("GPU crash: the graphics device was lost\n");
++    }
+     if (g_device_fault_ext && VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceFaultInfoEXT) {
+         const auto get = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceFaultInfoEXT;
+         VkDeviceFaultCountsEXT counts{.sType = VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT};
+@@ -115,6 +187,9 @@ void Semaphore::Refresh() {
+     do {
+         this_tick = gpu_tick.load(std::memory_order_acquire);
+         auto [counter_result, cntr] = instance.GetDevice().getSemaphoreCounterValue(*semaphore);
++        if (counter_result == vk::Result::eErrorDeviceLost && GtxDepthDiagnosticsEnabled()) {
++            DeviceLost(instance.GetDevice(), "vkGetSemaphoreCounterValue");
++        }
+         ASSERT_MSG(counter_result == vk::Result::eSuccess,
+                    "Failed to get master semaphore value: {}", vk::to_string(counter_result));
+         counter = cntr;
+@@ -149,7 +224,7 @@ void Semaphore::Wait(u64 tick) {
+     while ((result = instance.GetDevice().waitSemaphores(
+                 &wait_info, reported ? WAIT_TIMEOUT : StallReport)) != vk::Result::eSuccess) {
+         if (result == vk::Result::eErrorDeviceLost) {
+-            DeviceLost(instance.GetDevice());
++            DeviceLost(instance.GetDevice(), "vkWaitSemaphores");
+         }
+         if (!reported && g_gpu_stall_report) {
+             std::printf("GPU stall: waiting 5 s for tick %llu of timeline %p\n",
+@@ -169,7 +244,7 @@ namespace Vulkan {
+ // (vk_platform.h Check): report it the same way when the device is known.
+ void DeviceLostFromCheck() {
+     if (g_crash_device != VK_NULL_HANDLE) {
+-        DeviceLost(vk::Device(g_crash_device));
++        DeviceLost(vk::Device(g_crash_device), "Vulkan::Check");
+     }
+ }
+ } // namespace Vulkan
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_semaphore.h b/gpu/shadps4/video_core/renderer_vulkan/vk_semaphore.h
+index 1b3b57b..6408873 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_semaphore.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_semaphore.h
+@@ -16,7 +16,9 @@ class Instance;
+ class Scheduler;
+ 
+ /// bbport: prints the GPU crash report (driver fault info, checkpoints, arenas) and ends the game.
+-[[noreturn]] void DeviceLost(vk::Device device);
++[[noreturn]] void DeviceLost(vk::Device device, const char* operation);
++bool GtxDepthDiagnosticsEnabled();
++void RememberDiagnosticSubmission(const char* pass, u64 tick);
+ bool TraceImageTransfers();
+ void DumpImageTransferWrites(u64 address, u64 precision);
+ 
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_swapchain.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_swapchain.cpp
+index 0a2fea3..031eb94 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_swapchain.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_swapchain.cpp
+@@ -11,6 +11,7 @@
+ #include "sdl_window.h"
+ #include "video_core/renderer_vulkan/vk_instance.h"
+ #include "video_core/renderer_vulkan/vk_swapchain.h"
++#include "video_core/renderer_vulkan/vk_semaphore.h"
+ 
+ namespace Vulkan {
+ 
+@@ -109,6 +110,9 @@ bool Swapchain::AcquireNextImage() {
+         device.acquireNextImageKHR(swapchain, std::numeric_limits<u64>::max(),
+                                    image_acquired[frame_index], VK_NULL_HANDLE, &image_index);
+ 
++    if (result == vk::Result::eErrorDeviceLost && GtxDepthDiagnosticsEnabled()) {
++        DeviceLost(device, "vkAcquireNextImageKHR");
++    }
+     switch (result) {
+     case vk::Result::eSuccess:
+         break;
+@@ -138,6 +142,9 @@ bool Swapchain::Present() {
+     };
+ 
+     auto result = instance.GetPresentQueue().presentKHR(present_info);
++    if (result == vk::Result::eErrorDeviceLost && GtxDepthDiagnosticsEnabled()) {
++        DeviceLost(instance.GetDevice(), "vkQueuePresentKHR");
++    }
+     if (result == vk::Result::eErrorOutOfDateKHR || result == vk::Result::eSuboptimalKHR) {
+         needs_recreation = true;
+     } else {
+diff --git a/tests/test_pascal_interpolation.cpp b/tests/test_pascal_interpolation.cpp
+new file mode 100644
+index 0000000..34beac1
+--- /dev/null
++++ b/tests/test_pascal_interpolation.cpp
+@@ -0,0 +1,132 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// The centroid UV interpolation in Show 24 PBR shader 3505ee3b, without resources/game data.
++#include <array>
++#include <cstdio>
++#include <filesystem>
++#include <fstream>
++#include "shader_recompiler/backend/spirv/emit_spirv.h"
++#include "shader_recompiler/frontend/decode.h"
++#include "shader_recompiler/frontend/translate/translate.h"
++#include "shader_recompiler/ir/ir_emitter.h"
++#include "shader_recompiler/ir/passes/ir_passes.h"
++#include "shader_recompiler/profile.h"
++
++int main(int argc, char** argv) {
++    using namespace Shader;
++    Info info{};
++    info.hw_stage = HwStage::Fragment;
++    info.sw_stage = SwStage::Fragment;
++    RuntimeInfo runtime{};
++    runtime.Initialize(HwStage::Fragment, SwStage::Fragment);
++    runtime.hw.fs.addr_flags.persp_center_ena = 1;
++    runtime.hw.fs.addr_flags.persp_centroid_ena = 1;
++    runtime.hw.fs.en_flags = runtime.hw.fs.addr_flags;
++    runtime.hw.fs.num_inputs = 1;
++    runtime.props.num_allocated_vgprs = 64;
++    // Original GCN instructions at 0x48,84,88,8c,b4,bc,c0,d0,ec,f0.
++    std::vector<u32> code{0xc8120202u, 0xc82e0200u, 0xc83e0302u, 0xc8320300u,
++                          0xd282000eu, 0x04121702u, 0xc82e0201u, 0xc8260301u,
++                          0x3e1e050cu, 0x3e1c070bu, 0x3e1e0709u};
++    const std::string mode = argc > 2 ? argv[2] : "pascal";
++    if (mode == "no-centroid") runtime.hw.fs.addr_flags.persp_centroid_ena = 0;
++    if (mode == "default") runtime.hw.fs.inputs[0].is_default = true;
++    std::array<u32, 2> output_regs{14, 15};
++    if (mode == "fixture") {
++        if (argc < 4) return 2;
++        std::ifstream fixture(argv[3], std::ios::binary | std::ios::ate);
++        const auto size = fixture.tellg();
++        if (size < 12 || size % 4) return 3;
++        code.resize((static_cast<size_t>(size) - 8) / 4);
++        fixture.seekg(0);
++        fixture.read(reinterpret_cast<char*>(output_regs.data()), 8);
++        fixture.read(reinterpret_cast<char*>(code.data()), code.size()*4);
++        if (!fixture) return 3;
++        runtime.hw.fs.num_inputs = 6;
++        for (u32 i = 0; i < 6; ++i) runtime.hw.fs.inputs[i].param_index = i;
++        info.fs_interpolation[0].primary = Qualifier::Smooth;
++    }
++    if (mode == "unmatched") code[9] = 0x3e1c010bu; // Center i instead of centroid j.
++    const bool p0_only = mode == "p0" || mode == "p0-center";
++    if (mode == "p0-center") {
++        code.resize(1);
++        code.push_back(0xc8000000u | (30u << 18)); // P1 attr0.x -> v30, center i.
++        code.push_back(0xc8010001u | (30u << 18)); // P2 attr0.x -> v30, center j.
++    }
++    Gcn::GcnCodeSlice slice(code.data(), code.data()+(mode == "p0" ? 1 : code.size()));
++    Gcn::GcnDecodeContext decoder;
++    std::vector<Gcn::GcnInst> instructions;
++    while (!slice.atEnd()) instructions.push_back(decoder.decodeInstruction(slice));
++    Common::ObjectPool<IR::Inst> pool;
++    IR::Block block(pool);
++    Profile profile{}; // Neither per-vertex fragment extension: Pascal.
++    profile.supported_spirv = 0x00010600;
++    profile.support_int64 = true;
++    profile.supports_fragment_shader_barycentric = mode == "khr";
++    profile.supports_amd_shader_explicit_vertex_parameter = mode == "amd";
++    Gcn::Translator translator(info, runtime, profile);
++    translator.Translate(&block, 0, IR::Condition::True, instructions);
++    translator.EmitPrologue(&block);
++    IR::IREmitter ir(block);
++    ir.SetAttribute(IR::Attribute::RenderTarget0,
++                    ir.GetVectorReg<IR::F32>(p0_only ? IR::VectorReg::V4 :
++                        static_cast<IR::VectorReg>(output_regs[0])), 0);
++    if (!p0_only) {
++        ir.SetAttribute(IR::Attribute::RenderTarget0,
++                        ir.GetVectorReg<IR::F32>(static_cast<IR::VectorReg>(output_regs[1])), 1);
++        // Center and centroid components share an input location; do not decorate it Centroid.
++        ir.SetAttribute(IR::Attribute::RenderTarget0, ir.GetAttribute(IR::Attribute::Param0, 0), 2);
++    }
++    ir.SetAttribute(IR::Attribute::RenderTarget0, mode == "escaped"
++                        ? ir.GetVectorReg<IR::F32>(IR::VectorReg::V11) : mode == "raw-centroid"
++                        ? ir.GetVectorReg<IR::F32>(IR::VectorReg::V2) : ir.Imm32(1.0f), 3);
++    ir.Epilogue();
++    IR::Program program(info);
++    program.blocks.push_back(&block);
++    program.post_order_blocks.push_back(&block);
++    program.syntax_list.push_back({.data = {.block = &block},
++                                   .type = IR::AbstractSyntaxNode::Type::Block});
++    program.syntax_list.push_back({.type = IR::AbstractSyntaxNode::Type::Return});
++    Optimization::SsaRewritePass(program);
++    Optimization::ConstantPropagationPass(program.post_order_blocks);
++    Optimization::DeadCodeEliminationPass(program);
++    for (auto& inst : block.Instructions()) {
++        if (mode == "commuted" && (inst.GetOpcode() == IR::Opcode::FPAdd32 ||
++                                   inst.GetOpcode() == IR::Opcode::FPMul32)) {
++            const auto a = inst.Arg(0), b = inst.Arg(1);
++            inst.SetArg(0, b); inst.SetArg(1, a);
++        }
++        if (mode == "fma" && inst.GetOpcode() == IR::Opcode::FPAdd32) {
++            auto* mul = inst.Arg(0).TryInst();
++            if (mul && mul->GetOpcode() == IR::Opcode::FPMul32) {
++                IR::IREmitter fused(block, IR::Block::InstructionList::s_iterator_to(inst));
++                inst.ReplaceUsesWith(fused.FPFma(IR::F32{mul->Arg(0)}, IR::F32{mul->Arg(1)},
++                                                IR::F32{inst.Arg(1)}));
++            }
++        }
++    }
++    if (mode != "amd" && mode != "khr") Optimization::LowerManualInterpolation(program, runtime);
++    Optimization::ConstantPropagationPass(program.post_order_blocks);
++    Optimization::DeadCodeEliminationPass(program);
++    Optimization::CollectShaderInfoPass(program, profile);
++    u32 centroid = 0;
++    for (const auto& inst : block.Instructions()) {
++        if (inst.GetOpcode() == IR::Opcode::GetAttribute &&
++            IR::IsParam(inst.Arg(0).Attribute())) {
++            const auto index = inst.Arg(2).U32();
++            if (index == IR::AttributeIndexCentroid) ++centroid;
++            if (index >= IR::AttributeIndexDeferredVertex) return 4;
++        }
++    }
++    const bool pascal = mode != "amd" && mode != "khr" && !p0_only;
++    if (centroid != (pascal ? 2u : 0u)) return 5;
++    if (info.fs_interpolation[0].primary != (p0_only ? (mode == "p0-center" ? Qualifier::Smooth : Qualifier::Flat) :
++                                           pascal ? Qualifier::Smooth : Qualifier::PerVertex)) return 6;
++    runtime.hw.fs.color_buffers[0].num_format = AmdGpu::NumberFormat::Float;
++    Backend::Bindings bindings{};
++    const auto spv = Backend::SPIRV::EmitSPIRV(profile, runtime, program, bindings);
++    const std::filesystem::path path = argc > 1 ? argv[1] : "pascal-interpolation.spv";
++    std::ofstream out(path, std::ios::binary);
++    out.write(reinterpret_cast<const char*>(spv.data()), spv.size()*sizeof(u32));
++    if (!out) return 7;
++    std::printf("PASS %s: %u centroid components, %zu SPIR-V words\n", mode.c_str(), centroid, spv.size());
++}
+-- 
+2.50.1.windows.1
+
