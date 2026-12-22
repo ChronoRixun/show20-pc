@@ -152,20 +152,22 @@ class StartupReplyTests(unittest.TestCase):
     def test_content_update_uses_an_empty_response(self):
         self.assertEqual(list(self.response("content_update.latest")), [])
 
-    def test_main_menu_panels_name_disc_images_with_no_action(self):
-        # The Home panels read gmm/Featured_Tile[0] and gmm/Tiles (main-menu-panels-re.md); every texture
-        # is a 1.00 disc image and destination 4 has no action in the compiled menu.
+    def test_main_menu_panels_keep_the_diamond_dynasty_route(self):
+        # The Home panels read gmm/Featured_Tile[0] and gmm/Tiles (main-menu-panels-re.md). The first right-hand
+        # row must be destination 0, the ordinary Diamond Dynasty entry, so Down, Right, Cross is unchanged
+        # (main-menu-destinations-re.md). Every picture is a 1.00 disc image.
         gmm = self.response("dynamic_tiles.view").find("gmm")
         self.assertIsNotNone(gmm)
         featured, tiles = gmm.findall("Featured_Tile"), gmm.findall("Tiles")
         self.assertEqual(len(featured), 1)
         self.assertGreaterEqual(len(tiles), 1)
-        self.assertTrue(featured[0].get("full_screen_texture", "").startswith("ANN_"))
-        for tile in tiles:
-            self.assertTrue(tile.get("half_screen_texture", "").startswith("ANN_"))
-            self.assertTrue(tile.get("quarter_screen_texture", "").startswith("ANN_"))
+        self.assertEqual(tiles[0].get("destination_index"), "0")
+        self.assertEqual([t.get("destination_index") for t in tiles[1:]], ["3"])
+        self.assertEqual(featured[0].get("destination_index"), "19")
         for row in (*featured, *tiles):
-            self.assertEqual(row.get("destination_index"), "4")
+            for key in ("full_screen_texture", "half_screen_texture", "quarter_screen_texture"):
+                if key in row.attrib:
+                    self.assertTrue(row.get(key).startswith("ANN_"))
 
     def test_universal_profile_has_local_identity_and_version(self):
         profile = self.response("universal_profile.update").find("universal_profile")
