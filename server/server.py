@@ -218,7 +218,7 @@ class LocalSession:
     def __init__(self, exchange, port, ping=10, log=print, *,
                  starting_stubs=DEFAULT_STUBS, starting_tickets=DEFAULT_TICKETS, rosters=None, profile=None,
                  uniform="boston", innings=None, cpu_difficulty=None, enabled=(), disabled=(), art_108=False,
-                 version="1.00"):
+                 version="1.00", ticket_file=None):
         self.exchange = exchange
         self.port = port
         self.ping = ping
@@ -250,12 +250,45 @@ class LocalSession:
         self.counter = itertools.count(1)
         self.valid_ticket = None
         self.expiry = None
+        # The sign-in ticket is made from its expiry time. Keeping that time in a file lets a restarted server
+        # accept the ticket the game already holds, so the game reconnects instead of showing a network error.
+        self.ticket_file = ticket_file
+        self.load_ticket()
+
+    def load_ticket(self):
+        if self.ticket_file is None:
+            return
+        try:
+            expiry = datetime.datetime.fromisoformat(json.loads(self.ticket_file.read_text(encoding="ascii"))["expiry"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return  # none yet, or unreadable: the next sign-in makes a new one
+        left = expiry - datetime.datetime.now(datetime.timezone.utc) if expiry.tzinfo is not None else None
+        if left is None or left <= datetime.timedelta(0) or left > datetime.timedelta(hours=25):
+            return  # no zone, expired, or further ahead than any ticket this server makes
+        self.expiry = expiry
+        self.valid_ticket = ticket(expiry.strftime("%Y-%m-%dT%H:%M:%S.00Z"))
+
+    def save_ticket(self):
+        if self.ticket_file is None:
+            return
+        part = self.ticket_file.with_name(self.ticket_file.name + ".part")
+        try:
+            part.write_text(json.dumps({"expiry": self.expiry.isoformat()}), encoding="ascii")
+            part.replace(self.ticket_file)
+        except OSError as error:
+            # Only reconnecting after a restart is lost; this sign-in works as before.
+            self.log(f"[show20] sign-in ticket not kept: {type(error).__name__}")
+            try:
+                part.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def issue_ticket(self):
         now = datetime.datetime.now(datetime.timezone.utc)
         if self.expiry is None or now + datetime.timedelta(minutes=1) > self.expiry:
-            self.expiry = now + datetime.timedelta(hours=24)
+            self.expiry = (now + datetime.timedelta(hours=24)).replace(microsecond=0)
             self.valid_ticket = ticket(self.expiry.strftime("%Y-%m-%dT%H:%M:%S.00Z"))
+            self.save_ticket()
         return self.valid_ticket
 
     def matches_ticket(self, body):
@@ -457,11 +490,11 @@ class LocalSession:
 
 
 async def serve(exchange, port, ping, *, rosters, profile, uniform="boston", innings=None, cpu_difficulty=None,
-                enabled=(), disabled=(), art_108=False, version="1.00"):
+                enabled=(), disabled=(), art_108=False, version="1.00", ticket_file=None):
     session = LocalSession(exchange, port, ping, lambda line: print(line, flush=True),
                            rosters=rosters, profile=profile, uniform=uniform, innings=innings,
                            cpu_difficulty=cpu_difficulty, enabled=enabled, disabled=disabled,
-                           art_108=art_108, version=version)
+                           art_108=art_108, version=version, ticket_file=ticket_file)
     server = await asyncio.start_server(session.handle, "127.0.0.1", port)
     async with server:
         if version == "1.08":
@@ -547,7 +580,8 @@ def main():
             asyncio.run(serve(KeyExchange(args.keys), args.port, args.ping,
                               rosters=rosters, profile=profile, uniform=args.uniform, innings=args.innings,
                               cpu_difficulty=args.cpu_difficulty, enabled=args.enable, disabled=args.disable,
-                              art_108=args.art_108, version=args.version))
+                              art_108=args.art_108, version=args.version,
+                              ticket_file=args.keys / "session-ticket.json"))
     except KeyboardInterrupt:
         pass
     except (OSError, ValueError) as error:
