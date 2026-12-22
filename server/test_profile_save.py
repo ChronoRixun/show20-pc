@@ -214,5 +214,52 @@ class ProfileSaveTests(unittest.TestCase):
         self.assertEqual(stubs_in(self.path), profile.data["wallet"]["stubs"])
 
 
+    def test_a_copy_put_back_while_a_change_waits_is_not_overwritten(self):
+        # Show 26's case (12-22): save 500; a held file makes the next change wait; the player puts back a
+        # copy with 9,000; the 5-second retry gives way to it; the next request's save must not write the
+        # server's old progress over it.
+        profile = make(self.path)
+        earn(profile, -500)  # 500 Stubs saved
+        held = self.path.open("rb")
+        try:
+            earn(profile, -300)  # 200 waits
+        finally:
+            held.close()
+        copy_back = json.loads(self.path.read_text(encoding="utf-8"))
+        copy_back["wallet"]["stubs"] = 9000
+        self.path.write_text(json.dumps(copy_back), encoding="utf-8")
+        progress_file.flush_all()
+        profile.sync()  # what the server does after each retry
+        state = copy.deepcopy(profile.data)
+        state["squad_name"] = "After the copy"
+        profile.save(state)
+        self.assertEqual(stubs_in(self.path), 9000)
+        self.assertEqual(profile.data["wallet"]["stubs"], 9000)
+
+    def test_a_refused_first_save_writes_nothing_later(self):
+        with mock.patch.object(progress_file, "_put", side_effect=full_disk):
+            with self.assertRaises(OSError):
+                make(self.path)  # the server stops here and never answers the game
+        self.assertFalse(self.path.exists())
+        self.assertEqual(list(self.folder.glob("player.unsaved*")), [])
+
+    def test_the_server_retry_follows_a_put_back_file(self):
+        import asyncio
+        import server
+        calls = []
+        profile = mock.Mock(sync=lambda: calls.append("sync"))
+        sleeps = iter([None, asyncio.CancelledError()])
+
+        async def one_round(_):
+            step = next(sleeps)
+            if step is not None:
+                raise step
+
+        with mock.patch.object(server.asyncio, "sleep", one_round), \
+                mock.patch.object(progress_file, "flush_all", side_effect=lambda *a, **k: calls.append("flush")):
+            with self.assertRaises(asyncio.CancelledError):
+                asyncio.run(server.retry_waiting_saves(profile))
+        self.assertEqual(calls, ["flush", "sync"])
+
 if __name__ == "__main__":
     unittest.main()

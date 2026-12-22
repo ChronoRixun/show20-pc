@@ -471,18 +471,21 @@ async def serve(exchange, port, ping, *, rosters, profile, uniform="boston", inn
             print("[show20] art=01.08", flush=True)
         print(f"[show20] modes={','.join(sorted(session.enabled)) or 'none'}", flush=True)
         print(f"[show20] listening on 127.0.0.1:{port}", flush=True)
-        retry = asyncio.create_task(retry_waiting_saves())
+        retry = asyncio.create_task(retry_waiting_saves(profile))
         try:
             await server.serve_forever()
         finally:
             retry.cancel()
 
 
-async def retry_waiting_saves(every=5):
-    """A change that could not go into the progress file yet is tried again every few seconds."""
+async def retry_waiting_saves(profile, every=5):
+    """A change that could not go into the progress file yet is tried again every few seconds. If the retry gave
+    way to a file put back from outside, the profile follows that file before the next request saves."""
     while True:
         await asyncio.sleep(every)
         progress_file.flush_all()
+        if profile is not None:
+            profile.sync()
 
 
 def main():

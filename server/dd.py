@@ -144,6 +144,22 @@ class LocalProfile:
         self.repair_converted_relievers(state)
         self.save(state)
 
+    def sync(self):
+        """Follow progress_file after it gave way to a file put back from outside (another program or the
+        player): from then on that file counts, so the next save must build on it, not on this copy.
+        Call it after every progress_file.flush_all() while the server runs."""
+        newer = progress_file.progress(self.path).read()
+        if not newer or newer == self.data:
+            return
+        try:
+            self.validate(newer, self.catalog)
+        except ValueError as error:
+            print(f"[show20] profile {self.path.name} was replaced from outside but does not fit this card "
+                  f"list ({error}); still serving the earlier progress", flush=True)
+            return
+        self.data = newer
+        print(f"[show20] profile {self.path.name} was replaced from outside; using that file from now on", flush=True)
+
     @staticmethod
     def validate(state, catalog=None):
         if not isinstance(state, dict) or state.get("schema") != 1:
