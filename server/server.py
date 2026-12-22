@@ -32,6 +32,7 @@ from protocol import (
 from rosters import prepare_rosters
 from shop import SHOP_ROUTES, PackShop
 from showdown_entry import SHOWDOWN_ROUTES, SHOWDOWN_WRITES, Showdown
+import progress_file
 
 
 DEFAULT_KEYS = Path(__file__).resolve().parent / "keys"
@@ -470,7 +471,18 @@ async def serve(exchange, port, ping, *, rosters, profile, uniform="boston", inn
             print("[show20] art=01.08", flush=True)
         print(f"[show20] modes={','.join(sorted(session.enabled)) or 'none'}", flush=True)
         print(f"[show20] listening on 127.0.0.1:{port}", flush=True)
-        await server.serve_forever()
+        retry = asyncio.create_task(retry_waiting_saves())
+        try:
+            await server.serve_forever()
+        finally:
+            retry.cancel()
+
+
+async def retry_waiting_saves(every=5):
+    """A change that could not go into the progress file yet is tried again every few seconds."""
+    while True:
+        await asyncio.sleep(every)
+        progress_file.flush_all()
 
 
 def main():
@@ -534,6 +546,9 @@ def main():
                 day, records = ratings
                 updated = merge_live_ratings(catalog, records)
                 print(f"[show20] updated Live cards={updated} records={len(records)} date={day}", flush=True)
+            # One server per progress file; messages about the file (recoveries, waiting changes) go to the log.
+            progress_file.log_to(lambda line: print(f"[show20] {line}", flush=True))
+            progress_file.hold(profile_path)
             profile = LocalProfile(profile_path,
                                    starting_stubs=args.starting_stubs, starting_tickets=args.starting_tickets,
                                    collection=args.collection, catalog=catalog, imported=imported)
@@ -544,13 +559,18 @@ def main():
             if args.roster_source:
                 rosters = prepare_rosters(args.roster_source, cache, version=args.version)
                 print(f"[show20] {len(rosters)} roster bundles ready in {cache}", flush=True)
-            asyncio.run(serve(KeyExchange(args.keys), args.port, args.ping,
-                              rosters=rosters, profile=profile, uniform=args.uniform, innings=args.innings,
-                              cpu_difficulty=args.cpu_difficulty, enabled=args.enable, disabled=args.disable,
-                              art_108=args.art_108, version=args.version))
+            try:
+                asyncio.run(serve(KeyExchange(args.keys), args.port, args.ping,
+                                  rosters=rosters, profile=profile, uniform=args.uniform, innings=args.innings,
+                                  cpu_difficulty=args.cpu_difficulty, enabled=args.enable, disabled=args.disable,
+                                  art_108=args.art_108, version=args.version))
+            finally:
+                # A change still waiting gets a last try; it is on the disk either way.
+                progress_file.flush_all(wait=3, last=True)
+                progress_file.let_go()
     except KeyboardInterrupt:
         pass
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, progress_file.StateUnreadable) as error:
         parser.exit(1, f"[show20] startup failed: {error}\n")
 
 

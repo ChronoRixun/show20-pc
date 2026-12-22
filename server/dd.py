@@ -4,10 +4,7 @@ import base64
 import copy
 import json
 import math
-import os
 import re
-import shutil
-import time
 import uuid
 import xml.etree.ElementTree as ET
 from collections import defaultdict
@@ -16,17 +13,12 @@ from dataclasses import dataclass
 from cards import DISC_ITEM_OFFSET, GROUP_SIZES, HANDS, PITCHER_RATINGS, POSITIONS, RATINGS, pack_ratings, pick_squad
 from collection_content import CLUB_REWARDS, DIVISIONS, LEAGUE_REWARDS, MLB_REWARD
 from moment_content import GRANDERSON_CARD
+import progress_file
 
 TEAM_ID = 10001
 NO_DH_GROUP_SIZES = dict(GROUP_SIZES, lineup=8, bench=5)
 DH_SQUAD_GROUP_SIZES = dict(GROUP_SIZES, bench=5)
 FIELD_POSITIONS = POSITIONS[1:9]
-# Another program (cloud sync, backup, an editor) can hold the profile open for a moment; Windows then
-# refuses to replace it. Saving retries for this long before it gives up and keeps the old state.
-SAVE_RETRY_SECONDS = 2.0
-# Earlier profile states kept next to it (player.json.bak1 is the newest). A damaged profile at start
-# falls back to the newest one that loads.
-PROFILE_BACKUPS = 3
 PROFILE_NAME = re.compile(r"[a-zA-Z0-9_-]{1,40}\Z")
 ATTRIBUTE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}\Z")
 UNIFORM_ATTRIBUTE = re.compile(r"uniform_[a-z0-9_]{1,55}\Z")
@@ -128,42 +120,6 @@ def load_catalog(path):
     return catalog
 
 
-def backup_path(path, number):
-    return path.with_name(f"{path.name}.bak{number}")
-
-
-def replace_when_free(source, target):
-    """Path.replace, retried while another program holds the target open (Windows: PermissionError)."""
-    deadline = time.monotonic() + SAVE_RETRY_SECONDS
-    delay = 0.05
-    while True:
-        try:
-            source.replace(target)
-            return
-        except PermissionError:
-            if time.monotonic() >= deadline:
-                raise
-            time.sleep(delay)
-            delay = min(delay * 2, 0.25)
-
-
-def write_durably(target, write):
-    """Write a new version of target: write(stream) fills a temporary file next to it, which is flushed to disk
-    and then swapped in. Until the swap the old target stays as it was; there is never a moment without it."""
-    part = target.with_name(f".{target.name}.{uuid.uuid4().hex}.part")
-    try:
-        with part.open("xb") as out:
-            write(out)
-            out.flush()
-            os.fsync(out.fileno())
-        replace_when_free(part, target)
-    finally:
-        try:
-            part.unlink(missing_ok=True)
-        except OSError:
-            pass  # A leftover temporary file is harmless; the swap already decided the outcome.
-
-
 class LocalProfile:
     def __init__(self, path, *, starting_stubs, starting_tickets, collection, catalog, imported=None):
         self.path = path
@@ -172,11 +128,14 @@ class LocalProfile:
         self.imported = imported or {}
         self.collection = collection
         self.data = None
-        if path.exists():
-            self.data = self.load_or_recover(path, catalog)
+        # The shared progress file (progress_file.py): a damaged or missing player.json comes back from its
+        # copies, and a change that could not go into player.json waits in player.unsaved.json. {} = first run.
+        saved = progress_file.progress(path).read()
+        if saved:
+            self.validate(saved, catalog)
+            self.data = saved
             state = copy.deepcopy(self.data)
         else:
-            self.set_aside_old_backups()
             state = {
                 "schema": 1, "team": None, "wallet": {"stubs": starting_stubs, "tickets": starting_tickets},
                 "inventory": {}, "squad_name": "Squad 1",
@@ -184,52 +143,6 @@ class LocalProfile:
         self.grant_cards(state)
         self.repair_converted_relievers(state)
         self.save(state)
-
-    @classmethod
-    def load_or_recover(cls, path, catalog):
-        """The saved state. If the file cannot be read as JSON at all (empty or cut short, for example after a
-        power loss), the newest backup that loads, copied back in its place. A file that reads but fails
-        validation is not replaced: the cause may be a changed card catalogue, and an older backup would
-        silently drop progress."""
-        def read(source):
-            state = json.loads(source.read_text(encoding="utf-8"))
-            cls.validate(state, catalog)
-            return state
-        try:
-            return read(path)
-        except (json.JSONDecodeError, UnicodeDecodeError) as damage:
-            for number in range(1, PROFILE_BACKUPS + 1):
-                backup = backup_path(path, number)
-                try:
-                    state = read(backup)
-                except (OSError, ValueError, RecursionError, UnicodeDecodeError):
-                    continue
-                kept = path.with_name(f"{path.name}.damaged-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}")
-                try:
-                    shutil.copyfile(path, kept)
-                except OSError as error:
-                    kept = None
-                    print(f"[show20] profile {path.name}: could not keep a copy of the damaged file "
-                          f"({type(error).__name__})", flush=True)
-                # The damaged file stays in place until the restored copy replaces it in one step: if this
-                # fails or the server is stopped, the next start finds it damaged and tries again.
-                restored = backup.read_bytes()
-                write_durably(path, lambda out: out.write(restored))
-                print(f"[show20] profile {path.name} could not be read ({type(damage).__name__}); restored from "
-                      f"{backup.name}" + (f", damaged file kept as {kept.name}" if kept else ""), flush=True)
-                return state
-            raise
-
-    def set_aside_old_backups(self):
-        """A new profile starts while backups of an earlier one exist (its player.json was deleted, as a reset
-        does). Rename them so a later recovery can never bring the earlier progress back by surprise."""
-        stamp = f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
-        for number in range(1, PROFILE_BACKUPS + 1):
-            backup = backup_path(self.path, number)
-            if backup.exists():
-                aside = self.path.with_name(f"{self.path.name}.before-reset-{stamp}-bak{number}")
-                backup.replace(aside)
-                print(f"[show20] profile {self.path.name} is new; earlier backup kept as {aside.name}", flush=True)
 
     @staticmethod
     def validate(state, catalog=None):
@@ -333,42 +246,21 @@ class LocalProfile:
     def save(self, state):
         if state == self.data:
             return
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        text = json.dumps(state, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False) + "\n"
-        if self.path.exists():
-            self.rotate_backups()
-        write_durably(self.path, lambda out: out.write(text.encode("utf-8")))
+        # A change that is on the disk (in player.json, or waiting in player.unsaved.json for the next save or
+        # start) counts as saved. If it is only in memory (a full disk), take it back and refuse the request,
+        # so that nothing the game heard as failed is charged later.
+        progress = progress_file.progress(self.path)
+        if not progress.write(state):
+            if progress.kept():
+                # Another program changed player.json meanwhile: its version stays and is what this server
+                # uses from now on; this change is refused.
+                newer = progress.read()
+                self.validate(newer, self.catalog)
+                self.data = newer
+            elif self.data is not None:
+                progress.take_back(self.data)
+            raise OSError("The local profile could not be saved.")
         self.data = state
-
-    def rotate_backups(self):
-        """Shift player.json.bak1..N one step and copy the current file to bak1. A failure only loses a backup.
-        Nothing moves when bak1 already holds the current file (an earlier save that could not replace it)."""
-        part = None
-        try:
-            newest = backup_path(self.path, 1)
-            current = self.path.read_bytes()
-            if newest.exists() and newest.read_bytes() == current:
-                return
-            # The new bak1 is complete on disk before any older backup moves, so an interruption never
-            # leaves fewer good backups than before (apart from the oldest, which is meant to go).
-            part = self.path.with_name(f".{newest.name}.{uuid.uuid4().hex}.part")
-            with part.open("xb") as out:
-                out.write(current)
-                out.flush()
-                os.fsync(out.fileno())
-            for number in range(PROFILE_BACKUPS, 1, -1):
-                newer = backup_path(self.path, number - 1)
-                if newer.exists():
-                    newer.replace(backup_path(self.path, number))
-            part.replace(newest)
-        except OSError as error:
-            print(f"[show20] profile backup skipped: {type(error).__name__}", flush=True)
-        finally:
-            if part is not None:
-                try:
-                    part.unlink(missing_ok=True)
-                except OSError:
-                    pass
 
     @property
     def wallet(self):

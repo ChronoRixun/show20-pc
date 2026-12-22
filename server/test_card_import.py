@@ -1028,6 +1028,7 @@ class UserSettingsTests(unittest.TestCase):
     def test_player_profile_update_is_answered(self):
         path = ROOT / f".settings-test-{uuid.uuid4().hex}.json"
         self.addCleanup(path.unlink, missing_ok=True)
+        self.addCleanup(remove_copies_of, path)
         profile = LocalProfile(path, starting_stubs=1000, starting_tickets=0, collection="all", catalog=catalogue())
         for session in (LocalSession(None, 10200, log=lambda _: None),
                         LocalSession(None, 10200, profile=profile, log=lambda _: None)):
