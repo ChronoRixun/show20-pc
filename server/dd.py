@@ -147,6 +147,23 @@ def replace_when_free(source, target):
             delay = min(delay * 2, 0.25)
 
 
+def write_durably(target, write):
+    """Write a new version of target: write(stream) fills a temporary file next to it, which is flushed to disk
+    and then swapped in. Until the swap the old target stays as it was; there is never a moment without it."""
+    part = target.with_name(f".{target.name}.{uuid.uuid4().hex}.part")
+    try:
+        with part.open("xb") as out:
+            write(out)
+            out.flush()
+            os.fsync(out.fileno())
+        replace_when_free(part, target)
+    finally:
+        try:
+            part.unlink(missing_ok=True)
+        except OSError:
+            pass  # A leftover temporary file is harmless; the swap already decided the outcome.
+
+
 class LocalProfile:
     def __init__(self, path, *, starting_stubs, starting_tickets, collection, catalog, imported=None):
         self.path = path
@@ -159,6 +176,7 @@ class LocalProfile:
             self.data = self.load_or_recover(path, catalog)
             state = copy.deepcopy(self.data)
         else:
+            self.set_aside_old_backups()
             state = {
                 "schema": 1, "team": None, "wallet": {"stubs": starting_stubs, "tickets": starting_tickets},
                 "inventory": {}, "squad_name": "Squad 1",
@@ -187,12 +205,31 @@ class LocalProfile:
                 except (OSError, ValueError, RecursionError, UnicodeDecodeError):
                     continue
                 kept = path.with_name(f"{path.name}.damaged-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}")
-                path.replace(kept)
-                shutil.copyfile(backup, path)
+                try:
+                    shutil.copyfile(path, kept)
+                except OSError as error:
+                    kept = None
+                    print(f"[show20] profile {path.name}: could not keep a copy of the damaged file "
+                          f"({type(error).__name__})", flush=True)
+                # The damaged file stays in place until the restored copy replaces it in one step: if this
+                # fails or the server is stopped, the next start finds it damaged and tries again.
+                restored = backup.read_bytes()
+                write_durably(path, lambda out: out.write(restored))
                 print(f"[show20] profile {path.name} could not be read ({type(damage).__name__}); restored from "
-                      f"{backup.name}, damaged file kept as {kept.name}", flush=True)
+                      f"{backup.name}" + (f", damaged file kept as {kept.name}" if kept else ""), flush=True)
                 return state
             raise
+
+    def set_aside_old_backups(self):
+        """A new profile starts while backups of an earlier one exist (its player.json was deleted, as a reset
+        does). Rename them so a later recovery can never bring the earlier progress back by surprise."""
+        stamp = f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
+        for number in range(1, PROFILE_BACKUPS + 1):
+            backup = backup_path(self.path, number)
+            if backup.exists():
+                aside = self.path.with_name(f"{self.path.name}.before-reset-{stamp}-bak{number}")
+                backup.replace(aside)
+                print(f"[show20] profile {self.path.name} is new; earlier backup kept as {aside.name}", flush=True)
 
     @staticmethod
     def validate(state, catalog=None):
@@ -297,34 +334,41 @@ class LocalProfile:
         if state == self.data:
             return
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        part = self.path.with_name(f".{self.path.name}.{uuid.uuid4().hex}.part")
-        try:
-            with part.open("x", encoding="utf-8", newline="\n") as out:
-                json.dump(state, out, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False)
-                out.write("\n")
-                out.flush()
-                os.fsync(out.fileno())
-            if self.path.exists():
-                self.rotate_backups()
-            replace_when_free(part, self.path)
-        finally:
-            part.unlink(missing_ok=True)
+        text = json.dumps(state, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False) + "\n"
+        if self.path.exists():
+            self.rotate_backups()
+        write_durably(self.path, lambda out: out.write(text.encode("utf-8")))
         self.data = state
 
     def rotate_backups(self):
         """Shift player.json.bak1..N one step and copy the current file to bak1. A failure only loses a backup.
         Nothing moves when bak1 already holds the current file (an earlier save that could not replace it)."""
+        part = None
         try:
             newest = backup_path(self.path, 1)
-            if newest.exists() and newest.read_bytes() == self.path.read_bytes():
+            current = self.path.read_bytes()
+            if newest.exists() and newest.read_bytes() == current:
                 return
+            # The new bak1 is complete on disk before any older backup moves, so an interruption never
+            # leaves fewer good backups than before (apart from the oldest, which is meant to go).
+            part = self.path.with_name(f".{newest.name}.{uuid.uuid4().hex}.part")
+            with part.open("xb") as out:
+                out.write(current)
+                out.flush()
+                os.fsync(out.fileno())
             for number in range(PROFILE_BACKUPS, 1, -1):
                 newer = backup_path(self.path, number - 1)
                 if newer.exists():
                     newer.replace(backup_path(self.path, number))
-            shutil.copyfile(self.path, backup_path(self.path, 1))
+            part.replace(newest)
         except OSError as error:
             print(f"[show20] profile backup skipped: {type(error).__name__}", flush=True)
+        finally:
+            if part is not None:
+                try:
+                    part.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     @property
     def wallet(self):

@@ -30,14 +30,15 @@ def earn(profile, amount):
 
 def remove_profile_copies(folder):
     """Backups and kept damaged files a test profile leaves next to player.json (nothing else)."""
-    for copy_path in list(folder.glob("*.bak[0-9]")) + list(folder.glob("*.damaged-*")):
+    for copy_path in [*folder.glob("*.bak[0-9]"), *folder.glob("*.damaged-*"), *folder.glob("*.before-reset-*")]:
         copy_path.unlink()
 
 
 
 def remove_copies_of(path):
     """The backups and kept damaged files of one profile file, for tests that keep it outside a test folder."""
-    for copy_path in list(path.parent.glob(f"{path.name}.bak[0-9]")) + list(path.parent.glob(f"{path.name}.damaged-*")):
+    for copy_path in [*path.parent.glob(f"{path.name}.bak[0-9]"), *path.parent.glob(f"{path.name}.damaged-*"),
+                      *path.parent.glob(f"{path.name}.before-reset-*")]:
         copy_path.unlink()
 
 class ProfileSaveTests(unittest.TestCase):
@@ -57,7 +58,7 @@ class ProfileSaveTests(unittest.TestCase):
     def test_a_file_held_too_long_keeps_the_old_state(self):
         profile = make(self.path)
         with mock.patch.object(dd, "SAVE_RETRY_SECONDS", 0.2), \
-                mock.patch.object(Path, "replace", side_effect=PermissionError(13, "denied")):
+                mock.patch.object(dd, "replace_when_free", side_effect=PermissionError(13, "denied")):
             with self.assertRaises(PermissionError):
                 earn(profile, 500)
         self.assertEqual(stubs_in(self.path), 1000)
@@ -135,6 +136,67 @@ class ProfileSaveTests(unittest.TestCase):
             make(self.path)
         self.assertEqual(self.path.read_bytes(), before)
         self.assertEqual(list(self.folder.glob("player.json.damaged-*")), [])
+
+    def test_a_failed_restore_leaves_the_damaged_file_for_the_next_start(self):
+        profile = make(self.path)
+        earn(profile, 100)
+        earn(profile, 100)
+        self.path.write_bytes(b"")
+        with mock.patch.object(dd, "write_durably", side_effect=OSError(28, "disk full")):
+            with self.assertRaises(OSError):
+                make(self.path)
+        self.assertEqual(self.path.read_bytes(), b"")
+        self.assertEqual(make(self.path).data["wallet"]["stubs"], 1100)
+
+    def test_an_interrupted_rotation_keeps_the_newer_backups(self):
+        profile = make(self.path)
+        for _ in range(4):
+            earn(profile, 100)
+        real_replace, calls = Path.replace, []
+
+        def stop_on_second_move(self_path, target):
+            calls.append(self_path.name)
+            if len(calls) == 2:
+                raise OSError(5, "stopped")
+            return real_replace(self_path, target)
+
+        with mock.patch.object(Path, "replace", autospec=True, side_effect=stop_on_second_move):
+            earn(profile, 100)
+        self.assertEqual(stubs_in(self.path), 1500)
+        kept = sorted(stubs_in(b) for b in self.folder.glob("player.json.bak[0-9]"))
+        self.assertIn(1300, kept)
+        self.assertIn(1200, kept)
+
+    def test_a_cleanup_error_after_saving_still_counts_as_saved(self):
+        profile = make(self.path)
+        with mock.patch.object(Path, "unlink", side_effect=OSError(5, "denied")):
+            earn(profile, 100)
+        self.assertEqual(stubs_in(self.path), 1100)
+        self.assertEqual(profile.data["wallet"]["stubs"], 1100)
+
+    def test_a_reset_never_brings_back_the_earlier_progress(self):
+        profile = make(self.path)
+        for _ in range(3):
+            earn(profile, 1000)
+        self.path.unlink()
+        fresh = make(self.path)
+        self.assertEqual(fresh.data["wallet"]["stubs"], 1000)
+        self.assertEqual(list(self.folder.glob("player.json.bak[0-9]")), [])
+        self.assertEqual(len(list(self.folder.glob("player.json.before-reset-*"))), 3)
+        self.path.write_bytes(b"")
+        with self.assertRaises(ValueError):
+            make(self.path)
+
+    def test_three_damaged_backups_stop_with_the_original_error(self):
+        profile = make(self.path)
+        for _ in range(3):
+            earn(profile, 100)
+        self.path.write_bytes(b"{")
+        for backup in self.folder.glob("player.json.bak[0-9]"):
+            backup.write_bytes(b"")
+        with self.assertRaises(ValueError):
+            make(self.path)
+        self.assertEqual(self.path.read_bytes(), b"{")
 
     def test_a_new_profile_needs_no_backup(self):
         make(self.path)
