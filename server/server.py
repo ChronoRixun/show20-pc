@@ -133,7 +133,12 @@ STARTUP_RESPONSES = {
     # dd_Events reads the over and rewards children before testing has_event.
     "arena_events.view": '<response><events has_event="0"><over over="0"/><rewards/></events></response>',
     # 0x838f70 stores the response as DYNAMIC_PANELS. An empty tree gives no panels.
-    "dynamic_tiles.view": "<response/>",
+    # The main menu's Home panels (reports/show20/dd-server/main-menu-panels-re.md): one large featured picture
+    # and a list of tiles, each a half-size picture plus a strip. All three images are on the 1.00 disc.
+    # destination_index 4 is a selection with no action in the compiled menu (not yet seen in the game).
+    "dynamic_tiles.view": ('<response><gmm><Featured_Tile full_screen_texture="ANN_RTTS" destination_index="4"/>'
+                           '<Tiles half_screen_texture="ANN_CONQUEST_INTRO" quarter_screen_texture="ANN_CONQUEST_INTRO_SM"'
+                           ' destination_index="4"/></gmm></response>'),
     # 0x7db480 and 0x7db580 iterate the games and images containers.
     "live_games.tickers": "<response><games/></response>",
     # 0x806e30 completes its refresh even when games has no game rows.

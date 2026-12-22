@@ -149,10 +149,23 @@ class StartupReplyTests(unittest.TestCase):
         self.assertIsNotNone(friends)
         self.assertEqual(list(friends), [])
 
-    def test_tiles_and_content_use_empty_responses(self):
-        for name in ("dynamic_tiles.view", "content_update.latest"):
-            with self.subTest(name=name):
-                self.assertEqual(list(self.response(name)), [])
+    def test_content_update_uses_an_empty_response(self):
+        self.assertEqual(list(self.response("content_update.latest")), [])
+
+    def test_main_menu_panels_name_disc_images_with_no_action(self):
+        # The Home panels read gmm/Featured_Tile[0] and gmm/Tiles (main-menu-panels-re.md); every texture
+        # is a 1.00 disc image and destination 4 has no action in the compiled menu.
+        gmm = self.response("dynamic_tiles.view").find("gmm")
+        self.assertIsNotNone(gmm)
+        featured, tiles = gmm.findall("Featured_Tile"), gmm.findall("Tiles")
+        self.assertEqual(len(featured), 1)
+        self.assertGreaterEqual(len(tiles), 1)
+        self.assertTrue(featured[0].get("full_screen_texture", "").startswith("ANN_"))
+        for tile in tiles:
+            self.assertTrue(tile.get("half_screen_texture", "").startswith("ANN_"))
+            self.assertTrue(tile.get("quarter_screen_texture", "").startswith("ANN_"))
+        for row in (*featured, *tiles):
+            self.assertEqual(row.get("destination_index"), "4")
 
     def test_universal_profile_has_local_identity_and_version(self):
         profile = self.response("universal_profile.update").find("universal_profile")
