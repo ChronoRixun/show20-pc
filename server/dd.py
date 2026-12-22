@@ -312,8 +312,12 @@ class LocalProfile:
         self.data = state
 
     def rotate_backups(self):
-        """Shift player.json.bak1..N one step and copy the current file to bak1. A failure only loses a backup."""
+        """Shift player.json.bak1..N one step and copy the current file to bak1. A failure only loses a backup.
+        Nothing moves when bak1 already holds the current file (an earlier save that could not replace it)."""
         try:
+            newest = backup_path(self.path, 1)
+            if newest.exists() and newest.read_bytes() == self.path.read_bytes():
+                return
             for number in range(PROFILE_BACKUPS, 1, -1):
                 newer = backup_path(self.path, number - 1)
                 if newer.exists():

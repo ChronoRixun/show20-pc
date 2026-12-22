@@ -83,6 +83,17 @@ class ProfileSaveTests(unittest.TestCase):
         backups = [self.folder / f"player.json.bak{n}" for n in range(1, dd.PROFILE_BACKUPS + 1)]
         self.assertEqual([stubs_in(b) for b in backups], [1300, 1200, 1100][:dd.PROFILE_BACKUPS])
 
+    def test_failed_saves_do_not_push_out_older_backups(self):
+        profile = make(self.path)
+        earn(profile, 100)
+        earn(profile, 100)
+        with mock.patch.object(dd, "replace_when_free", side_effect=PermissionError(13, "denied")):
+            for _ in range(3):
+                with self.assertRaises(PermissionError):
+                    earn(profile, 100)
+        backups = [stubs_in(self.folder / f"player.json.bak{n}") for n in range(1, 4)]
+        self.assertEqual(backups, [1200, 1100, 1000])
+
     def test_a_damaged_profile_falls_back_to_the_newest_good_backup(self):
         profile = make(self.path)
         earn(profile, 100)
