@@ -12,6 +12,7 @@ from protocol import ACCOUNT_ID
 from shop import OFFER_BASE, grant_pack, instance_id
 from server import LocalSession
 from test_cpu import catalogue, game_data
+from test_profile_save import remove_profile_copies
 
 
 
@@ -28,6 +29,7 @@ class PackShopTests(unittest.TestCase):
         self.folder.mkdir()
         self.path = self.folder / "player.json"
         self.addCleanup(self.folder.rmdir)
+        self.addCleanup(remove_profile_copies, self.folder)
         self.addCleanup(self.path.unlink, missing_ok=True)
         self.catalog = catalogue()
         for index, (attrs, _) in enumerate(self.catalog.values()):

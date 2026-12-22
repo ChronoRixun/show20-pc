@@ -9,6 +9,7 @@ from unittest.mock import patch
 from dd import LocalProfile
 from server import LocalSession, parse_enabled
 from test_cpu import catalogue
+from test_profile_save import remove_profile_copies
 
 
 class ExchangeTests(unittest.TestCase):
@@ -16,6 +17,7 @@ class ExchangeTests(unittest.TestCase):
         self.folder = Path(__file__).resolve().parent / f".exchange-test-{uuid.uuid4().hex}"
         self.folder.mkdir()
         self.addCleanup(self.folder.rmdir)
+        self.addCleanup(remove_profile_copies, self.folder)
         self.log = []
         self.catalog = catalogue()
         for index, (card, _) in enumerate(self.catalog.values()):

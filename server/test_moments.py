@@ -10,6 +10,7 @@ from dd import DDRequestError, LocalProfile, load_catalog
 from moment_content import TOPPS_GROUP, TOPPS_SET
 from server import LocalSession
 from test_cpu import catalogue
+from test_profile_save import remove_profile_copies
 
 
 GROUP, SET, OPENER, HOME_RUN = 61000, 61010, 61011, 61012
@@ -38,6 +39,7 @@ class MomentTests(unittest.TestCase):
         self.folder.mkdir()
         self.path = self.folder / "player.json"
         self.addCleanup(self.folder.rmdir)
+        self.addCleanup(remove_profile_copies, self.folder)
         self.addCleanup(self.path.unlink, missing_ok=True)
         self.catalog = catalogue()
         self.logs = []

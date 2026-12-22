@@ -8,6 +8,7 @@ from dd import LocalProfile
 from pack_types import BY_KEY, PACK_ART_108
 from server import LocalSession
 from test_cpu import catalogue
+from test_profile_save import remove_profile_copies
 
 
 class ArtOverlayResponses(unittest.TestCase):
@@ -16,6 +17,7 @@ class ArtOverlayResponses(unittest.TestCase):
         folder.mkdir()
         self.path = folder / "fixture.json"
         self.addCleanup(folder.rmdir)
+        self.addCleanup(remove_profile_copies, folder)
         self.addCleanup(self.path.unlink, missing_ok=True)
         self.cards = catalogue()
         for index, (card, _) in enumerate(self.cards.values()):

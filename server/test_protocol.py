@@ -25,6 +25,7 @@ from unittest.mock import patch
 from server import DEFAULT_KEYS, KeyExchange, LocalSession, content_type, generate_keys, reply_xml
 from test_cpu import catalogue
 from test_moments import score_payload
+from test_profile_save import remove_profile_copies
 
 
 def test_keys():
@@ -267,6 +268,7 @@ class LocalSessionTests(unittest.IsolatedAsyncioTestCase):
         folder = Path(__file__).resolve().parent / f".protocol-test-{uuid.uuid4().hex}"
         folder.mkdir()
         self.addCleanup(folder.rmdir)
+        self.addCleanup(remove_profile_copies, folder)
         path = folder / "fixture.json"
         self.addCleanup(path.unlink, missing_ok=True)
         profile = LocalProfile(path, starting_stubs=1000, starting_tickets=0, collection="fresh", catalog=catalogue())

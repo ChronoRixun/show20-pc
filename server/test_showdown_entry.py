@@ -9,6 +9,7 @@ from dd import DDRequestError, LocalProfile
 from protocol import ACCOUNT_ID
 from server import LocalSession, parse_enabled
 from test_cpu import catalogue
+from test_profile_save import remove_profile_copies
 
 
 class ShowdownEntryTests(unittest.TestCase):
@@ -17,6 +18,7 @@ class ShowdownEntryTests(unittest.TestCase):
         self.folder.mkdir()
         self.path = self.folder / "fixture.json"
         self.addCleanup(self.folder.rmdir)
+        self.addCleanup(remove_profile_copies, self.folder)
         self.addCleanup(self.path.unlink, missing_ok=True)
         self.catalog = catalogue()
         player = next(iter(self.catalog.values()))[0]

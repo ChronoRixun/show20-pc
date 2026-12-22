@@ -13,6 +13,7 @@ from dd import DDRequestError, LocalProfile, TEAM_ID
 from protocol import ACCOUNT_ID
 from server import LocalSession, envelope, main
 from test_cpu import catalogue, game_data
+from test_profile_save import remove_profile_copies
 
 
 ROOT = Path(__file__).resolve().parent
@@ -113,6 +114,7 @@ class DisabledModeResponses(unittest.TestCase):
                     actual = exercise(path, **options)
                 finally:
                     path.unlink(missing_ok=True)
+                    remove_profile_copies(folder)
                     folder.rmdir()
                 self.assertEqual(actual.keys(), expected.keys())
                 for name, before in expected.items():

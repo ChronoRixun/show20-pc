@@ -12,6 +12,7 @@ from cpu import STUBS_PER_GAME, XP_PER_GAME, decode_result
 from dd import DDRequestError, TEAM_ID, LocalProfile, lineup_element
 from protocol import ACCOUNT_ID, string
 from server import LocalSession
+from test_profile_save import remove_profile_copies
 
 
 def game_data(game_uuid, *, outcome="FINISHED", complete=1, local=ACCOUNT_ID, club=1, runs=4, ai=1, innings=9,
@@ -66,6 +67,7 @@ class CpuGameTests(unittest.TestCase):
         self.folder.mkdir()
         self.path = self.folder / "player.json"
         self.addCleanup(self.folder.rmdir)
+        self.addCleanup(remove_profile_copies, self.folder)
         self.addCleanup(self.path.unlink, missing_ok=True)
         self.log = []
         self.catalog = catalogue()

@@ -19,6 +19,7 @@ import server as show20_server
 from cards import DISC_ITEM_OFFSET, PITCHER_RATINGS, RATINGS, pack_ratings
 from dd import SERIES_ART, SERIES_ART_108, LocalProfile, collections
 from pack_types import BY_KEY
+from test_profile_save import remove_copies_of
 from server import LocalSession, envelope
 from shop import PackShop
 from test_cpu import catalogue
@@ -916,6 +917,7 @@ class MergeTests(unittest.TestCase):
         self.records = stand_in_records()
         self.path = ROOT / f".merge-test-{uuid.uuid4().hex}.json"
         self.addCleanup(self.path.unlink, missing_ok=True)
+        self.addCleanup(remove_copies_of, self.path)
 
     def test_stand_in_clones_the_disc_card_and_overlays_the_archive(self):
         base = dict(self.catalog[str(DISC_ITEM_OFFSET + 901)][0])

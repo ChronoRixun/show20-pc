@@ -9,6 +9,7 @@ from dd import DDRequestError, LocalProfile, TEAM_ID
 from server import LocalSession
 from shop import INSTANCE_BASE, OFFER_BASE
 from test_cpu import catalogue, game_data
+from test_profile_save import remove_profile_copies
 
 
 class ConquestTests(unittest.TestCase):
@@ -17,6 +18,7 @@ class ConquestTests(unittest.TestCase):
         self.folder.mkdir()
         self.path = self.folder / "fixture.json"
         self.addCleanup(self.folder.rmdir)
+        self.addCleanup(remove_profile_copies, self.folder)
         self.addCleanup(self.path.unlink, missing_ok=True)
         self.log = []
         self.catalog = catalogue()

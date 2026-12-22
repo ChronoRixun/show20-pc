@@ -13,6 +13,7 @@ from moment_content import GRANDERSON_CARD, GRANDERSON_PROGRAM, GRANDERSON_SET
 from progression import REPEAT_START, REPEAT_STEP, XP_LADDER
 from server import LocalSession
 from test_cpu import catalogue, game_data
+from test_profile_save import remove_profile_copies
 
 
 
@@ -29,6 +30,7 @@ class ProgressionTests(unittest.TestCase):
         self.folder.mkdir()
         self.path = self.folder / "player.json"
         self.addCleanup(self.folder.rmdir)
+        self.addCleanup(remove_profile_copies, self.folder)
         self.addCleanup(self.path.unlink, missing_ok=True)
         self.catalog = catalogue()
         for item, name in (("1003011", "Jackie Robinson"), ("1001085", "Adam Dunn"), ("486221200", "Roy Oswalt")):

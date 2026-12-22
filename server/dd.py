@@ -4,7 +4,10 @@ import base64
 import copy
 import json
 import math
+import os
 import re
+import shutil
+import time
 import uuid
 import xml.etree.ElementTree as ET
 from collections import defaultdict
@@ -18,6 +21,12 @@ TEAM_ID = 10001
 NO_DH_GROUP_SIZES = dict(GROUP_SIZES, lineup=8, bench=5)
 DH_SQUAD_GROUP_SIZES = dict(GROUP_SIZES, bench=5)
 FIELD_POSITIONS = POSITIONS[1:9]
+# Another program (cloud sync, backup, an editor) can hold the profile open for a moment; Windows then
+# refuses to replace it. Saving retries for this long before it gives up and keeps the old state.
+SAVE_RETRY_SECONDS = 2.0
+# Earlier profile states kept next to it (player.json.bak1 is the newest). A damaged profile at start
+# falls back to the newest one that loads.
+PROFILE_BACKUPS = 3
 PROFILE_NAME = re.compile(r"[a-zA-Z0-9_-]{1,40}\Z")
 ATTRIBUTE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}\Z")
 UNIFORM_ATTRIBUTE = re.compile(r"uniform_[a-z0-9_]{1,55}\Z")
@@ -119,6 +128,25 @@ def load_catalog(path):
     return catalog
 
 
+def backup_path(path, number):
+    return path.with_name(f"{path.name}.bak{number}")
+
+
+def replace_when_free(source, target):
+    """Path.replace, retried while another program holds the target open (Windows: PermissionError)."""
+    deadline = time.monotonic() + SAVE_RETRY_SECONDS
+    delay = 0.05
+    while True:
+        try:
+            source.replace(target)
+            return
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(delay)
+            delay = min(delay * 2, 0.25)
+
+
 class LocalProfile:
     def __init__(self, path, *, starting_stubs, starting_tickets, collection, catalog, imported=None):
         self.path = path
@@ -128,8 +156,7 @@ class LocalProfile:
         self.collection = collection
         self.data = None
         if path.exists():
-            self.data = json.loads(path.read_text(encoding="utf-8"))
-            self.validate(self.data, catalog)
+            self.data = self.load_or_recover(path, catalog)
             state = copy.deepcopy(self.data)
         else:
             state = {
@@ -139,6 +166,33 @@ class LocalProfile:
         self.grant_cards(state)
         self.repair_converted_relievers(state)
         self.save(state)
+
+    @classmethod
+    def load_or_recover(cls, path, catalog):
+        """The saved state. If the file cannot be read as JSON at all (empty or cut short, for example after a
+        power loss), the newest backup that loads, copied back in its place. A file that reads but fails
+        validation is not replaced: the cause may be a changed card catalogue, and an older backup would
+        silently drop progress."""
+        def read(source):
+            state = json.loads(source.read_text(encoding="utf-8"))
+            cls.validate(state, catalog)
+            return state
+        try:
+            return read(path)
+        except (json.JSONDecodeError, UnicodeDecodeError) as damage:
+            for number in range(1, PROFILE_BACKUPS + 1):
+                backup = backup_path(path, number)
+                try:
+                    state = read(backup)
+                except (OSError, ValueError, RecursionError, UnicodeDecodeError):
+                    continue
+                kept = path.with_name(f"{path.name}.damaged-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}")
+                path.replace(kept)
+                shutil.copyfile(backup, path)
+                print(f"[show20] profile {path.name} could not be read ({type(damage).__name__}); restored from "
+                      f"{backup.name}, damaged file kept as {kept.name}", flush=True)
+                return state
+            raise
 
     @staticmethod
     def validate(state, catalog=None):
@@ -248,10 +302,25 @@ class LocalProfile:
             with part.open("x", encoding="utf-8", newline="\n") as out:
                 json.dump(state, out, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False)
                 out.write("\n")
-            part.replace(self.path)
+                out.flush()
+                os.fsync(out.fileno())
+            if self.path.exists():
+                self.rotate_backups()
+            replace_when_free(part, self.path)
         finally:
             part.unlink(missing_ok=True)
         self.data = state
+
+    def rotate_backups(self):
+        """Shift player.json.bak1..N one step and copy the current file to bak1. A failure only loses a backup."""
+        try:
+            for number in range(PROFILE_BACKUPS, 1, -1):
+                newer = backup_path(self.path, number - 1)
+                if newer.exists():
+                    newer.replace(backup_path(self.path, number))
+            shutil.copyfile(self.path, backup_path(self.path, 1))
+        except OSError as error:
+            print(f"[show20] profile backup skipped: {type(error).__name__}", flush=True)
 
     @property
     def wallet(self):

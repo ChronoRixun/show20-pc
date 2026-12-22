@@ -8,6 +8,7 @@ from unittest.mock import patch
 from cards import GROUP_SIZES
 from dd import DDRequestError, LocalProfile, load_catalog
 from server import LocalSession
+from test_profile_save import remove_profile_copies
 
 
 
@@ -23,6 +24,7 @@ class DDEntryTests(unittest.TestCase):
         self.folder = Path(__file__).resolve().parent / f".dd-test-{uuid.uuid4().hex}"
         self.folder.mkdir()
         self.addCleanup(self.folder.rmdir)
+        self.addCleanup(remove_profile_copies, self.folder)
         self.addCleanup(self.remove_fixture_files)
 
     def remove_fixture_files(self):
