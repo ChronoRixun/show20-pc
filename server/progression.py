@@ -385,6 +385,12 @@ class Progression:
 
     def grant(self, state, program_id, tier):
         kind, value = self.prize(tier)
+        if kind != tier.kind:
+            # The card or pack isn't available, so the tier pays Stubs and counts as claimed. No shipped
+            # catalogue reaches this (test_reward_fallback); if one ever does, the tier is on record here.
+            key = tier_key(program_id, tier)
+            state.setdefault("progression", {}).setdefault("fallbacks", []).append(key)
+            self.log(f"[show20] reward_fallback tier={key} wanted={tier.kind}:{tier.value} paid={kind}:{value}")
         receipt = {"program": program_id, "threshold": tier.threshold, "kind": kind, "value": value, "amount": 1}
         if kind == "stubs":
             wallet = state["wallet"]
