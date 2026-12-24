@@ -18,8 +18,9 @@ and the port notes. No game files are included.
 | Player textures | Steady; the finest texture detail is capped at 512 pixels (see docs/NOTES.md) |
 | Road to the Show | Works: player creation, Scout Day games, the draft and the clubhouse |
 | March to October | Works: season setup, the first moments (played and simulated), leaving the mode |
-| Franchise, Home Run Derby | Not tested yet |
-| Diamond Dynasty | Experimental, single player on a local server: team creation, hub, cards built from your game files, collections (Live Series rewards up to Mantle), squad editing, games vs CPU, the Show Shop (every pack type, no purchase limits), the XP Reward Path (to Level 100, then repeatable), missions, programs (First Inning, Curtis Granderson) and Moments (starter, Granderson, Topps Now). Conquest (Fenway Foothold, Run It Back), Exchanges and Showdown (Starter, Run It Back) are opt-in |
+| Franchise | Started once: a franchise created, one game played and saved (before 0.1.0); not tested further |
+| Home Run Derby, Postseason, Retro | Not tested yet |
+| Diamond Dynasty | Experimental, single player on a local server: team creation, hub, cards built from your game files, collections (Live Series rewards up to Mantle), squad editing, games vs CPU, the Show Shop (every pack type, no purchase limits), the XP Reward Path (to Level 100, then repeatable), missions, programs (First Inning, Curtis Granderson) and Moments (starter, Granderson, Topps Now). Conquest (Fenway Foothold, Run It Back), Exchanges and Showdown (Starter, Run It Back) are on by default |
 | Other online modes | Not available |
 
 Tested on one PC (Windows 11, NVIDIA RTX 5070).
@@ -74,12 +75,14 @@ on this PC (the engine swaps in a locally generated server key; the game's own c
 It answers sign-in, rosters (from your game folder), the wallet, team creation, the hub, the
 card collection (every card, built on first start from your game folder), squad editing and
 games against the CPU (a finished game pays 200 Stubs and 500 XP once; a quit pays nothing).
-Your team wears Boston's kits for now: the game's custom-uniform builder does not render
-correctly yet (`--uniform custom` on the server tries it). The Show Shop sells every pack type the
+Your team wears its own kit. If a graphics card can't build it and it comes out blank, the engine
+falls back to Boston's kit by itself. The Show Shop sells every pack type the
 live game offered, with no purchase limits (prices and odds are stand-ins); duplicates are kept.
 Programs, collections and Moments follow the 2020 season where it is documented; where it is not,
 the server uses local stand-ins (marked in the server's data files). Conquest, Exchanges and
-Showdown are off unless the server is started with `--enable conquest,exchanges,showdown`. The server can also serve the 1.08 update
+Showdown are on by default; start the server with `--disable conquest,exchanges,showdown` to switch them
+off. In Exchanges, a smaller trade keeps its value until the goal is reached, as in the original game,
+and copies beyond the goal are never taken. The server can also serve the 1.08 update
 (`--version 1.08`, with its own profile); the engine runs either version.
 
 Requirements: Python 3 and the one
@@ -91,7 +94,8 @@ bash play/show20-dd.sh /c/Games/CUSA17357
 ```
 
 The first start generates the local server key in `play/data/server/keys`. Your DD team and
-wallet are saved in `server/profiles/`.
+wallet are saved in `server/profiles/`. To start over, close the game and the launcher, then move every
+file whose name starts with `player.` to another folder.
 
 ### Special cards (optional download)
 
