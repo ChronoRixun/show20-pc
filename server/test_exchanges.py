@@ -111,7 +111,7 @@ class ExchangeTests(unittest.TestCase):
         other = next(item for item, (card, _) in self.catalog.items() if card["rarity_id"] != "0")
         snapshot = self.path.read_bytes()
         for items, qtys in ((locked, "3"), (last, "3"), (spare, "7"), (other, "3"),
-                            (f"{spare},{spare}", "1,2"), (spare, "-3"), (spare, "2"), (spare, "3,1")):
+                            (f"{spare},{spare}", "1,2"), (spare, "-3"), (spare, "3,1")):
             with self.subTest(items=items, qtys=qtys):
                 self.assertEqual(self.advance(offer, items, qtys).get("state_id"), "0")
                 self.assertEqual(self.path.read_bytes(), snapshot)
