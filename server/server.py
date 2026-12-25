@@ -134,7 +134,17 @@ STARTUP_RESPONSES = {
     # dd_Events reads the over and rewards children before testing has_event.
     "arena_events.view": '<response><events has_event="0"><over over="0"/><rewards/></events></response>',
     # 0x838f70 stores the response as DYNAMIC_PANELS. An empty tree gives no panels.
-    "dynamic_tiles.view": "<response/>",
+    # The main menu's Home panels (main-menu-panels-re.md, main-menu-destinations-re.md): a featured picture and
+    # a list of right-hand rows; pressing one goes to its destination_index. All images are on the 1.00 disc.
+    # - Featured, Road to the Show: 19 switches to Play with Road to the Show focused.
+    # - Right row 1, no picture: 0 is the ordinary Diamond Dynasty entry. It must stay first, so the player's
+    #   usual Down, Right, Cross still opens Diamond Dynasty (0 is also what an empty reply leaves in place).
+    # - Right row 2, Conquest: 3 opens Diamond Dynasty and then the Conquest chooser. The list's first row sits
+    #   above the visible area, so only the second row's strip shows.
+    "dynamic_tiles.view": ('<response><gmm><Featured_Tile full_screen_texture="ANN_RTTS" destination_index="19"/>'
+                           '<Tiles destination_index="0"/>'
+                           '<Tiles half_screen_texture="ANN_CONQUEST_INTRO" quarter_screen_texture="ANN_CONQUEST_INTRO_SM"'
+                           ' destination_index="3"/></gmm></response>'),
     # 0x7db480 and 0x7db580 iterate the games and images containers.
     "live_games.tickers": "<response><games/></response>",
     # 0x806e30 completes its refresh even when games has no game rows.
