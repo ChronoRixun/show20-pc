@@ -75,8 +75,8 @@ on this PC (the engine swaps in a locally generated server key; the game's own c
 It answers sign-in, rosters (from your game folder), the wallet, team creation, the hub, the
 card collection (every card, built on first start from your game folder), squad editing and
 games against the CPU (a finished game pays 200 Stubs and 500 XP once; a quit pays nothing).
-Your team wears its own kit. If a graphics card can't build it and it comes out blank, the engine
-falls back to Boston's kit by itself. The Show Shop sells every pack type the
+In Play vs CPU your team wears its own kit (not tested yet in other modes). If a graphics card can't
+build it and it comes out blank, the engine falls back to Boston's kit by itself. The Show Shop sells every pack type the
 live game offered, with no purchase limits (prices and odds are stand-ins); duplicates are kept.
 Programs, collections and Moments follow the 2020 season where it is documented; where it is not,
 the server uses local stand-ins (marked in the server's data files). Conquest, Exchanges and
@@ -94,8 +94,8 @@ bash play/show20-dd.sh /c/Games/CUSA17357
 ```
 
 The first start generates the local server key in `play/data/server/keys`. Your DD team and
-wallet are saved in `server/profiles/`. To start over, close the game and the launcher, then move every
-file whose name starts with `player.` to another folder.
+wallet are saved in `server/profiles/`. To start over, use **Start over** in the launcher (1.9.16-beta.3 or later), or close the game and the
+launcher, then move every file whose name starts with `player.` to another folder.
 
 ### Special cards (optional download)
 
