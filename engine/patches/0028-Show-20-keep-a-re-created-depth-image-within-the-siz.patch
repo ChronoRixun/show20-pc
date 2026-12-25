@@ -1,0 +1,58 @@
+From 6a256ba5eff21a98212c0a1c5f4d227eb76523ec Mon Sep 17 00:00:00 2001
+From: ChronoRixun <174843372+ChronoRixun@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 07:23:50 -0600
+Subject: [PATCH] Show 20: keep a re-created depth image within the size limit
+ (Show 24's 1c; texture_cache.cpp by hand)
+
+---
+ gpu/shadps4/video_core/texture_cache/image_info.cpp    | 1 -
+ gpu/shadps4/video_core/texture_cache/image_info.h      | 3 +++
+ gpu/shadps4/video_core/texture_cache/texture_cache.cpp | 6 +++++-
+ 3 files changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/gpu/shadps4/video_core/texture_cache/image_info.cpp b/gpu/shadps4/video_core/texture_cache/image_info.cpp
+index e866bf1..835d46a 100644
+--- a/gpu/shadps4/video_core/texture_cache/image_info.cpp
++++ b/gpu/shadps4/video_core/texture_cache/image_info.cpp
+@@ -203,7 +203,6 @@ void ImageInfo::UpdateSizeWithinLimits(bool is_cube) {
+     // A stale T# (unused entries of MLB The Show 24's crowd texture table) can describe terabytes.
+     // Its size wrapped at 32 bits, so 9 GiB of layers passed for 232 MiB, the image had more layers
+     // than any card allows, and the upload read far past its staging buffer (device lost).
+-    static constexpr u64 MaxBytes = 1_GB;
+     const u32 declared = resources.layers;
+     u64 bytes = UpdateSize();
+     if (bytes != 0 && bytes <= MaxBytes && declared <= AmdGpu::host_max_array_layers) {
+diff --git a/gpu/shadps4/video_core/texture_cache/image_info.h b/gpu/shadps4/video_core/texture_cache/image_info.h
+index eb5e2b7..545d1cd 100644
+--- a/gpu/shadps4/video_core/texture_cache/image_info.h
++++ b/gpu/shadps4/video_core/texture_cache/image_info.h
+@@ -56,6 +56,9 @@ struct ImageInfo {
+     s32 SliceOf(const ImageInfo& info, s32 mip) const;
+ 
+     bool IsCompatible(const ImageInfo& info) const;
++    /// No real texture takes more than this. Sizes beyond 4 GiB don't fit guest_size.
++    static constexpr u64 MaxBytes = 1ull << 30;
++
+     /// Fills in the mip layout and the guest size. Returns the size before it is cut to 32 bits.
+     u64 UpdateSize();
+     /// UpdateSize for a T#: keeps the image within what the host takes and 32 bits can describe.
+diff --git a/gpu/shadps4/video_core/texture_cache/texture_cache.cpp b/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
+index dc445ee..2adbc67 100644
+--- a/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
++++ b/gpu/shadps4/video_core/texture_cache/texture_cache.cpp
+@@ -637,7 +637,11 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested_info, Bindi
+     if (recreate) {
+         auto new_info = requested_info;
+         new_info.resources = std::max(requested_info.resources, cache_image.info.resources);
+-        new_info.UpdateSize();
++        if (new_info.UpdateSize() > ImageInfo::MaxBytes) {
++            // The layers of the one with the size of the other: more than can be real together.
++            new_info.resources = requested_info.resources;
++            new_info.UpdateSize();
++        }
+         TraceImage(TraceReason::DepthRemake, cache_image, &new_info, int(binding));
+         const auto new_image_id = slot_images.insert(instance, runtime, slot_image_views, new_info);
+         RegisterImage(new_image_id);
+-- 
+2.50.1.windows.1
+

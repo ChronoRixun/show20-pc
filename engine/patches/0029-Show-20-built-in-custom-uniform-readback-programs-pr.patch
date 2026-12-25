@@ -1,0 +1,35 @@
+From 03c7e63c6df6f09022c0313753a94cbba0c343ed Mon Sep 17 00:00:00 2001
+From: ChronoRixun <174843372+ChronoRixun@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 08:06:58 -0600
+Subject: [PATCH] Show 20: built-in custom uniform readback programs (proven
+ 12-22: kit clean instead of marbled)
+
+---
+ gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 972d24d..ade1644 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -2898,6 +2898,9 @@ bool IsUniformCompressor(u64 hash) {
+     // rebuild. On by default like Show 24 0.1.3; BB_SHOW_UNIFORM_READBACK=0 turns it off.
+     static const std::array<u64, 4> show23{0x5c57644d, 0xaba689ab, 0x57ca550d, 0xb6fe0112};
+     static const std::array<u64, 4> show24{0xd341c22f, 0x13aa300d, 0xac6eb2e9, 0x142942c4};
++    // Show 20 (CUSA17357): found with BB_UNIFORM_LOG=1 and proven in the game on 2026-12-22 (created team's
++    // custom kit clean with them, marbled without; walks 075852 and 080409).
++    static const std::array<u64, 4> show20{0xdf97fbdd, 0xb8d42af7, 0xfddad426, 0x8f9cb08f};
+     static const std::vector<u64> hashes = []() {
+         std::vector<u64> list;
+         const char* enabled = std::getenv("BB_SHOW_UNIFORM_READBACK");
+@@ -2907,6 +2910,7 @@ bool IsUniformCompressor(u64 hash) {
+         const auto serial = Common::ElfInfo::Instance().GameSerial();
+         if (serial == "CUSA35521") list.assign(show23.begin(), show23.end());
+         if (serial == "CUSA43942") list.assign(show24.begin(), show24.end());
++        if (serial == "CUSA17357") list.assign(show20.begin(), show20.end());
+         if (const char* extra = std::getenv("BB_UNIFORM_COMPRESSOR_HASHES")) {
+             for (const char* at = extra; *at;) {
+                 char* end = nullptr;
+-- 
+2.50.1.windows.1
+

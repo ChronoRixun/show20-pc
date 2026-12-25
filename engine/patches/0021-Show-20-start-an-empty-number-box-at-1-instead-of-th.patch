@@ -1,0 +1,39 @@
+From 38f5152b0a79085ba86bdc16024860c374da592a Mon Sep 17 00:00:00 2001
+From: ChronoRixun <174843372+ChronoRixun@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 01:59:52 -0600
+Subject: [PATCH] Show 20: start an empty number box at 1 instead of the player
+ name
+
+The Exchanges quantity box opened with the player's name in it, because every empty text box started
+with BB_USER_NAME (or "Hunter") so that a controller alone can accept it. A number box (IME type 4)
+now starts at 1. The "ImeDialog opened" log line names the box type.
+---
+ src/runtime_services.c | 10 ++++++----
+ 1 file changed, 6 insertions(+), 4 deletions(-)
+
+diff --git a/src/runtime_services.c b/src/runtime_services.c
+index 5d61966..aa5e367 100644
+--- a/src/runtime_services.c
++++ b/src/runtime_services.c
+@@ -398,12 +398,14 @@ static ABI int32_t ime_init(const ImeParam *param, const void *extended) {
+     utf16_to_utf8(param->title,128,prompt,sizeof(prompt));
+     const char *preset=getenv("BB_IME_TEXT");
+     if (preset) { ime_complete(0,preset); return 0; }
+-    /* An empty field starts with the player name (launcher) or "Hunter": a controller alone
+-     * can accept it (the port has no on-screen keyboard). */
++    /* An empty field starts with something a controller alone can accept (the port has no on-screen
++     * keyboard): "1" in a number field (ORBIS_IME_TYPE_NUMBER, such as a quantity), otherwise the
++     * player name (launcher) or "Hunter". A name in a number field could not be accepted as typed. */
+     const char *name=getenv("BB_USER_NAME");
+-    const char *start=initial[0] ? initial : name && *name ? name : "Hunter";
++    const char *start=initial[0] ? initial : param->type==4u ? "1" : name && *name ? name : "Hunter";
+     if (!bbgpu_text_input_begin(start,prompt[0] ? prompt : "Text")) ime_complete(0,start);
+-    else printf("Runtime: ImeDialog opened: shown on screen; keyboard Enter or Cross accepts, Esc or Circle cancels\n");
++    else printf("Runtime: ImeDialog opened (type %u): shown on screen; keyboard Enter or Cross accepts, Esc or Circle cancels\n",
++                (unsigned)param->type);
+     return 0;
+ }
+ static ABI int32_t ime_status(void) {
+-- 
+2.50.1.windows.1
+

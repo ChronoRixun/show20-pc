@@ -1,0 +1,51 @@
+From cacbe168795fe267fe9cb4c4bb6d4ef6e5df2e55 Mon Sep 17 00:00:00 2001
+From: ChronoRixun <174843372+ChronoRixun@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 09:50:41 -0600
+Subject: [PATCH] Test path: ignore the press that opened the text box
+
+---
+ gpu/shim/sdl_window.h | 1 +
+ gpu/shim/window.cpp   | 8 ++++++++
+ 2 files changed, 9 insertions(+)
+
+diff --git a/gpu/shim/sdl_window.h b/gpu/shim/sdl_window.h
+index 5d42e07..f236100 100644
+--- a/gpu/shim/sdl_window.h
++++ b/gpu/shim/sdl_window.h
+@@ -43,6 +43,7 @@ private:
+     int text_state{};
+     std::string text, text_prompt, base_title;
+     std::string pad_text_last, pad_text_buffer; // BB_PAD_FILE test path for the text box
++    bool pad_text_baseline{}; // set once the box opened: what the file held then never counts
+     void PadFileToTextBox();
+     void UpdateTextTitle();
+     SDL_Window* window{};
+diff --git a/gpu/shim/window.cpp b/gpu/shim/window.cpp
+index 3784ff6..d2a0616 100644
+--- a/gpu/shim/window.cpp
++++ b/gpu/shim/window.cpp
+@@ -171,6 +171,7 @@ void WindowSDL::PadFileToTextBox() {
+     static const char* path = std::getenv("BB_PAD_FILE");
+     if (!path || !*path || !text_active) {
+         pad_text_last.clear();
++        pad_text_baseline = false;
+         return;
+     }
+     static Uint64 last_check = 0;
+@@ -182,6 +183,13 @@ void WindowSDL::PadFileToTextBox() {
+     std::stringstream content;
+     content << file.rdbuf();
+     const std::string current = content.str();
++    // The press that opened the box may still be held in the file: take what it holds when the
++    // box opens as the starting point, so only a later change counts (12-22 boot 4 accepted "1" early).
++    if (!pad_text_baseline) {
++        pad_text_baseline = true;
++        pad_text_last = current;
++        return;
++    }
+     if (current == pad_text_last) return;
+     pad_text_last = current;
+     static bool told = false;
+-- 
+2.50.1.windows.1
+

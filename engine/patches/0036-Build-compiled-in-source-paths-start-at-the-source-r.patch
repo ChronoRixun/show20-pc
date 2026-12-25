@@ -1,0 +1,55 @@
+From 4c2d9f9de18c6c298588d9a7f4975fb8f606671c Mon Sep 17 00:00:00 2001
+From: ChronoRixun <174843372+ChronoRixun@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 14:39:53 -0600
+Subject: [PATCH] Build: compiled-in source paths start at the source root
+ (-ffile-prefix-map), not this PC's folder
+
+---
+ build.sh           | 6 ++++--
+ gpu/CMakeLists.txt | 4 ++++
+ 2 files changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/build.sh b/build.sh
+index fb7d1dc..58d9808 100644
+--- a/build.sh
++++ b/build.sh
+@@ -75,6 +75,8 @@ for patch in gpu/patches/fsr-vulkan/*.patch; do
+         git -C gpu/third_party/fsr-vulkan apply --ignore-whitespace "$PWD/$patch"
+     fi
+ done
++# Debug info and __FILE__ in the shipped program start at "." instead of this PC's folder (12-23).
++prefix_map="-ffile-prefix-map=$(pwd -W 2>/dev/null || pwd)=."
+ cmake -S gpu -B out/gpu -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBB_PGO="$pgo" \
+     -DBB_LTO="${BB_LTO:-ON}" -DBB_PGO_DIR="$PWD/pgo" -DVulkan_INCLUDE_DIR="$vulkan_headers" >/dev/null
+ echo "GPU library: PGO $pgo, LTO ${BB_LTO:-ON}"
+@@ -90,10 +92,10 @@ runtime=(src/runtime*.c)
+ atrac9=(third_party/LibAtrac9/C/src/*.c)
+ if [[ ! -f out/libatrac9.a || -n $(find third_party/LibAtrac9/C/src -newer out/libatrac9.a -name '*.c') ]]; then
+     rm -rf out/atrac9 && mkdir -p out/atrac9
+-    for source in "${atrac9[@]}"; do "$CC" -std=c99 -O2 -g -w -c "$source" -o "out/atrac9/$(basename "${source%.c}").o"; done
++    for source in "${atrac9[@]}"; do "$CC" -std=c99 -O2 -g -w "$prefix_map" -c "$source" -o "out/atrac9/$(basename "${source%.c}").o"; done
+     ar rcs out/libatrac9.a out/atrac9/*.o
+ fi
+-"$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -no-pie "${includes[@]}" -I. -Isrc src/probe.c src/cpu_patch.c "${runtime[@]}" src/vulkan_smoke.c out/libatrac9.a -lm -lZydis "${gpu[@]}" "${libraries[@]}" -o out/bb-probe
++"$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -no-pie "$prefix_map" "${includes[@]}" -I. -Isrc src/probe.c src/cpu_patch.c "${runtime[@]}" src/vulkan_smoke.c out/libatrac9.a -lm -lZydis "${gpu[@]}" "${libraries[@]}" -o out/bb-probe
+ echo "Built $PWD/out/bb-probe"
+ # GPU check for run.sh (live_resolution=auto): links only the Vulkan loader.
+ "$CC" -std=c11 -O2 -Wall -Wextra -Werror tools/gpu_capabilities.c "${libraries[@]}" -o out/bb-gpu-capabilities
+diff --git a/gpu/CMakeLists.txt b/gpu/CMakeLists.txt
+index b453388..22ded14 100644
+--- a/gpu/CMakeLists.txt
++++ b/gpu/CMakeLists.txt
+@@ -17,6 +17,10 @@ if (NOT CMAKE_BUILD_TYPE)
+ endif()
+ # Frame pointers keep the loader's thread dumps (watchdog, SIGUSR2 sampling) walkable.
+ add_compile_options(-fno-omit-frame-pointer)
++# Compiled-in source paths (__FILE__ in asserts and logs, debug info) start at the source root, not
++# at this PC's build folder (12-23: the 0.1.5 exe held ~4,000 build-folder paths).
++get_filename_component(BB_SOURCE_ROOT "${CMAKE_SOURCE_DIR}/.." ABSOLUTE)
++add_compile_options("-ffile-prefix-map=${BB_SOURCE_ROOT}=.")
+ 
+ # bbport: link-time optimization (BB_LTO, default on) and profile-guided optimization
+ # (BB_PGO: off, generate = instrumented build writing into BB_PGO_DIR, use = build with that
+-- 
+2.50.1.windows.1
+

@@ -1,0 +1,191 @@
+From 9d9090f3fd1590c7575c14612f2b36a47c3b955a Mon Sep 17 00:00:00 2001
+From: ChronoRixun <174843372+ChronoRixun@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 17:54:07 -0600
+Subject: [PATCH] Read back compressed custom uniform mips before serialization
+
+---
+ .../renderer_vulkan/vk_rasterizer.cpp         | 72 +++++++++++++++++++
+ .../renderer_vulkan/vk_rasterizer.h           |  1 +
+ tests/check_generated_uniform.py              | 61 ++++++++++++++++
+ 3 files changed, 134 insertions(+)
+ create mode 100644 tests/check_generated_uniform.py
+
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 4970bee..f3d55e3 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -16,6 +16,7 @@
+ #include "bbport_toggles.h"
+ #include "video_core/renderer_vulkan/vk_frame_capture.h"
+ #include "common/debug.h"
++#include "common/elf_info.h"
+ #include "core/debug_state.h"
+ #include "core/emulator_settings.h"
+ #include "core/memory.h"
+@@ -2887,6 +2888,74 @@ void Rasterizer::DispatchDirect() {
+     DispatchRecord(pipeline);
+ }
+ 
++namespace {
++bool IsUniformCompressor(u64 hash) {
++    // The two discs ship different BC1, BC3, BC4 and BC7 programs.
++    static const std::array<u64, 4> show23{0x5c57644d, 0xaba689ab, 0x57ca550d, 0xb6fe0112};
++    static const std::array<u64, 4> show24{0xd341c22f, 0x13aa300d, 0xac6eb2e9, 0x142942c4};
++    static const auto* hashes = []() -> const std::array<u64, 4>* {
++        const char* enabled = std::getenv("BB_SHOW_UNIFORM_READBACK");
++        if (!enabled || std::strcmp(enabled, "1") != 0) {
++            return nullptr;
++        }
++        const auto serial = Common::ElfInfo::Instance().GameSerial();
++        if (serial == "CUSA35521") return &show23;
++        if (serial == "CUSA43942") return &show24;
++        return nullptr;
++    }();
++    return hashes && std::ranges::find(*hashes, hash) != hashes->end();
++}
++} // namespace
++
++void Rasterizer::ReadBackUniformMips() {
++    // The game treats these integer image texels as compressed blocks. Its CPU serializer
++    // copies the guest backing directly, then the next garment reuses the same address.
++    for (const auto& [id, desc] : image_bindings) {
++        if (!id || desc->type != VideoCore::TextureCache::BindingType::Storage) continue;
++        auto& image = texture_cache.GetImage(id);
++        const auto& info = image.info;
++        const u32 level = desc->view_info.range.base.level;
++        if (info.tile_mode != AmdGpu::TileMode::Thin1DThin ||
++            (info.pixel_format != vk::Format::eR32G32Uint &&
++             info.pixel_format != vk::Format::eR32G32B32A32Uint) ||
++            info.size.depth != 1 || info.resources.layers != 1 || info.num_samples != 1 ||
++            !info.guest_size || info.guest_size > 8_MB || level >= info.resources.levels ||
++            info.resources.levels > info.mips_layout.size()) {
++            continue;
++        }
++        const auto& written = info.mips_layout[level];
++        if (written.offset > info.guest_size || written.size > info.guest_size - written.offset) {
++            continue;
++        }
++
++        // TileImage uses the full chain's pitch, bank swizzle and offsets. Only publish the
++        // mip selected by this dispatch's storage view. Other mips can still be in use.
++        boost::container::small_vector<vk::BufferImageCopy, 16> copies;
++        for (u32 mip = 0; mip < info.resources.levels; ++mip) {
++            const auto& layout = info.mips_layout[mip];
++            copies.push_back({
++                .bufferOffset = layout.offset,
++                .bufferRowLength = layout.pitch,
++                .bufferImageHeight = layout.height,
++                .imageSubresource = {.aspectMask = vk::ImageAspectFlagBits::eColor,
++                                     .mipLevel = mip, .layerCount = 1},
++                .imageExtent = {std::max(info.size.width >> mip, 1u),
++                                std::max(info.size.height >> mip, 1u), 1},
++            });
++        }
++        const auto staging = runtime.GetStagingPool().Request(
++            info.guest_size, VideoCore::MemoryType::HostCached, 256);
++        texture_cache.GetTileManager().TileImage(image, copies, staging.buffer, staging.offset);
++        scheduler.Finish();
++        staging.Invalidate();
++        if (!memory->TryWriteBacking(reinterpret_cast<void*>(info.guest_address + written.offset),
++                                     staging.mapped + written.offset, written.size)) {
++            LOG_WARNING(Render_Vulkan, "Could not write back uniform mip {} at {:#x}", level,
++                        info.guest_address);
++        }
++    }
++}
++
+ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
+     FrameCapture::Poll();
+     gbuffer_draw = false;
+@@ -3277,6 +3346,9 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
+         });
+     }
+     DebugState.IncDispatch();
++    if (IsUniformCompressor(cs.pgm_hash)) {
++        ReadBackUniformMips();
++    }
+ 
+     const u64 track_start = phase_start();
+     ResetBindings(true);
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+index cc1b655..5e0005f 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -257,6 +257,7 @@ private:
+                   const IndirectDraw* indirect = nullptr);
+     /// Everything of a direct dispatch after the pipeline selection (GPU thread or stage B).
+     void DispatchRecord(const ComputePipeline* pipeline);
++    void ReadBackUniformMips();
+     /// The compute registers of the dispatch being recorded.
+     const AmdGpu::ComputeProgram& CsRegs() const;
+     static void RunDrawPacket(void* rasterizer, const u8* packet, u32 size);
+diff --git a/tests/check_generated_uniform.py b/tests/check_generated_uniform.py
+new file mode 100644
+index 0000000..7bf7784
+--- /dev/null
++++ b/tests/check_generated_uniform.py
+@@ -0,0 +1,61 @@
++"""Check jersey and pants mips in Show 23/24 GeneratedUniform.bin from a colored editor kit."""
++
++import argparse
++import struct
++from pathlib import Path
++
++
++def check(path: Path) -> bool:
++    blob = path.read_bytes()
++    for magic, slots, count_at, size_at, table, stride in (
++        (b"IFF0TX00", 41, 28, 0x8C, 0xD0, 40),
++        (b"TXSTPS4\0", 43, 24, 0x80, 0x100, 32),
++    ):
++        offset = blob.find(magic, 0x160, 0x180)
++        if offset != -1:
++            break
++    else:
++        raise ValueError("unknown generated uniform format")
++
++    sizes = struct.unpack_from(f"<{slots}I", blob, len(blob) - 4 * slots)
++    if offset + sum(sizes) != len(blob) - 4 * slots:
++        raise ValueError("incomplete record area")
++    expected = {b"jersey-color", b"pants-color"}
++    seen = set()
++    passed = True
++    for size in sizes:
++        if not size:
++            continue
++        rec = memoryview(blob)[offset:offset + size]
++        offset += size
++        if bytes(rec[:8]) != magic:
++            raise ValueError("incorrect texture record signature")
++        name = bytes(rec[48:112]).split(b"\0", 1)[0]
++        if name not in expected:
++            continue
++        count, = struct.unpack_from("<I", rec, count_at)
++        payload_size, = struct.unpack_from("<I", rec, size_at)
++        start = len(rec) - payload_size
++        if name in seen or count != 7 or start != table + count * stride:
++            raise ValueError(f"unexpected mip table for {name!r}")
++        seen.add(name)
++        counts = []
++        for level in range(count):
++            begin, length = struct.unpack_from("<II", rec, table + level * stride)
++            if not length or begin + length > payload_size:
++                raise ValueError(f"invalid mip {level} for {name!r}")
++            data = bytes(rec[start + begin:start + begin + length])
++            counts.append(length - data.count(0))
++        print(path, name.decode(), counts)
++        passed &= all(counts)
++    if seen != expected:
++        raise ValueError("missing jersey or pants")
++    return passed
++
++
++if __name__ == "__main__":
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("files", nargs="+", type=Path)
++    args = parser.parse_args()
++    results = [check(path) for path in args.files]
++    raise SystemExit(0 if all(results) else 1)
+-- 
+2.50.1.windows.1
+

@@ -1,0 +1,26 @@
+From 3da170bbf77e77300dd26afbca9627ae764ab052 Mon Sep 17 00:00:00 2001
+From: ChronoRixun <174843372+ChronoRixun@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 02:47:07 -0600
+Subject: [PATCH] Show 20: let the Windows build honour BB_JOBS, as the Linux
+ build does
+
+---
+ build.sh | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/build.sh b/build.sh
+index b10e8e6..fb7d1dc 100644
+--- a/build.sh
++++ b/build.sh
+@@ -23,7 +23,7 @@ MINGW*|MSYS*)
+     cmake -S gpu -B out/gpu -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBB_PGO=off \
+         -DBB_LTO="${BB_LTO:-OFF}" -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ >/dev/null
+     echo "GPU library and loader: LTO ${BB_LTO:-OFF}"
+-    if ! ninja -C out/gpu bb-probe bb-gpu-capabilities bb-play > out/gpu-build.log 2>&1; then
++    if ! ninja ${BB_JOBS:+-j"$BB_JOBS"} -C out/gpu bb-probe bb-gpu-capabilities bb-play > out/gpu-build.log 2>&1; then
+         grep -v '^\[' out/gpu-build.log | tail -40 >&2
+         echo 'Build failed (full log: out/gpu-build.log)' >&2; exit 1
+     fi
+-- 
+2.50.1.windows.1
+

@@ -1,0 +1,129 @@
+From 9e1f440bad951e4a3d2cf4a32e82649467c329f8 Mon Sep 17 00:00:00 2001
+From: ChronoRixun <174843372+ChronoRixun@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 01:46:54 -0600
+Subject: [PATCH] Custom uniform readback for Shows 21/22: log candidate
+ compressor programs (BB_UNIFORM_LOG=1), enable a hash list without a rebuild
+ (BB_UNIFORM_COMPRESSOR_HASHES); no built-in hashes for 21/22 yet
+
+---
+ .../renderer_vulkan/vk_rasterizer.cpp         | 68 ++++++++++++++++---
+ .../renderer_vulkan/vk_rasterizer.h           |  1 +
+ 2 files changed, 61 insertions(+), 8 deletions(-)
+
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index f3d55e3..4e4af6d 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -10,6 +10,8 @@
+ #include <cstring>
+ #include <map>
+ #include <mutex>
++#include <string>
++#include <vector>
+ #include "core/libraries/videoout/driver.h"
+ #include <xxhash.h>
+ #include "video_core/renderer_vulkan/ui_composition.h"
+@@ -2890,23 +2892,66 @@ void Rasterizer::DispatchDirect() {
+ 
+ namespace {
+ bool IsUniformCompressor(u64 hash) {
+-    // The two discs ship different BC1, BC3, BC4 and BC7 programs.
++    // The discs ship different BC1, BC3, BC4 and BC7 programs (Show 24 d8b4d45, 5334cfb).
++    // Show 22 (CUSA29733): its four hashes are not known yet. BB_UNIFORM_LOG=1 logs candidates
++    // (LogUniformCandidates) and BB_UNIFORM_COMPRESSOR_HASHES=hex,hex,... enables a list without a
++    // rebuild. On by default like Show 24 0.1.3; BB_SHOW_UNIFORM_READBACK=0 turns it off.
+     static const std::array<u64, 4> show23{0x5c57644d, 0xaba689ab, 0x57ca550d, 0xb6fe0112};
+     static const std::array<u64, 4> show24{0xd341c22f, 0x13aa300d, 0xac6eb2e9, 0x142942c4};
+-    static const auto* hashes = []() -> const std::array<u64, 4>* {
++    static const std::vector<u64> hashes = []() {
++        std::vector<u64> list;
+         const char* enabled = std::getenv("BB_SHOW_UNIFORM_READBACK");
+-        if (!enabled || std::strcmp(enabled, "1") != 0) {
+-            return nullptr;
++        if (enabled && std::strcmp(enabled, "0") == 0) {
++            return list;
+         }
+         const auto serial = Common::ElfInfo::Instance().GameSerial();
+-        if (serial == "CUSA35521") return &show23;
+-        if (serial == "CUSA43942") return &show24;
+-        return nullptr;
++        if (serial == "CUSA35521") list.assign(show23.begin(), show23.end());
++        if (serial == "CUSA43942") list.assign(show24.begin(), show24.end());
++        if (const char* extra = std::getenv("BB_UNIFORM_COMPRESSOR_HASHES")) {
++            for (const char* at = extra; *at;) {
++                char* end = nullptr;
++                const unsigned long long value = std::strtoull(at, &end, 16);
++                if (end == at) break;
++                list.push_back(value);
++                at = *end == ',' ? end + 1 : end;
++            }
++        }
++        if (!list.empty()) {
++            std::fprintf(stdout, "Uniform readback: %zu compressor program(s) for %s\n", list.size(),
++                         std::string(serial).c_str());
++            std::fflush(stdout);
++        }
++        return list;
+     }();
+-    return hashes && std::ranges::find(*hashes, hash) != hashes->end();
++    return std::ranges::find(hashes, hash) != hashes.end();
+ }
+ } // namespace
+ 
++void Rasterizer::LogUniformCandidates(u64 hash) {
++    // BB_UNIFORM_LOG=1: name each compute program that writes a texture shaped like a custom-uniform
++    // mip (the same filter as ReadBackUniformMips), once per program.
++    static std::vector<u64> seen;
++    if (std::ranges::find(seen, hash) != seen.end()) return;
++    for (const auto& [id, desc] : image_bindings) {
++        if (!id || desc->type != VideoCore::TextureCache::BindingType::Storage) continue;
++        const auto& info = texture_cache.GetImage(id).info;
++        if (info.tile_mode != AmdGpu::TileMode::Thin1DThin ||
++            (info.pixel_format != vk::Format::eR32G32Uint &&
++             info.pixel_format != vk::Format::eR32G32B32A32Uint) ||
++            info.size.depth != 1 || info.resources.layers != 1 || info.num_samples != 1 ||
++            !info.guest_size || info.guest_size > 8_MB) {
++            continue;
++        }
++        seen.push_back(hash);
++        std::fprintf(stdout, "Uniform candidate: compute %#llx writes %ux%u %s (%u mips) at %#llx\n",
++                     static_cast<unsigned long long>(hash), info.size.width, info.size.height,
++                     info.pixel_format == vk::Format::eR32G32Uint ? "R32G32Uint" : "R32G32B32A32Uint",
++                     info.resources.levels, static_cast<unsigned long long>(info.guest_address));
++        std::fflush(stdout);
++        return;
++    }
++}
++
+ void Rasterizer::ReadBackUniformMips() {
+     // The game treats these integer image texels as compressed blocks. Its CPU serializer
+     // copies the guest backing directly, then the next garment reuses the same address.
+@@ -3346,6 +3391,13 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
+         });
+     }
+     DebugState.IncDispatch();
++    static const bool log_uniform_candidates = [] {
++        const char* value = std::getenv("BB_UNIFORM_LOG");
++        return value && std::strcmp(value, "1") == 0;
++    }();
++    if (log_uniform_candidates) {
++        LogUniformCandidates(cs.pgm_hash);
++    }
+     if (IsUniformCompressor(cs.pgm_hash)) {
+         ReadBackUniformMips();
+     }
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+index 5e0005f..5898a96 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -258,6 +258,7 @@ private:
+     /// Everything of a direct dispatch after the pipeline selection (GPU thread or stage B).
+     void DispatchRecord(const ComputePipeline* pipeline);
+     void ReadBackUniformMips();
++    void LogUniformCandidates(u64 hash);
+     /// The compute registers of the dispatch being recorded.
+     const AmdGpu::ComputeProgram& CsRegs() const;
+     static void RunDrawPacket(void* rasterizer, const u8* packet, u32 size);
+-- 
+2.50.1.windows.1
+

@@ -1,0 +1,196 @@
+From 3a8341343574eefefe11ad70f3887db2fe478457 Mon Sep 17 00:00:00 2001
+From: ChronoRixun <174843372+ChronoRixun@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 07:14:39 -0600
+Subject: [PATCH] Show 20: own kit only when the readback brought back a built
+ kit, otherwise Boston's (blank-kit fallback); desk test
+
+---
+ gpu/bbnet/show20_local.cpp                    | 25 ++++++--
+ .../renderer_vulkan/vk_rasterizer.cpp         |  3 +
+ gpu/shim/core/uniform_kit.h                   | 39 +++++++++++++
+ tests/test_uniform_kit.cpp                    | 57 +++++++++++++++++++
+ 4 files changed, 118 insertions(+), 6 deletions(-)
+ create mode 100644 gpu/shim/core/uniform_kit.h
+ create mode 100644 tests/test_uniform_kit.cpp
+
+diff --git a/gpu/bbnet/show20_local.cpp b/gpu/bbnet/show20_local.cpp
+index 000f610..e3121d5 100644
+--- a/gpu/bbnet/show20_local.cpp
++++ b/gpu/bbnet/show20_local.cpp
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ #include "core/show20.h"
++#include "core/uniform_kit.h"
+ 
+ #include <array>
+ #include <atomic>
+@@ -227,6 +228,21 @@ const char* SelectBostonUniform(CONTEXT& ctx) {
+     if (!saved_team) {
+         return "no stock team reply";
+     }
++    // Own kit when the readback brought back a built kit; Boston's when it came back blank (12-24).
++    const unsigned filled = UniformKit::g_filled.load(), blank = UniformKit::g_blank.load();
++    if (UniformKit::Decide(OwnKit(), filled, blank) == UniformKit::Kit::Own) {
++        static std::atomic<bool> told_own{false};
++        if (!told_own.exchange(true)) {
++            std::printf("Show 20 local: drawing the team's own kit (%u kit textures with data, %u blank)\n",
++                        filled, blank);
++        }
++        return "own kit drawn (readback)";
++    }
++    static std::atomic<bool> told_boston{false};
++    if (!told_boston.exchange(true)) {
++        std::printf("Show 20 local: %s; Boston's kit instead (%u kit textures with data, %u blank)\n",
++                    OwnKit() ? "the team's kit came back blank" : "own kit switched off", filled, blank);
++    }
+     if (ctx.R14 > 1) {
+         return "unexpected loader side register";
+     }
+@@ -457,12 +473,9 @@ extern "C" int show20_local_breakpoint(void* context, const void* address) {
+             u32 team_id{};
+             if (ctx.Rdi && ReadTeamNumber(element, "id", team_id) && team_id == LocalDDTeam) {
+                 u32 club{};
+-                const bool marked = ReadTeamNumber(element, "stock_uniform", club) && club == BostonClub;
+-                const bool stock = marked && !OwnKit();
+-                static std::atomic<bool> told{false};
+-                if (marked && !stock && !told.exchange(true)) {
+-                    std::printf("Show 20 local: team marked for Boston's kit; drawing its own kit (readback)\n");
+-                }
++                // The server's Boston mark only says "older engines need a stand-in"; whether this engine
++                // draws the own kit is decided when the team is dressed (SelectBostonUniform).
++                const bool stock = ReadTeamNumber(element, "stock_uniform", club) && club == BostonClub;
+                 stock_uniform_team.store(stock ? ctx.Rdi : 0);
+                 unsigned first{};
+                 first_uniform_reply.compare_exchange_strong(first, stock ? 2 : 1);
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index b1d0028..0bca3d7 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -34,6 +34,7 @@
+ #include "video_core/renderer_vulkan/vk_instance.h"
+ #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
+ #include "video_core/renderer_vulkan/vk_rasterizer.h"
++#include "core/uniform_kit.h"
+ #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
+ #include "bbport_threads.h"
+ #include "video_core/renderer_vulkan/vk_runtime.h"
+@@ -2998,6 +2999,8 @@ void Rasterizer::ReadBackUniformMips() {
+         texture_cache.GetTileManager().TileImage(image, copies, staging.buffer, staging.offset);
+         scheduler.Finish();
+         staging.Invalidate();
++        // Show 20: a blank kit texture means this card can't build the team's kit (core/uniform_kit.h).
++        UniformKit::Record(reinterpret_cast<const unsigned char*>(staging.mapped) + written.offset, written.size);
+         if (!memory->TryWriteBacking(reinterpret_cast<void*>(info.guest_address + written.offset),
+                                      staging.mapped + written.offset, written.size)) {
+             LOG_WARNING(Render_Vulkan, "Could not write back uniform mip {} at {:#x}", level,
+diff --git a/gpu/shim/core/uniform_kit.h b/gpu/shim/core/uniform_kit.h
+new file mode 100644
+index 0000000..8a4ff0e
+--- /dev/null
++++ b/gpu/shim/core/uniform_kit.h
+@@ -0,0 +1,39 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// Show 20's created team kit with a fallback (2026-12-24). The custom-uniform readback
++// (vk_rasterizer ReadBackUniformMips) copies every kit texture the game builds back to guest memory.
++// A card where that fails gives blank textures: all zero bytes, like the blank kit files of 12-14
++// (0.0 % filled against 66-89 % for a built kit). So the engine counts the kit textures that came
++// back with data, and when the team is about to be dressed (bbnet/show20_local.cpp
++// SelectBostonUniform) it draws the team's own kit only if at least one had data; otherwise Boston's,
++// as older engines always did. No SDL or Vulkan here: tests/test_uniform_kit.cpp checks the rule alone.
++#pragma once
++
++#include <atomic>
++#include <cstddef>
++
++namespace UniformKit {
++
++inline std::atomic<unsigned> g_filled{0}; // kit textures read back with at least one non-zero byte
++inline std::atomic<unsigned> g_blank{0};  // kit textures read back all zero
++
++inline bool AnyData(const unsigned char* bytes, std::size_t size) {
++    for (std::size_t i = 0; i < size; ++i) {
++        if (bytes[i]) {
++            return true;
++        }
++    }
++    return false;
++}
++
++inline void Record(const unsigned char* bytes, std::size_t size) {
++    (AnyData(bytes, size) ? g_filled : g_blank).fetch_add(1);
++}
++
++enum class Kit { Own, Boston };
++
++// allowed: the own kit isn't switched off (BB_SHOW_UNIFORM_READBACK=0 or BB_SHOW20_STOCK_UNIFORM=1).
++inline Kit Decide(bool allowed, unsigned filled, unsigned /*blank*/) {
++    return allowed && filled > 0 ? Kit::Own : Kit::Boston;
++}
++
++} // namespace UniformKit
+diff --git a/tests/test_uniform_kit.cpp b/tests/test_uniform_kit.cpp
+new file mode 100644
+index 0000000..54fd9a1
+--- /dev/null
++++ b/tests/test_uniform_kit.cpp
+@@ -0,0 +1,57 @@
++// Desk test for gpu/shim/core/uniform_kit.h: the team's own kit, or Boston's when the kit came back blank.
++//   clang++ -std=c++17 -I gpu/shim tests/test_uniform_kit.cpp -o test_uniform_kit && ./test_uniform_kit
++#include <cstdio>
++#include <vector>
++#include "core/uniform_kit.h"
++
++namespace {
++int failures = 0;
++void Check(bool ok, const char* what) {
++    std::printf("%s: %s\n", ok ? "PASS" : "FAIL", what);
++    failures += !ok;
++}
++void Reset() {
++    UniformKit::g_filled = 0;
++    UniformKit::g_blank = 0;
++}
++} // namespace
++
++int main() {
++    using UniformKit::Kit;
++    std::vector<unsigned char> blank(4096, 0), built(4096, 0);
++    built[2048] = 0x5a; // one non-zero byte is a built texture; a blank one is all zero
++
++    Check(!UniformKit::AnyData(blank.data(), blank.size()), "an all-zero texture has no data");
++    Check(UniformKit::AnyData(built.data(), built.size()), "one non-zero byte counts as data");
++    Check(!UniformKit::AnyData(built.data(), 0), "an empty mip has no data");
++
++    // Filled side: a built kit is drawn as the team's own.
++    Reset();
++    for (int i = 0; i < 4; ++i) UniformKit::Record(built.data(), built.size());
++    Check(UniformKit::Decide(true, UniformKit::g_filled, UniformKit::g_blank) == Kit::Own,
++          "four built kit textures: the team's own kit");
++
++    // Blank side: the card couldn't build it, so Boston's kit as older engines did.
++    Reset();
++    for (int i = 0; i < 4; ++i) UniformKit::Record(blank.data(), blank.size());
++    Check(UniformKit::g_blank == 4 && UniformKit::g_filled == 0, "blank textures are counted as blank");
++    Check(UniformKit::Decide(true, UniformKit::g_filled, UniformKit::g_blank) == Kit::Boston,
++          "only blank kit textures: Boston's kit");
++
++    // No readback at all (the programs never ran): nothing proves the kit, so Boston's.
++    Reset();
++    Check(UniformKit::Decide(true, 0, 0) == Kit::Boston, "no readback: Boston's kit");
++
++    // Some textures built: the own kit (a dark garment can legitimately compress to zero blocks).
++    Reset();
++    UniformKit::Record(built.data(), built.size());
++    UniformKit::Record(blank.data(), blank.size());
++    Check(UniformKit::Decide(true, UniformKit::g_filled, UniformKit::g_blank) == Kit::Own,
++          "one built and one blank texture: the team's own kit");
++
++    // Switched off (BB_SHOW_UNIFORM_READBACK=0 or BB_SHOW20_STOCK_UNIFORM=1): always Boston's.
++    Check(UniformKit::Decide(false, 4, 0) == Kit::Boston, "own kit switched off: Boston's kit");
++
++    std::printf("%d failure(s)\n", failures);
++    return failures ? 1 : 0;
++}
+-- 
+2.50.1.windows.1
+

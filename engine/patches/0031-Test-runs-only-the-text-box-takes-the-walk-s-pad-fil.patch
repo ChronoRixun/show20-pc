@@ -1,0 +1,105 @@
+From 9fb1c1b9c3f56c4bd89a6017e3ad9dd0301982fb Mon Sep 17 00:00:00 2001
+From: ChronoRixun <174843372+ChronoRixun@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 09:10:52 -0600
+Subject: [PATCH] Test runs only: the text box takes the walk's pad file
+ (BB_PAD_FILE) through the same SDL events as a real controller and keyboard
+
+---
+ gpu/shim/sdl_window.h |  2 ++
+ gpu/shim/window.cpp   | 54 +++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 56 insertions(+)
+
+diff --git a/gpu/shim/sdl_window.h b/gpu/shim/sdl_window.h
+index ebf5148..5d42e07 100644
+--- a/gpu/shim/sdl_window.h
++++ b/gpu/shim/sdl_window.h
+@@ -42,6 +42,8 @@ private:
+     bool text_requested{}, text_active{};
+     int text_state{};
+     std::string text, text_prompt, base_title;
++    std::string pad_text_last, pad_text_buffer; // BB_PAD_FILE test path for the text box
++    void PadFileToTextBox();
+     void UpdateTextTitle();
+     SDL_Window* window{};
+     WindowSystemInfo window_info{};
+diff --git a/gpu/shim/window.cpp b/gpu/shim/window.cpp
+index 2b1d1a1..3784ff6 100644
+--- a/gpu/shim/window.cpp
++++ b/gpu/shim/window.cpp
+@@ -1,5 +1,8 @@
+ // bbport: SDL3 window for the Vulkan swapchain (X11 or Wayland).
++#include <cstdio>
+ #include <cstdlib>
++#include <fstream>
++#include <sstream>
+ #include <cstring>
+ #include <string>
+ #include <SDL3/SDL.h>
+@@ -159,6 +162,56 @@ void WindowSDL::UpdateTextTitle() {
+     BbOverlay::SetTextEntry(text_active, text_prompt, text);
+ }
+ 
++// Test runs only: BB_PAD_FILE is the walk's scripted button file, and only a launcher test build can
++// set it (the release packaging refuses that build). While the text box is open, the file reaches the
++// box through the SAME SDL events a real controller and keyboard send, so the accept below runs the
++// real Cross path: "cross" = controller Cross, "circle" = Circle, "backspace" = the Backspace key,
++// "text=<letters or digits>" = typed text. Each token acts once, when the file changes.
++void WindowSDL::PadFileToTextBox() {
++    static const char* path = std::getenv("BB_PAD_FILE");
++    if (!path || !*path || !text_active) {
++        pad_text_last.clear();
++        return;
++    }
++    static Uint64 last_check = 0;
++    const Uint64 now = SDL_GetTicks();
++    if (now - last_check < 20) return;
++    last_check = now;
++    std::ifstream file(path, std::ios::binary);
++    if (!file) return;
++    std::stringstream content;
++    content << file.rdbuf();
++    const std::string current = content.str();
++    if (current == pad_text_last) return;
++    pad_text_last = current;
++    static bool told = false;
++    if (!told) {
++        told = true;
++        std::printf("Runtime: text box takes the pad file's buttons (test runs only)\n");
++    }
++    std::istringstream tokens(current);
++    for (std::string token; tokens >> token;) {
++        SDL_Event event{};
++        if (token == "cross" || token == "circle") {
++            event.type = SDL_EVENT_GAMEPAD_BUTTON_DOWN;
++            event.gbutton.button = token == "cross" ? SDL_GAMEPAD_BUTTON_SOUTH : SDL_GAMEPAD_BUTTON_EAST;
++            event.gbutton.down = true;
++        } else if (token == "backspace") {
++            event.type = SDL_EVENT_KEY_DOWN;
++            event.key.key = SDLK_BACKSPACE;
++            event.key.down = true;
++        } else if (token.rfind("text=", 0) == 0 && token.size() > 5 && token.size() <= 21) {
++            pad_text_buffer = token.substr(5); // stays valid until the next file change
++            event.type = SDL_EVENT_TEXT_INPUT;
++            event.text.text = pad_text_buffer.c_str();
++        } else {
++            continue;
++        }
++        event.common.timestamp = SDL_GetTicksNS();
++        SDL_PushEvent(&event);
++    }
++}
++
+ bool WindowSDL::PollEvents() {
+     {
+         std::scoped_lock lock{text_mutex};
+@@ -172,6 +225,7 @@ bool WindowSDL::PollEvents() {
+     if (!text_active) {
+         BbOverlay::UpdateTextInput(window);
+     }
++    PadFileToTextBox();
+     // Mouse look holds the cursor in the window (relative mode) while the game has the focus;
+     // the settings menu, text entry and a held Left Alt give it back.
+     {
+-- 
+2.50.1.windows.1
+

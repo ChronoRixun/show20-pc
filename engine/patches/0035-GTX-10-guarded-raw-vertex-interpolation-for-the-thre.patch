@@ -1,0 +1,280 @@
+From 4c73259d97de3fa40fe1f873b090b446edb5a402 Mon Sep 17 00:00:00 2001
+From: ChronoRixun <174843372+ChronoRixun@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 09:51:38 -0600
+Subject: [PATCH] GTX 10: guarded raw vertex interpolation for the three
+ BANK_ISOLATE pixel shaders (Show 23's corrected pascal-guarded patch)
+
+---
+ .../translate/vector_interpolation.cpp        | 144 ++++++++++++++++++
+ tests/test_pascal_interpolation.cpp           |  73 ++++++++-
+ 2 files changed, 213 insertions(+), 4 deletions(-)
+
+diff --git a/gpu/shadps4/shader_recompiler/frontend/translate/vector_interpolation.cpp b/gpu/shadps4/shader_recompiler/frontend/translate/vector_interpolation.cpp
+index 06a1e8d..053e253 100644
+--- a/gpu/shadps4/shader_recompiler/frontend/translate/vector_interpolation.cpp
++++ b/gpu/shadps4/shader_recompiler/frontend/translate/vector_interpolation.cpp
+@@ -2,6 +2,9 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include <cstdio>
++#include <unordered_set>
++#include <utility>
++#include <vector>
+ #include "shader_recompiler/frontend/translate/translate.h"
+ #include "shader_recompiler/ir/passes/ir_passes.h"
+ #include "shader_recompiler/profile.h"
+@@ -209,6 +212,140 @@ IR::Inst* ManualCentroid(IR::Inst& inst) {
+     }
+     return nullptr;
+ }
++
++// The structured if condition without ConditionRef/LogicalNot wrappers, and its polarity.
++std::pair<IR::Value, bool> CanonicalCondition(IR::Value value) {
++    bool inverted = false;
++    while (auto* inst = value.TryInst()) {
++        const auto opcode = inst->GetOpcode();
++        if (opcode != IR::Opcode::ConditionRef && opcode != IR::Opcode::LogicalNot) {
++            break;
++        }
++        inverted ^= opcode == IR::Opcode::LogicalNot;
++        value = inst->Arg(0);
++    }
++    return {value, inverted};
++}
++
++bool DependsOnDeferredInterpolation(IR::Value value) {
++    std::vector<IR::Inst*> pending;
++    std::unordered_set<IR::Inst*> visited;
++    if (auto* inst = value.TryInst()) {
++        pending.push_back(inst);
++    }
++    while (!pending.empty()) {
++        auto* inst = pending.back();
++        pending.pop_back();
++        if (!visited.insert(inst).second) {
++            continue;
++        }
++        if (inst->GetOpcode() == IR::Opcode::GetAttribute &&
++            (inst->Arg(0).Attribute() == IR::Attribute::BaryCoordSmoothCentroid ||
++             (IR::IsParam(inst->Arg(0).Attribute()) &&
++              inst->Arg(2).U32() >= IR::AttributeIndexDeferredVertex))) {
++            return true;
++        }
++        for (size_t i = 0; i < inst->NumArgs(); ++i) {
++            if (auto* arg = inst->Arg(i).TryInst()) {
++                pending.push_back(arg);
++            }
++        }
++    }
++    return false;
++}
++
++// A temporary register can keep a partial manual interpolation alive through two consecutive
++// structured ifs with complementary conditions: if (c) { r = x; } if (!c) { r = y; }. The
++// first merge phi's skipped input is only observable when both bodies are skipped, which is
++// impossible. Replace that input with zero (keeping the phi, so SSA dominance is unchanged).
++u32 PruneComplementaryIfInputs(IR::Program& program) {
++    struct Guard {
++        IR::Block* header;
++        IR::Block* merge;
++        std::pair<IR::Value, bool> condition;
++    };
++    std::vector<Guard> guards;
++    IR::Block* header = nullptr;
++    for (const auto& node : program.syntax_list) {
++        if (node.type == IR::AbstractSyntaxNode::Type::Block) {
++            header = node.data.block;
++            continue;
++        }
++        if (node.type != IR::AbstractSyntaxNode::Type::If || !header) {
++            continue;
++        }
++        const auto& branch = node.data.if_node;
++        const auto successors = header->ImmSuccessors();
++        if (successors.size() == 2 && successors[0] != successors[1] &&
++            (successors[0] == branch.body || successors[0] == branch.merge) &&
++            (successors[1] == branch.body || successors[1] == branch.merge) &&
++            branch.body != branch.merge) {
++            guards.push_back({header, branch.merge, CanonicalCondition(branch.cond)});
++        }
++    }
++    u32 count = 0;
++    for (const auto& first : guards) {
++        for (const auto& second : guards) {
++            if (first.merge != second.header || first.header == second.header ||
++                first.condition.first != second.condition.first ||
++                first.condition.second == second.condition.second) {
++                continue;
++            }
++            for (auto& outer : second.merge->Instructions()) {
++                if (outer.GetOpcode() != IR::Opcode::Phi) {
++                    continue;
++                }
++                for (size_t arg = 0; arg < outer.NumArgs(); ++arg) {
++                    if (outer.PhiBlock(arg) != second.header) {
++                        continue;
++                    }
++                    auto* inner = Instruction(outer.Arg(arg), IR::Opcode::Phi);
++                    if (!inner || inner->GetParent() != first.merge || inner->NumArgs() != 2 ||
++                        inner->UseCount() != 1) {
++                        continue;
++                    }
++                    for (size_t skipped = 0; skipped < 2; ++skipped) {
++                        if (inner->PhiBlock(skipped) != first.header ||
++                            inner->PhiBlock(1 - skipped) == first.header ||
++                            !DependsOnDeferredInterpolation(inner->Arg(skipped))) {
++                            continue;
++                        }
++                        if (inner->Type() == IR::Type::U32) {
++                            inner->SetArg(skipped, IR::Value{0u});
++                        } else if (inner->Type() == IR::Type::F32) {
++                            inner->SetArg(skipped, IR::Value{0.0f});
++                        } else {
++                            continue;
++                        }
++                        ++count;
++                    }
++                }
++            }
++        }
++    }
++    return count;
++}
++
++bool HasUnloweredInterpolation(IR::Program& program,
++                               const std::array<bool, IR::NumParams>& lowered) {
++    for (auto* block : program.blocks) {
++        for (auto& inst : block->Instructions()) {
++            if (inst.GetOpcode() != IR::Opcode::GetAttribute) {
++                continue;
++            }
++            const auto attr = inst.Arg(0).Attribute();
++            if (attr == IR::Attribute::BaryCoordSmoothCentroid) {
++                return true;
++            }
++            if (IR::IsParam(attr) && inst.Arg(2).U32() >= IR::AttributeIndexDeferredVertex &&
++                (inst.Arg(2).U32() != IR::AttributeIndexDeferredVertex ||
++                 lowered[u32(attr) - u32(IR::Attribute::Param0)])) {
++                return true;
++            }
++        }
++    }
++    return false;
++}
+ } // namespace
+ 
+ void LowerManualInterpolation(IR::Program& program, const RuntimeInfo& runtime_info) {
+@@ -244,6 +381,13 @@ void LowerManualInterpolation(IR::Program& program, const RuntimeInfo& runtime_i
+         std::printf("Shader: Pascal centroid interpolation, %u components in %016llx\n", count,
+                     static_cast<unsigned long long>(program.info.pgm_hash));
+     }
++    if (HasUnloweredInterpolation(program, lowered)) {
++        if (const u32 pruned = PruneComplementaryIfInputs(program)) {
++            DeadCodeEliminationPass(program);
++            std::printf("Shader: Pascal pruned %u unreachable interpolation inputs in %016llx\n",
++                        pruned, static_cast<unsigned long long>(program.info.pgm_hash));
++        }
++    }
+     // Do not silently flatten unrelated per-vertex operations. Retain the old standalone-P0
+     // fallback, and reject any raw delta or mixed flat/centroid use left after the rewrite.
+     for (auto* block : program.blocks) {
+diff --git a/tests/test_pascal_interpolation.cpp b/tests/test_pascal_interpolation.cpp
+index 34beac1..6f823c9 100644
+--- a/tests/test_pascal_interpolation.cpp
++++ b/tests/test_pascal_interpolation.cpp
+@@ -76,16 +76,79 @@ int main(int argc, char** argv) {
+         // Center and centroid components share an input location; do not decorate it Centroid.
+         ir.SetAttribute(IR::Attribute::RenderTarget0, ir.GetAttribute(IR::Attribute::Param0, 0), 2);
+     }
+-    ir.SetAttribute(IR::Attribute::RenderTarget0, mode == "escaped"
+-                        ? ir.GetVectorReg<IR::F32>(IR::VectorReg::V11) : mode == "raw-centroid"
+-                        ? ir.GetVectorReg<IR::F32>(IR::VectorReg::V2) : ir.Imm32(1.0f), 3);
+-    ir.Epilogue();
++    const bool guarded = mode.starts_with("guarded-");
++    if (!guarded) {
++        ir.SetAttribute(IR::Attribute::RenderTarget0, mode == "escaped"
++                            ? ir.GetVectorReg<IR::F32>(IR::VectorReg::V11) : mode == "raw-centroid"
++                            ? ir.GetVectorReg<IR::F32>(IR::VectorReg::V2) : ir.Imm32(1.0f), 3);
++        ir.Epilogue();
++    }
+     IR::Program program(info);
+     program.blocks.push_back(&block);
+     program.post_order_blocks.push_back(&block);
+     program.syntax_list.push_back({.data = {.block = &block},
+                                    .type = IR::AbstractSyntaxNode::Type::Block});
+     program.syntax_list.push_back({.type = IR::AbstractSyntaxNode::Type::Return});
++    IR::Block first_body(pool), first_merge(pool), second_body(pool), second_merge(pool);
++    IR::Inst* guarded_phi = nullptr;
++    if (guarded) {
++        // Show 23 leaves P0 + i*P10 in a temporary VGPR after completing centroid UVs.
++        // Two consecutive if(c)/if(!c) assignments overwrite that register on every path,
++        // but the initial value remains syntactically live through nested SSA phis.
++        const auto p0 = ir.GetAttribute(IR::Attribute::Param0, 3, IR::AttributeIndexDeferredVertex);
++        const auto p1 = ir.GetAttribute(IR::Attribute::Param0, 3, IR::AttributeIndexDeferredVertex + 1);
++        const auto i = ir.GetAttribute(IR::Attribute::BaryCoordSmoothCentroid, 0);
++        const auto partial = ir.BitCast<IR::U32>(IR::F32{ir.FPFma(ir.FPSub(p1, p0), i, p0)});
++        auto condition = ir.GetAttributeU1(IR::Attribute::IsFrontFace);
++        if (mode == "guarded-reversed") condition = ir.LogicalNot(condition);
++        const auto first_condition = ir.ConditionRef(condition);
++        block.AddBranch(&first_body);
++        block.AddBranch(&first_merge);
++        first_body.AddBranch(&first_merge);
++        first_merge.AppendNewInst(IR::Opcode::Phi, {});
++        guarded_phi = &first_merge.back();
++        guarded_phi->SetFlags(IR::Type::U32);
++        guarded_phi->AddPhiOperand(&block, partial);
++        guarded_phi->AddPhiOperand(&first_body, IR::Value{0x3e800000u}); // 0.25f
++        IR::IREmitter merge_ir(first_merge);
++        auto next_condition = mode == "guarded-same-condition" ? condition : merge_ir.LogicalNot(condition);
++        if (mode == "guarded-unrelated") {
++            next_condition = merge_ir.FPGreaterThan(merge_ir.GetAttribute(IR::Attribute::FragCoord, 0),
++                                                   merge_ir.Imm32(0.0f));
++        }
++        const auto second_condition = merge_ir.ConditionRef(next_condition);
++        if (mode == "guarded-live") {
++            merge_ir.SetAttribute(IR::Attribute::RenderTarget0,
++                                  merge_ir.BitCast<IR::F32>(IR::U32{IR::Value{guarded_phi}}), 2);
++        }
++        first_merge.AddBranch(&second_body);
++        first_merge.AddBranch(&second_merge);
++        second_body.AddBranch(&second_merge);
++        second_merge.AppendNewInst(IR::Opcode::Phi, {});
++        auto& result = second_merge.back();
++        result.SetFlags(IR::Type::U32);
++        result.AddPhiOperand(&first_merge, IR::Value{guarded_phi});
++        result.AddPhiOperand(&second_body, IR::Value{0x3f400000u}); // 0.75f
++        IR::IREmitter finish(second_merge);
++        finish.SetAttribute(IR::Attribute::RenderTarget0,
++                            finish.BitCast<IR::F32>(IR::U32{IR::Value{&result}}), 3);
++        finish.Epilogue();
++        using Node = IR::AbstractSyntaxNode;
++        program.blocks = {&block, &first_body, &first_merge, &second_body, &second_merge};
++        program.post_order_blocks = {&second_merge, &second_body, &first_merge, &first_body, &block};
++        program.syntax_list = {
++            {.data = {.block = &block}, .type = Node::Type::Block},
++            {.data = {.if_node = {first_condition, &first_body, &first_merge}}, .type = Node::Type::If},
++            {.data = {.block = &first_body}, .type = Node::Type::Block},
++            {.data = {.end_if = {&first_merge}}, .type = Node::Type::EndIf},
++            {.data = {.block = &first_merge}, .type = Node::Type::Block},
++            {.data = {.if_node = {second_condition, &second_body, &second_merge}}, .type = Node::Type::If},
++            {.data = {.block = &second_body}, .type = Node::Type::Block},
++            {.data = {.end_if = {&second_merge}}, .type = Node::Type::EndIf},
++            {.data = {.block = &second_merge}, .type = Node::Type::Block},
++            {.type = Node::Type::Return},
++        };
++    }
+     Optimization::SsaRewritePass(program);
+     Optimization::ConstantPropagationPass(program.post_order_blocks);
+     Optimization::DeadCodeEliminationPass(program);
+@@ -105,6 +168,8 @@ int main(int argc, char** argv) {
+         }
+     }
+     if (mode != "amd" && mode != "khr") Optimization::LowerManualInterpolation(program, runtime);
++    if (guarded && (!guarded_phi->Arg(0).IsImmediate() || guarded_phi->Arg(0).U32() != 0 ||
++                    guarded_phi->Arg(1).U32() != 0x3e800000u)) return 8;
+     Optimization::ConstantPropagationPass(program.post_order_blocks);
+     Optimization::DeadCodeEliminationPass(program);
+     Optimization::CollectShaderInfoPass(program, profile);
+-- 
+2.50.1.windows.1
+

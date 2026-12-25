@@ -1,0 +1,56 @@
+From 6f967e7aac4be6dd572488a15d2333a984c03af3 Mon Sep 17 00:00:00 2001
+From: ChronoRixun <174843372+ChronoRixun@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 07:14:47 -0600
+Subject: [PATCH] Show 20: refuse impossible textures in every texture binding
+ (Show 24's 07:20 addition)
+
+---
+ gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp | 8 ++------
+ gpu/shadps4/video_core/texture_cache/image_info.h        | 5 +++++
+ 2 files changed, 7 insertions(+), 6 deletions(-)
+
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index d094c32..972d24d 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -4508,9 +4508,7 @@ Rasterizer::ImageDescCacheEntry& Rasterizer::CachedImageDescEntry(const AmdGpu::
+     if (entry.flags != flags || entry.sharp != key ||
+         BbToggle::Disabled(BbToggle::ImageDescCache)) {
+         entry.desc = VideoCore::TextureCache::ImageDesc{sharp, res};
+-        const auto& info = entry.desc.info;
+-        entry.implausible = info.size.width > 16384 || info.size.height > 16384 ||
+-                            info.guest_size == 0 || info.guest_size > (256u << 20);
++        entry.implausible = !entry.desc.info.Plausible();
+         entry.sharp = key;
+         entry.flags = flags;
+         entry.found_generation = ~0ULL;
+@@ -4710,9 +4708,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
+                 // The whole texture must be mapped and of a plausible size: a stale entry can
+                 // look valid and span unmapped memory (an upload from it lost the device).
+                 auto& desc = image_desc_storage.emplace_back(entry_sharp, image_desc);
+-                if (desc.info.size.width > 16384 || desc.info.size.height > 16384 ||
+-                    desc.info.guest_size == 0 || desc.info.guest_size > (256u << 20) ||
+-                    desc.info.oversized ||
++                if (!desc.info.Plausible() ||
+                     !memory->IsValidGpuMapping(desc.info.guest_address, desc.info.guest_size)) {
+                     image_bindings.emplace_back(VideoCore::ImageId{}, &desc);
+                     image_binding_entries.push_back(nullptr);
+diff --git a/gpu/shadps4/video_core/texture_cache/image_info.h b/gpu/shadps4/video_core/texture_cache/image_info.h
+index fa20067..eb5e2b7 100644
+--- a/gpu/shadps4/video_core/texture_cache/image_info.h
++++ b/gpu/shadps4/video_core/texture_cache/image_info.h
+@@ -60,6 +60,11 @@ struct ImageInfo {
+     u64 UpdateSize();
+     /// UpdateSize for a T#: keeps the image within what the host takes and 32 bits can describe.
+     void UpdateSizeWithinLimits(bool is_cube);
++    /// Whether a T# can be a real texture. One that can't leaves its binding empty.
++    bool Plausible() const {
++        return !oversized && size.width <= 16384 && size.height <= 16384 && guest_size != 0 &&
++               guest_size <= (256u << 20);
++    }
+ 
+     struct {
+         VAddr cmask_addr;
+-- 
+2.50.1.windows.1
+

@@ -1,0 +1,51 @@
+From 2fe22aecd4bb5d91503d86368c4661bf0a73be4c Mon Sep 17 00:00:00 2001
+From: ChronoRixun <174843372+ChronoRixun@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 08:09:06 -0600
+Subject: [PATCH] Show 20: an engine with the uniform readback draws the team's
+ own kit and ignores the Boston mark
+
+---
+ gpu/bbnet/show20_local.cpp | 20 +++++++++++++++++++-
+ 1 file changed, 19 insertions(+), 1 deletion(-)
+
+diff --git a/gpu/bbnet/show20_local.cpp b/gpu/bbnet/show20_local.cpp
+index 52856e2..000f610 100644
+--- a/gpu/bbnet/show20_local.cpp
++++ b/gpu/bbnet/show20_local.cpp
+@@ -138,6 +138,19 @@ constexpr std::array<u32, 2> BostonUniforms{0, 8};
+ std::atomic<uintptr_t> stock_uniform_team{0};
+ std::atomic<unsigned> stock_uniform_loads{0};
+ std::atomic<unsigned> first_uniform_reply{0};
++
++// An engine with the custom-uniform readback (vk_rasterizer, CUSA17357 programs) draws the created team's own
++// kit correctly, so it ignores the server's stock_uniform mark: the launcher passes --uniform boston to every
++// installed version, and only older engines, which draw the kit marbled, must keep Boston's (12-22, option A).
++// BB_SHOW20_STOCK_UNIFORM=1, or the readback switched off (BB_SHOW_UNIFORM_READBACK=0), keeps Boston's kit.
++bool OwnKit() {
++    static const bool own = [] {
++        const char* readback = std::getenv("BB_SHOW_UNIFORM_READBACK");
++        const char* stock = std::getenv("BB_SHOW20_STOCK_UNIFORM");
++        return !(readback && std::strcmp(readback, "0") == 0) && !(stock && std::strcmp(stock, "1") == 0);
++    }();
++    return own;
++}
+ std::atomic<const char*> first_uniform_reject{nullptr};
+ bool uniform_reply_logged = false;
+ bool uniform_reject_logged = false;
+@@ -444,7 +457,12 @@ extern "C" int show20_local_breakpoint(void* context, const void* address) {
+             u32 team_id{};
+             if (ctx.Rdi && ReadTeamNumber(element, "id", team_id) && team_id == LocalDDTeam) {
+                 u32 club{};
+-                const bool stock = ReadTeamNumber(element, "stock_uniform", club) && club == BostonClub;
++                const bool marked = ReadTeamNumber(element, "stock_uniform", club) && club == BostonClub;
++                const bool stock = marked && !OwnKit();
++                static std::atomic<bool> told{false};
++                if (marked && !stock && !told.exchange(true)) {
++                    std::printf("Show 20 local: team marked for Boston's kit; drawing its own kit (readback)\n");
++                }
+                 stock_uniform_team.store(stock ? ctx.Rdi : 0);
+                 unsigned first{};
+                 first_uniform_reply.compare_exchange_strong(first, stock ? 2 : 1);
+-- 
+2.50.1.windows.1
+

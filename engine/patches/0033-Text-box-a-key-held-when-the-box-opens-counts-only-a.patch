@@ -1,0 +1,173 @@
+From 3868729451f07d64fd98ccf59ea96f490d057612 Mon Sep 17 00:00:00 2001
+From: ChronoRixun <174843372+ChronoRixun@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 09:52:37 -0600
+Subject: [PATCH] Text box: a key held when the box opens counts only after it
+ is released once (held keyboard Cross/Space types nothing; Backspace held
+ later keeps deleting); desk test
+
+---
+ gpu/shim/sdl_window.h                   |  2 +
+ gpu/shim/tests/text_key_filter_test.cpp | 54 +++++++++++++++++++++++++
+ gpu/shim/text_key_filter.h              | 35 ++++++++++++++++
+ gpu/shim/window.cpp                     | 14 +++++++
+ 4 files changed, 105 insertions(+)
+ create mode 100644 gpu/shim/tests/text_key_filter_test.cpp
+ create mode 100644 gpu/shim/text_key_filter.h
+
+diff --git a/gpu/shim/sdl_window.h b/gpu/shim/sdl_window.h
+index f236100..bf22bbf 100644
+--- a/gpu/shim/sdl_window.h
++++ b/gpu/shim/sdl_window.h
+@@ -5,6 +5,7 @@
+ #include <mutex>
+ #include <string>
+ #include "common/types.h"
++#include "text_key_filter.h"
+ 
+ struct SDL_Window;
+ 
+@@ -45,6 +46,7 @@ private:
+     std::string pad_text_last, pad_text_buffer; // BB_PAD_FILE test path for the text box
+     bool pad_text_baseline{}; // set once the box opened: what the file held then never counts
+     void PadFileToTextBox();
++    TextKeyFilter text_keys; // keys held when the box opened count only after a release
+     void UpdateTextTitle();
+     SDL_Window* window{};
+     WindowSystemInfo window_info{};
+diff --git a/gpu/shim/tests/text_key_filter_test.cpp b/gpu/shim/tests/text_key_filter_test.cpp
+new file mode 100644
+index 0000000..9653f94
+--- /dev/null
++++ b/gpu/shim/tests/text_key_filter_test.cpp
+@@ -0,0 +1,54 @@
++// Desk test for gpu/shim/text_key_filter.h (no SDL, no game):
++//   clang++ -std=c++17 -I gpu/shim gpu/shim/tests/text_key_filter_test.cpp -o text_key_filter_test && ./text_key_filter_test
++#include <cstdio>
++#include <string>
++#include "text_key_filter.h"
++
++namespace {
++constexpr int Space = 44, Backspace = 42, Digit3 = 32; // SDL scancodes
++int failures = 0;
++void Check(bool ok, const char* what) {
++    std::printf("%s: %s\n", ok ? "PASS" : "FAIL", what);
++    failures += !ok;
++}
++// Feeds one key-down (first press or repeat) and its text, if any, the way the event loop does.
++void Press(TextKeyFilter& filter, std::string& text, int key, const char* typed) {
++    const bool down = filter.KeyDown(key);
++    if (typed) {
++        if (filter.Text()) text += typed;
++    } else if (down && key == Backspace && !text.empty()) {
++        text.pop_back();
++    }
++}
++} // namespace
++
++int main() {
++    {   // Space (keyboard Cross) opened the box and stays held: its repeats type nothing.
++        TextKeyFilter filter;
++        std::string text = "1";
++        filter.Open({Space});
++        for (int i = 0; i < 5; ++i) Press(filter, text, Space, " ");
++        Check(text == "1", "held Space from the opening types nothing");
++        filter.KeyUp(Space);
++        Press(filter, text, Space, " ");
++        Check(text == "1 ", "Space types again after it was released once");
++    }
++    {   // Backspace pressed and held after the box opened: its repeats keep deleting.
++        TextKeyFilter filter;
++        std::string text = "Walk Club";
++        filter.Open({});
++        for (int i = 0; i < 4; ++i) Press(filter, text, Backspace, nullptr);
++        Check(text == "Walk ", "held Backspace keeps deleting");
++    }
++    {   // Space held from the opening does not block other keys.
++        TextKeyFilter filter;
++        std::string text = "1";
++        filter.Open({Space});
++        Press(filter, text, Space, " ");
++        Press(filter, text, Backspace, nullptr);
++        Press(filter, text, Digit3, "3");
++        Check(text == "3", "other keys work while Space is still held");
++    }
++    std::printf("%d failure(s)\n", failures);
++    return failures ? 1 : 0;
++}
+diff --git a/gpu/shim/text_key_filter.h b/gpu/shim/text_key_filter.h
+new file mode 100644
+index 0000000..2a5fb15
+--- /dev/null
++++ b/gpu/shim/text_key_filter.h
+@@ -0,0 +1,35 @@
++#pragma once
++// The on-screen text box and keys that were already down when it opened (12-22): Space is Cross on the
++// keyboard, so the press that opened the box can still be held. Its key repeats would then type into the
++// box. A key held at the opening counts only after it has been released once; every other key, including
++// a Backspace held down AFTER the box opened, keeps its normal repeats.
++// No SDL here, so gpu/shim/tests/text_key_filter_test.cpp can test it on its own.
++#include <algorithm>
++#include <vector>
++
++class TextKeyFilter {
++public:
++    // The box opened: `down` lists the keys (scancodes) held at that moment.
++    void Open(std::vector<int> down) {
++        held_ = std::move(down);
++        skip_text_ = false;
++    }
++    // A key-down event (first press or a repeat). False: ignore it, and the text it produces.
++    bool KeyDown(int scancode) {
++        skip_text_ = std::find(held_.begin(), held_.end(), scancode) != held_.end();
++        return !skip_text_;
++    }
++    void KeyUp(int scancode) {
++        held_.erase(std::remove(held_.begin(), held_.end(), scancode), held_.end());
++    }
++    // A text event; it follows the key-down that produced it. False: drop it.
++    bool Text() {
++        const bool keep = !skip_text_;
++        skip_text_ = false;
++        return keep;
++    }
++
++private:
++    std::vector<int> held_;
++    bool skip_text_{};
++};
+diff --git a/gpu/shim/window.cpp b/gpu/shim/window.cpp
+index d2a0616..1d655de 100644
+--- a/gpu/shim/window.cpp
++++ b/gpu/shim/window.cpp
+@@ -226,6 +226,14 @@ bool WindowSDL::PollEvents() {
+         if (text_requested) { // SDL text input must be toggled from the window thread
+             text_requested = false;
+             text_active = true;
++            std::vector<int> down;
++            int count = 0;
++            if (const bool* keys = SDL_GetKeyboardState(&count)) {
++                for (int i = 0; i < count; ++i) {
++                    if (keys[i]) down.push_back(i);
++                }
++            }
++            text_keys.Open(std::move(down));
+             SDL_StartTextInput(window);
+             UpdateTextTitle();
+         }
+@@ -250,7 +258,13 @@ bool WindowSDL::PollEvents() {
+     }
+     SDL_Event event;
+     while (SDL_PollEvent(&event)) {
++        if (text_active && event.type == SDL_EVENT_KEY_UP) {
++            text_keys.KeyUp(event.key.scancode); // still handled below, as before
++        }
+         if (text_active && (event.type == SDL_EVENT_TEXT_INPUT || event.type == SDL_EVENT_KEY_DOWN)) {
++            if (event.type == SDL_EVENT_KEY_DOWN ? !text_keys.KeyDown(event.key.scancode) : !text_keys.Text()) {
++                continue; // a key held since the box opened, or the text it typed
++            }
+             std::scoped_lock lock{text_mutex};
+             if (event.type == SDL_EVENT_TEXT_INPUT) {
+                 text += event.text.text;
+-- 
+2.50.1.windows.1
+

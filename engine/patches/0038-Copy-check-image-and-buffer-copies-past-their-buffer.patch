@@ -1,0 +1,356 @@
+From 3459eeb552bd1ec92b6caa22b2e7732a4685bf81 Mon Sep 17 00:00:00 2001
+From: ChronoRixun <174843372+ChronoRixun@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 00:03:27 -0600
+Subject: [PATCH] Copy check: image and buffer copies past their buffer are
+ left out with one log line (Show 22's ce23ad7, Show 24's net)
+
+---
+ gpu/CMakeLists.txt                            |   4 +
+ .../renderer_vulkan/vk_copy_bounds.h          |  54 ++++++++
+ .../video_core/renderer_vulkan/vk_runtime.cpp | 128 +++++++++++++++---
+ tests/test_copy_bounds.cpp                    |  75 ++++++++++
+ 4 files changed, 240 insertions(+), 21 deletions(-)
+ create mode 100644 gpu/shadps4/video_core/renderer_vulkan/vk_copy_bounds.h
+ create mode 100644 tests/test_copy_bounds.cpp
+
+diff --git a/gpu/CMakeLists.txt b/gpu/CMakeLists.txt
+index 22ded14..eb077c8 100644
+--- a/gpu/CMakeLists.txt
++++ b/gpu/CMakeLists.txt
+@@ -351,6 +351,10 @@ if (WIN32)
+     target_link_libraries(pascal-interp-test PRIVATE onecore)
+ endif()
+ 
++add_executable(copy-bounds-test EXCLUDE_FROM_ALL ../tests/test_copy_bounds.cpp)
++target_include_directories(copy-bounds-test PRIVATE shadps4 ../third_party/Vulkan-Headers/include)
++target_compile_options(copy-bounds-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
++
+ # bbport: FSR 4 benchmark outside the game (tools/fsr4_bench.cpp): ninja -C out/gpu fsr4-bench.
+ add_executable(upscaler-support-test EXCLUDE_FROM_ALL ../tests/test_upscaler_support.cpp
+     shim/bbport_settings.cpp)
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_copy_bounds.h b/gpu/shadps4/video_core/renderer_vulkan/vk_copy_bounds.h
+new file mode 100644
+index 0000000..bb78673
+--- /dev/null
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_copy_bounds.h
+@@ -0,0 +1,54 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// bbport: whether a copy between a buffer and an image, or between two buffers, stays inside the
++// buffer. The driver doesn't check it: a copy that ends past its buffer writes over whatever lies
++// behind it, or the graphics device is lost. No device is needed (tests/test_copy_bounds.cpp).
++#pragma once
++
++#include <algorithm>
++#include <cstdint>
++#include <span>
++#include <vulkan/vulkan.hpp>
++#include <vulkan/vulkan_format_traits.hpp>
++
++namespace Vulkan::CopyBounds {
++
++/// Bytes from bufferOffset to the last byte of the copy (Vulkan's buffer addressing for image copies).
++inline uint64_t ImageCopySize(const vk::BufferImageCopy& copy, const vk::Format pixel_format) {
++    const uint32_t row_length = copy.bufferRowLength ? copy.bufferRowLength : copy.imageExtent.width;
++    const uint32_t height = copy.bufferImageHeight ? copy.bufferImageHeight : copy.imageExtent.height;
++
++    const auto block = vk::blockExtent(pixel_format);
++    // Buffer transfers of a combined depth/stencil format select a single plane.
++    uint32_t block_size = vk::blockSize(pixel_format);
++    if (copy.imageSubresource.aspectMask == vk::ImageAspectFlagBits::eStencil) {
++        block_size = 1;
++    } else if (copy.imageSubresource.aspectMask == vk::ImageAspectFlagBits::eDepth) {
++        block_size = pixel_format == vk::Format::eD16Unorm ||
++                     pixel_format == vk::Format::eD16UnormS8Uint ? 2u : 4u;
++    }
++    const uint64_t row_pitch = ((uint64_t(row_length) + block[0] - 1) / block[0]) * block_size;
++    const uint64_t slice_pitch = ((uint64_t(height) + block[1] - 1) / block[1]) * row_pitch;
++
++    const uint64_t width_in_blocks = (uint64_t(copy.imageExtent.width) + block[0] - 1) / block[0];
++    const uint64_t height_in_blocks = (uint64_t(copy.imageExtent.height) + block[1] - 1) / block[1];
++    const uint64_t num_slices = uint64_t(copy.imageExtent.depth) * copy.imageSubresource.layerCount;
++    if (!width_in_blocks || !height_in_blocks || !num_slices) {
++        return 0;
++    }
++    return (num_slices - 1) * slice_pitch + (height_in_blocks - 1) * row_pitch +
++           width_in_blocks * block_size;
++}
++
++inline bool Inside(uint64_t offset, uint64_t size, uint64_t buffer_size) {
++    return offset <= buffer_size && size <= buffer_size - offset;
++}
++
++inline bool Inside(const vk::BufferImageCopy& copy, vk::Format format, uint64_t buffer_size) {
++    return Inside(copy.bufferOffset, ImageCopySize(copy, format), buffer_size);
++}
++
++inline bool Inside(const vk::BufferCopy& copy, uint64_t src_size, uint64_t dst_size) {
++    return Inside(copy.srcOffset, copy.size, src_size) && Inside(copy.dstOffset, copy.size, dst_size);
++}
++
++} // namespace Vulkan::CopyBounds
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.cpp
+index 168113d..f93cbd3 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.cpp
+@@ -1,14 +1,18 @@
+ // SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <algorithm>
+ #include <atomic>
+ #include <cstdio>
++#include <string>
++#include <vector>
+ 
+ #include <boost/container/small_vector.hpp>
+ #include "bbport_toggles.h"
+ #include "core/show23_gfx.h"
+ #include "video_core/buffer_cache/buffer.h"
+ #include "video_core/renderer_vulkan/liverpool_to_vk.h"
++#include "video_core/renderer_vulkan/vk_copy_bounds.h"
+ #include "video_core/renderer_vulkan/vk_instance.h"
+ #include "video_core/renderer_vulkan/vk_runtime.h"
+ #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
+@@ -86,27 +90,48 @@ static std::pair<u32, u32> SanitizeCopyLayers(const VideoCore::ImageInfo& src_in
+ }
+ 
+ static u64 BufferImageCopySize(const vk::BufferImageCopy& copy, const vk::Format pixel_format) {
+-    const u32 row_length = copy.bufferRowLength ? copy.bufferRowLength : copy.imageExtent.width;
+-    const u32 height = copy.bufferImageHeight ? copy.bufferImageHeight : copy.imageExtent.height;
+-
+-    const auto block = vk::blockExtent(pixel_format);
+-    // Buffer transfers of a combined depth/stencil format select a single plane.
+-    u32 block_size = vk::blockSize(pixel_format);
+-    if (copy.imageSubresource.aspectMask == vk::ImageAspectFlagBits::eStencil) {
+-        block_size = 1;
+-    } else if (copy.imageSubresource.aspectMask == vk::ImageAspectFlagBits::eDepth) {
+-        block_size = pixel_format == vk::Format::eD16Unorm ||
+-                     pixel_format == vk::Format::eD16UnormS8Uint ? 2u : 4u;
+-    }
+-    const u64 row_pitch = ((u64(row_length) + block[0] - 1) / block[0]) * block_size;
+-    const u64 slice_pitch = ((u64(height) + block[1] - 1) / block[1]) * row_pitch;
+-
+-    const u32 width_in_blocks = (copy.imageExtent.width + block[0] - 1) / block[0];
+-    const u32 height_in_blocks = (copy.imageExtent.height + block[1] - 1) / block[1];
+-    const u64 num_slices = u64(copy.imageExtent.depth) * copy.imageSubresource.layerCount;
+-
+-    return (num_slices - 1) * slice_pitch + (height_in_blocks - 1) * row_pitch +
+-           width_in_blocks * block_size;
++    return CopyBounds::ImageCopySize(copy, pixel_format);
++}
++
++/// bbport: a copy that would end past its buffer is left out and reported (vk_copy_bounds.h): the
++/// picture may be wrong for a moment, but the graphics device isn't lost.
++static bool ReportOverrun() {
++    static std::atomic<u32> reports{};
++    return reports.fetch_add(1, std::memory_order_relaxed) < 40;
++}
++
++static void PrintBuffer(const char* role, const VideoCore::Buffer& buffer) {
++    const u64 address = buffer.BufferDeviceAddress();
++    std::printf(" %s GPU 0x%llx-0x%llx (%llu bytes)", role, static_cast<unsigned long long>(address),
++                static_cast<unsigned long long>(address + buffer.SizeBytes()),
++                static_cast<unsigned long long>(buffer.SizeBytes()));
++}
++
++static void PrintImageOverrun(const VideoCore::Image& image, const VideoCore::Buffer& buffer,
++                              const vk::BufferImageCopy& copy, vk::Format format, bool upload) {
++    if (!ReportOverrun()) {
++        return;
++    }
++    const auto& info = image.info;
++    std::printf("Copy check: left out image %s past its buffer: guest %#llx (%llu bytes) %ux%ux%u, "
++                "%u mips, %u layers, %u samples, %u bits, tile %s, guest %s, host %s; mip %u layers "
++                "%u+%u aspect %x row %u height %u extent %ux%ux%u offset %llu needs %llu;",
++                upload ? "upload" : "download", static_cast<unsigned long long>(info.guest_address),
++                static_cast<unsigned long long>(info.guest_size), info.size.width, info.size.height,
++                info.size.depth, u32(info.resources.levels), u32(info.resources.layers),
++                u32(info.num_samples), u32(info.num_bits),
++                std::string{AmdGpu::NameOf(info.tile_mode)}.c_str(),
++                vk::to_string(info.pixel_format).c_str(), vk::to_string(format).c_str(),
++                copy.imageSubresource.mipLevel, copy.imageSubresource.baseArrayLayer,
++                copy.imageSubresource.layerCount,
++                static_cast<u32>(static_cast<VkImageAspectFlags>(copy.imageSubresource.aspectMask)),
++                copy.bufferRowLength, copy.bufferImageHeight, copy.imageExtent.width,
++                copy.imageExtent.height, copy.imageExtent.depth,
++                static_cast<unsigned long long>(copy.bufferOffset),
++                static_cast<unsigned long long>(CopyBounds::ImageCopySize(copy, format)));
++    PrintBuffer("buffer", buffer);
++    std::printf("\n");
++    std::fflush(stdout);
+ }
+ 
+ bool Runtime::GuestCopyFits(const VideoCore::Image& image, const vk::BufferImageCopy& copy,
+@@ -144,6 +169,30 @@ void Runtime::TickFrame() {
+ 
+ void Runtime::CopyBuffer(const VideoCore::Buffer* src, const VideoCore::Buffer* dst,
+                          std::span<const vk::BufferCopy> copies) {
++    const auto inside = [&](const vk::BufferCopy& copy) {
++        return CopyBounds::Inside(copy, src->SizeBytes(), dst->SizeBytes());
++    };
++    if (!std::ranges::all_of(copies, inside)) [[unlikely]] {
++        std::vector<vk::BufferCopy> kept;
++        for (const auto& copy : copies) {
++            if (inside(copy)) {
++                kept.push_back(copy);
++            } else if (ReportOverrun()) {
++                std::printf("Copy check: left out buffer copy past its buffer: from %llu to %llu, %llu "
++                            "bytes;", static_cast<unsigned long long>(copy.srcOffset),
++                            static_cast<unsigned long long>(copy.dstOffset),
++                            static_cast<unsigned long long>(copy.size));
++                PrintBuffer("source", *src);
++                PrintBuffer("target", *dst);
++                std::printf("\n");
++                std::fflush(stdout);
++            }
++        }
++        if (!kept.empty()) {
++            CopyBuffer(src, dst, kept);
++        }
++        return;
++    }
+     scheduler.EndRendering();
+ 
+     // bbport: many regions (HLE copy shaders) are tracked as one bounding range per buffer:
+@@ -194,6 +243,16 @@ void Runtime::CopyBuffer(const VideoCore::Buffer* src, const VideoCore::Buffer*
+ }
+ 
+ void Runtime::FillBuffer(const VideoCore::Buffer* dst, u64 offset, u64 size, u32 value) {
++    if (!CopyBounds::Inside(offset, size, dst->SizeBytes())) [[unlikely]] {
++        if (ReportOverrun()) {
++            std::printf("Copy check: left out buffer fill past its buffer: at %llu, %llu bytes;",
++                        static_cast<unsigned long long>(offset), static_cast<unsigned long long>(size));
++            PrintBuffer("target", *dst);
++            std::printf("\n");
++            std::fflush(stdout);
++        }
++        return;
++    }
+     scheduler.EndRendering();
+ 
+     if (IsBufferAccessed(dst, offset, size, true)) {
+@@ -305,6 +364,23 @@ bool Runtime::TransferImage(VideoCore::Image& image, const VideoCore::Buffer& bu
+ void Runtime::TransferNativeImage(VideoCore::Image& image, const VideoCore::Buffer& buffer,
+                                   std::span<const vk::BufferImageCopy> copies, bool upload) {
+     const auto format = image.backing->image.image_ci.format;
++    const auto inside = [&](const vk::BufferImageCopy& copy) {
++        return CopyBounds::Inside(copy, format, buffer.SizeBytes());
++    };
++    if (!std::ranges::all_of(copies, inside)) [[unlikely]] {
++        std::vector<vk::BufferImageCopy> kept;
++        for (const auto& copy : copies) {
++            if (inside(copy)) {
++                kept.push_back(copy);
++            } else {
++                PrintImageOverrun(image, buffer, copy, format, upload);
++            }
++        }
++        if (!kept.empty()) {
++            TransferNativeImage(image, buffer, kept, upload);
++        }
++        return;
++    }
+     const auto layout = upload ? vk::ImageLayout::eTransferDstOptimal : vk::ImageLayout::eTransferSrcOptimal;
+     const auto image_access = upload ? vk::AccessFlagBits2::eTransferWrite : vk::AccessFlagBits2::eTransferRead;
+     const auto buffer_access = upload ? vk::AccessFlagBits2::eTransferRead : vk::AccessFlagBits2::eTransferWrite;
+@@ -459,6 +535,16 @@ void Runtime::CopyImageWithBuffer(VideoCore::Image* src, VideoCore::Image* dst,
+     };
+     const auto copy_size = BufferImageCopySize(buffer_copy, src->backing->image.image_ci.format);
+ 
++    for (const auto* image : {src, dst}) {
++        const auto format = image->backing->image.image_ci.format;
++        auto checked = buffer_copy;
++        checked.imageSubresource.aspectMask = image->aspect_mask & ~vk::ImageAspectFlagBits::eStencil;
++        if (!CopyBounds::Inside(checked, format, buffer->SizeBytes())) [[unlikely]] {
++            PrintImageOverrun(*image, *buffer, checked, format, image == dst);
++            return;
++        }
++    }
++
+     scheduler.EndRendering();
+ 
+     bool needs_flush =
+diff --git a/tests/test_copy_bounds.cpp b/tests/test_copy_bounds.cpp
+new file mode 100644
+index 0000000..f086c0c
+--- /dev/null
++++ b/tests/test_copy_bounds.cpp
+@@ -0,0 +1,75 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// Copies between images and buffers are measured exactly: one byte too many is caught, and a copy
++// that fills its buffer to the last byte is let through.
++#include <cstdio>
++#include <cstdlib>
++
++#include "video_core/renderer_vulkan/vk_copy_bounds.h"
++
++using namespace Vulkan;
++
++static unsigned checks;
++#define CHECK(...) do {                                                            \
++    if (!(__VA_ARGS__)) {                                                           \
++        std::fprintf(stderr, "Copy bounds failed at line %d\n", __LINE__);           \
++        std::exit(1);                                                               \
++    }                                                                              \
++    ++checks;                                                                      \
++} while (false)
++
++static vk::BufferImageCopy Copy(uint32_t width, uint32_t height, uint32_t row = 0, uint32_t rows = 0,
++                                uint32_t depth = 1, uint32_t layers = 1, uint64_t offset = 0,
++                                vk::ImageAspectFlags aspect = vk::ImageAspectFlagBits::eColor) {
++    vk::BufferImageCopy copy;
++    copy.bufferOffset = offset;
++    copy.bufferRowLength = row;
++    copy.bufferImageHeight = rows;
++    copy.imageSubresource.aspectMask = aspect;
++    copy.imageSubresource.layerCount = layers;
++    copy.imageExtent = vk::Extent3D{width, height, depth};
++    return copy;
++}
++
++// `size` is exactly what the copy needs.
++static void Exact(const vk::BufferImageCopy& copy, vk::Format format, uint64_t size) {
++    CHECK(CopyBounds::ImageCopySize(copy, format) == size);
++    CHECK(CopyBounds::Inside(copy, format, copy.bufferOffset + size));
++    CHECK(!CopyBounds::Inside(copy, format, copy.bufferOffset + size - 1));
++}
++
++int main() {
++    using F = vk::Format;
++    constexpr uint64_t MiB = 1 << 20;
++    // Plain pictures, and rows padded in the buffer (the last row isn't padded).
++    Exact(Copy(1920, 1080), F::eR8G8B8A8Unorm, 1920ull * 1080 * 4);
++    Exact(Copy(1920, 1080, 2048, 1088), F::eR16G16B16A16Sfloat, (1079ull * 2048 + 1920) * 8);
++    // Compressed pictures count in blocks, also when the size isn't a multiple of four.
++    Exact(Copy(4096, 4096), F::eBc7SrgbBlock, 16 * MiB);
++    Exact(Copy(4096, 4096), F::eBc1RgbaUnormBlock, 8 * MiB);
++    Exact(Copy(1, 1, 32, 32), F::eBc3UnormBlock, 16);
++    Exact(Copy(6, 6, 32, 32), F::eBc7UnormBlock, 8 * 16 + 2 * 16);
++    // Layers and volumes; every slice but the last has its full padded height.
++    Exact(Copy(256, 256, 256, 256, 1, 6), F::eR8G8B8A8Unorm, 6ull * 256 * 256 * 4);
++    Exact(Copy(100, 50, 128, 64, 3, 1), F::eR8Unorm, 2ull * 128 * 64 + 49 * 128 + 100);
++    // One plane of a depth picture: 16-bit depth takes 2 bytes, 32-bit depth 4, stencil 1.
++    const auto depth = vk::ImageAspectFlagBits::eDepth, stencil = vk::ImageAspectFlagBits::eStencil;
++    Exact(Copy(2048, 2048, 0, 0, 1, 1, 0, depth), F::eD16UnormS8Uint, 8 * MiB);
++    Exact(Copy(2048, 2048, 0, 0, 1, 1, 0, depth), F::eD32SfloatS8Uint, 16 * MiB);
++    Exact(Copy(2048, 2048, 0, 0, 1, 1, 0, stencil), F::eD32SfloatS8Uint, 4 * MiB);
++    // A 48 MiB buffer, as in the crash of 2026-12-22: a mip behind its end is caught, wherever it starts.
++    Exact(Copy(4096, 2048, 0, 0, 1, 1, 16 * MiB), F::eR8G8B8A8Unorm, 32 * MiB);
++    CHECK(CopyBounds::Inside(Copy(4096, 2048, 0, 0, 1, 1, 16 * MiB), F::eR8G8B8A8Unorm, 48 * MiB));
++    CHECK(!CopyBounds::Inside(Copy(4096, 2048, 0, 0, 1, 1, 16 * MiB + 4), F::eR8G8B8A8Unorm, 48 * MiB));
++    CHECK(!CopyBounds::Inside(Copy(4, 4, 0, 0, 1, 1, 48 * MiB), F::eBc7SrgbBlock, 48 * MiB));
++    CHECK(!CopyBounds::Inside(Copy(4, 4, 0, 0, 1, 1, 64 * MiB), F::eBc7SrgbBlock, 48 * MiB));
++    // Nothing to copy, and sizes that don't fit in 32 bits.
++    CHECK(CopyBounds::ImageCopySize(Copy(0, 4), F::eR8Unorm) == 0);
++    Exact(Copy(16384, 16384, 0, 0, 1, 4), F::eR32G32B32A32Sfloat, 16ull * 1024 * MiB);
++    CHECK(!CopyBounds::Inside(~0ull - 3, 8, 16) && !CopyBounds::Inside(8, ~0ull, 16));
++    // Buffer to buffer: both sides count.
++    CHECK(CopyBounds::Inside(vk::BufferCopy{16, 0, 48}, 64, 48));
++    CHECK(!CopyBounds::Inside(vk::BufferCopy{17, 0, 48}, 64, 48));
++    CHECK(!CopyBounds::Inside(vk::BufferCopy{16, 1, 48}, 64, 48));
++    std::printf("Copy bounds: %u checks passed\n", checks);
++    return 0;
++}
+-- 
+2.50.1.windows.1
+

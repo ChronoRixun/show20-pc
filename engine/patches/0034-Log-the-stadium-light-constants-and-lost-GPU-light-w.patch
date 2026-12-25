@@ -1,0 +1,361 @@
+From 6463fc51ebf3467f66165225669cae6e681ce003 Mon Sep 17 00:00:00 2001
+From: ChronoRixun <174843372+ChronoRixun@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 00:08:21 -0600
+Subject: [PATCH] Log the stadium light constants and lost GPU light writes
+ (Show 23's light-merge check, log only)
+
+---
+ gpu/CMakeLists.txt                            |   4 +
+ .../video_core/buffer_cache/buffer_cache.cpp  |   2 +
+ .../renderer_vulkan/vk_rasterizer.cpp         |   5 +
+ gpu/shim/core/light_constants.h               | 174 ++++++++++++++++++
+ tests/test_light_constants.cpp                | 101 ++++++++++
+ 5 files changed, 286 insertions(+)
+ create mode 100644 gpu/shim/core/light_constants.h
+ create mode 100644 tests/test_light_constants.cpp
+
+diff --git a/gpu/CMakeLists.txt b/gpu/CMakeLists.txt
+index 210dde6..b453388 100644
+--- a/gpu/CMakeLists.txt
++++ b/gpu/CMakeLists.txt
+@@ -357,3 +357,7 @@ add_executable(fsr4-bench EXCLUDE_FROM_ALL tools/fsr4_bench.cpp
+     shadps4/video_core/renderer_vulkan/fsr411/fsr411.cpp)
+ target_include_directories(fsr4-bench PRIVATE shadps4/video_core/renderer_vulkan/fsr411)
+ target_link_libraries(fsr4-bench PRIVATE ffx-vulkan::fsr4-v07-vulkan ffx-vulkan::fsr4-v07-assets Vulkan::Vulkan)
++
++add_executable(light-constants-test EXCLUDE_FROM_ALL ../tests/test_light_constants.cpp)
++target_include_directories(light-constants-test PRIVATE shim shadps4)
++target_compile_options(light-constants-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+diff --git a/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp b/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
+index f9264c7..1bea3ac 100644
+--- a/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
++++ b/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
+@@ -17,6 +17,7 @@
+ #include "common/thread.h"
+ #include "video_core/landing_gate.h"
+ #include "common/alignment.h"
++#include "core/light_constants.h"
+ #include "core/memory.h"
+ #include "video_core/amdgpu/liverpool.h"
+ #include "video_core/buffer_cache/buffer.h"
+@@ -969,6 +970,7 @@ template <typename Shadow, typename Fn>
+ void ForEachShadowRun(const Shadow& shadow, Fn&& fn) {
+     const auto* guest = reinterpret_cast<const u8*>(shadow.start);
+     const size_t count = shadow.bytes.size();
++    LightConstants::Merged(shadow.start, shadow.bytes.data(), guest, count); // only looks
+     size_t run_begin = 0;
+     bool run_owned = false;
+     u64 equal_claimed = 0;
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index ade1644..b1d0028 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -21,6 +21,7 @@
+ #include "common/elf_info.h"
+ #include "core/debug_state.h"
+ #include "core/emulator_settings.h"
++#include "core/light_constants.h"
+ #include "core/memory.h"
+ #include "core/show23_gfx.h"
+ #include <vk_mem_alloc.h>
+@@ -4431,6 +4432,10 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
+                     buffer_cache.ForceUpload(vsharp.base_address, size);
+                 }
+                 if (op_t) op_t = __rdtsc();
++                if (desc.is_written) {
++                    // Before the buffer is obtained: that can already merge the page.
++                    LightConstants::Note(stage.pgm_hash, vsharp.base_address, size);
++                }
+                 const auto [buffer, offset] = buffer_cache.ObtainBuffer(
+                     vsharp.base_address, size, desc.is_written, desc.is_formatted);
+                 op_lap(DrawPhases::CObtain);
+diff --git a/gpu/shim/core/light_constants.h b/gpu/shim/core/light_constants.h
+new file mode 100644
+index 0000000..9729455
+--- /dev/null
++++ b/gpu/shim/core/light_constants.h
+@@ -0,0 +1,174 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++
++// The stadium light's constants in the PS4 The Shows. This file is the same in all engines.
++//
++// One compute shader writes some 16-byte slots of a 224-byte buffer (two copies). While a game
++// loads, the game can change a neighbouring slot at the same moment. The buffer cache then gives
++// the whole 64-byte block to the game (ForEachShadowRun), and what the GPU wrote there is lost
++// until the game is closed. In Show 24 that was the sky light on players: all of them dark in day
++// games, from one pitch to the next.
++//
++// This part only looks and tells: one line for each new kind of merge at that buffer. It changes
++// nothing. BB_LIGHT_LOG=0 turns it off.
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++
++#include "common/types.h"
++
++namespace LightConstants {
++
++struct Title {
++    const char* name;
++    u32 shader; // the last 8 digits; they name exact code
++    u32 slots;  // bit n: the shader writes slot n (read from the shader caches)
++};
++
++constexpr u32 Slots(std::initializer_list<int> list) {
++    u32 mask = 0;
++    for (const int slot : list) {
++        mask |= 1u << slot;
++    }
++    return mask;
++}
++
++inline constexpr Title Titles[] = {
++    {"Show 20", 0xc688d88d, Slots({4, 5, 6, 8, 11})},
++    {"Show 21", 0x228f547f, Slots({4, 5, 6, 8, 11})},
++    {"Show 22", 0x0f56cca1, Slots({4, 5, 6, 8, 10, 11})},
++    {"Show 23", 0xa183facd, Slots({4, 5, 7, 9, 10})},
++    {"Show 24", 0xd1bf18f5, Slots({4, 5, 7, 9, 10})},
++};
++
++inline constexpr u64 SlotBytes = 16, BlockBytes = 64, Bytes = 224;
++
++/// Where a title's shader has written the constants. More places than this are not watched.
++struct Place {
++    std::atomic<u64> address{0};
++    const Title* title{};
++};
++inline std::array<Place, 8> places;
++inline std::atomic<u32> num_places{0};
++
++inline bool Enabled() {
++    static const bool enabled = [] {
++        const char* env = std::getenv("BB_LIGHT_LOG");
++        const bool on = !(env && env[0] == '0');
++        std::printf("Light constants: merges are %s\n", on ? "watched (log only)" : "not watched");
++        return on;
++    }();
++    return enabled;
++}
++
++/// A shader is about to write a buffer. One thread at a time calls this.
++inline void Note(u64 shader_hash, u64 address, u64 size) {
++    if (!Enabled()) {
++        return;
++    }
++    for (const auto& title : Titles) {
++        if (title.shader != u32(shader_hash)) {
++            continue;
++        }
++        const u32 known = num_places.load(std::memory_order_relaxed);
++        for (u32 i = 0; i < known; ++i) {
++            if (places[i].address.load(std::memory_order_relaxed) == address) {
++                return;
++            }
++        }
++        static std::atomic<u32> lines{0};
++        const bool watch = size == Bytes && known < places.size();
++        if (lines.fetch_add(1) < 12) {
++            std::printf("Light constants (%s): %llu bytes at 0x%llx, +0x%02x in the 64-byte block%s\n",
++                        title.name, static_cast<unsigned long long>(size),
++                        static_cast<unsigned long long>(address), u32(address % BlockBytes),
++                        watch ? "" : size != Bytes ? "; NOT 224 bytes, not watched" : "; not watched");
++        }
++        if (watch) {
++            places[known].title = &title;
++            places[known].address.store(address, std::memory_order_relaxed);
++            num_places.store(known + 1, std::memory_order_release);
++        }
++        return;
++    }
++}
++
++struct Result {
++    u32 seen{};    ///< slots inside the merged range
++    u32 changed{}; ///< slots the game changed
++    u32 lost{};    ///< slots with the GPU's values that go to the game although it left them alone
++};
++
++/// What the 64-byte rule does to the constants at `place`. `before`: the range's bytes when the GPU
++/// had written it, `now`: the same bytes at the merge, `start`: their address.
++inline Result Judge(u64 place, u32 gpu_slots, u64 start, const u8* before, const u8* now, u64 count) {
++    Result out{};
++    const auto differs = [&](u64 from, u64 to) {
++        from = std::max(from, start);
++        to = std::min(to, start + count);
++        return from < to && std::memcmp(before + (from - start), now + (from - start), to - from) != 0;
++    };
++    for (u32 slot = 0; slot < Bytes / SlotBytes; ++slot) {
++        const u64 at = place + slot * SlotBytes;
++        if (at < start || at + SlotBytes > start + count) {
++            continue;
++        }
++        const u64 block = at / BlockBytes * BlockBytes;
++        const u32 bit = 1u << slot;
++        const bool own = differs(at, at + SlotBytes);
++        out.seen |= bit;
++        out.changed |= own ? bit : 0;
++        if (!own && (gpu_slots & bit) != 0 &&
++            (differs(block, block + BlockBytes) ||
++             differs((at + SlotBytes - 1) / BlockBytes * BlockBytes, at + SlotBytes))) {
++            out.lost |= bit;
++        }
++    }
++    return out;
++}
++
++inline std::string List(u32 mask) {
++    std::string out;
++    for (int slot = 0; slot < 32; ++slot) {
++        if (mask >> slot & 1) {
++            out += (out.empty() ? "" : " ") + std::to_string(slot);
++        }
++    }
++    return out.empty() ? "none" : out;
++}
++
++/// The buffer cache merges a range. The caller holds its lock.
++inline void Merged(u64 start, const u8* before, const u8* now, u64 count) {
++    const u32 known = num_places.load(std::memory_order_acquire);
++    for (u32 i = 0; i < known; ++i) {
++        const u64 place = places[i].address.load(std::memory_order_relaxed);
++        if (start >= place + Bytes || start + count <= place) {
++            continue;
++        }
++        const Title& title = *places[i].title;
++        const Result r = Judge(place, title.slots, start, before, now, count);
++        static std::array<std::array<Result, 6>, 8> told{};
++        static std::array<u32, 8> num_told{};
++        const auto same = [&r](const Result& t) {
++            return t.seen == r.seen && t.changed == r.changed && t.lost == r.lost;
++        };
++        if (num_told[i] == told[i].size() ||
++            std::any_of(told[i].begin(), told[i].begin() + num_told[i], same)) {
++            continue;
++        }
++        told[i][num_told[i]++] = r;
++        std::printf("Light merge (%s): 0x%llx, +0x%02x: slots %s changed by the game; %s%s\n", title.name,
++                    static_cast<unsigned long long>(place), u32(place % BlockBytes),
++                    List(r.changed).c_str(),
++                    r.lost ? "THE GPU'S LIGHT IS LOST in slots " : "nothing of the GPU's is lost",
++                    r.lost ? List(r.lost).c_str() : "");
++        std::fflush(stdout);
++    }
++}
++
++} // namespace LightConstants
+diff --git a/tests/test_light_constants.cpp b/tests/test_light_constants.cpp
+new file mode 100644
+index 0000000..50d7a90
+--- /dev/null
++++ b/tests/test_light_constants.cpp
+@@ -0,0 +1,101 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// The light merge's log line: does it say what the 64-byte rule of the buffer cache really does?
++#include <cstdio>
++#include <vector>
++
++#include "core/light_constants.h"
++
++static unsigned checks, failed;
++#define CHECK(...) do {                                                              \
++    ++checks;                                                                        \
++    if (!(__VA_ARGS__)) {                                                             \
++        ++failed;                                                                    \
++        std::printf("FAILED line %d: %s\n", __LINE__, #__VA_ARGS__);                 \
++    }                                                                                \
++} while (false)
++
++using namespace LightConstants;
++
++/// The rule as it stands in buffer_cache.cpp (ForEachShadowRun): which bytes go to the game.
++static std::vector<bool> GuestOwned(u64 start, const std::vector<u8>& before, const std::vector<u8>& now) {
++    std::vector<bool> owned(before.size());
++    for (size_t i = 0; i < before.size();) {
++        const size_t end = std::min<size_t>(before.size(), (start + i) / 64 * 64 + 64 - start);
++        const bool guest = std::memcmp(before.data() + i, now.data() + i, end - i) != 0;
++        std::fill(owned.begin() + i, owned.begin() + end, guest);
++        i = end;
++    }
++    return owned;
++}
++
++int main() {
++    // Show 24, measured in the game: the game changes 4 bytes of slot 5. At +0x00, +0x10 and +0x20
++    // slot 4 is lost, at +0x30 only slot 7.
++    const Title& show24 = Titles[4];
++    for (const auto& [offset, lost] : {std::pair<u64, u32>{0x00, Slots({4, 7})}, {0x10, Slots({4})},
++                                       {0x20, Slots({4})}, {0x30, Slots({7})}}) {
++        const u64 place = 0x8036751800 + offset;
++        std::vector<u8> before(Bytes, 1), now = before;
++        now[5 * 16 + 4] = 9;
++        const auto r = Judge(place, show24.slots, place, before.data(), now.data(), Bytes);
++        CHECK(r.seen == (1u << 14) - 1 && r.changed == Slots({5}) && r.lost == lost);
++        // Nothing changed: nothing is lost.
++        const auto quiet = Judge(place, show24.slots, place, before.data(), before.data(), Bytes);
++        CHECK(quiet.changed == 0 && quiet.lost == 0);
++    }
++    // Every title, place, changed slot and cut of the range (a page boundary, or neighbours that
++    // belong to the same range), against the rule itself.
++    for (const auto& title : Titles) {
++        for (u64 offset = 0; offset < 64; offset += 16) {
++            for (int from = -64; from <= 208; from += 16) {
++                for (int to = std::max(from + 16, 16); to <= 288; to += 16) {
++                    const u64 place = 0x8036751800 + offset, start = place + from;
++                    const size_t count = to - from;
++                    for (int slot = -4; slot < 18; ++slot) {
++                        const int at = slot * 16 + 8 - from;
++                        if (at < 0 || at >= int(count)) continue;
++                        std::vector<u8> before(count, 1), now = before;
++                        now[at] = 9;
++                        const auto owned = GuestOwned(start, before, now);
++                        const auto r = Judge(place, title.slots, start, before.data(), now.data(), count);
++                        u32 seen = 0, lost = 0;
++                        for (int s = 0; s < 14; ++s) {
++                            const int b = s * 16 - from;
++                            if (b < 0 || b + 16 > int(count)) continue;
++                            seen |= 1u << s;
++                            if (owned[b] && s != slot && (title.slots >> s & 1)) lost |= 1u << s;
++                        }
++                        const u32 changed = slot >= 0 && slot < 14 ? 1u << slot : 0;
++                        ++checks;
++                        if (r.seen != seen || r.lost != lost || r.changed != (changed & seen)) {
++                            if (failed++ < 5) std::printf("FAILED %s +0x%x range %d to %d slot %d\n", title.name, u32(offset), from, to, slot);
++                        }
++                    }
++                }
++            }
++        }
++    }
++    // Only the light shader of a title is noted, with any upper half; another size is told, not watched.
++    Note(0x1234567800000000ull | 0x11111111, 0x1000, Bytes);
++    CHECK(num_places == 0);
++    Note(0xc494757300000000ull | Titles[1].shader, 0x8036751820, 208);
++    CHECK(num_places == 0);
++    Note(0xc494757300000000ull | Titles[1].shader, 0x8036751820, Bytes);
++    Note(0xc494757300000000ull | Titles[1].shader, 0x8036751820, Bytes);
++    Note(Titles[1].shader, 0x803674bc10, Bytes);
++    CHECK(num_places == 2 && places[0].title == &Titles[1] && places[1].address == 0x803674bc10);
++    std::vector<u8> before(Bytes, 1), now = before;
++    now[5 * 16] = 9;
++    std::puts("Expected: three lines (lost, nothing lost, lost in the other copy)");
++    Merged(0x8036751820, before.data(), now.data(), Bytes);
++    Merged(0x8036751820, before.data(), now.data(), Bytes);    // the same again: no line
++    Merged(0x8036751820, before.data(), before.data(), Bytes);
++    Merged(0x803674bc10, before.data(), now.data(), Bytes);
++    Merged(0x8036759000, before.data(), now.data(), Bytes);    // somewhere else: no line
++    for (u64 i = 0; i < 20; ++i) Note(Titles[1].shader, 0x9000000000 + i * 0x1000, Bytes);
++    CHECK(num_places == places.size());
++    for (const auto& a : Titles) for (const auto& b : Titles) CHECK(&a == &b || a.shader != b.shader);
++
++    std::printf("Light constants: %u of %u checks passed\n", checks - failed, checks);
++    return failed ? 1 : 0;
++}
+-- 
+2.50.1.windows.1
+

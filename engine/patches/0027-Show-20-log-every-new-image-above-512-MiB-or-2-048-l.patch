@@ -1,0 +1,45 @@
+From cc55e1cb6ac4c62fe041a607292c2d94ae82aad1 Mon Sep 17 00:00:00 2001
+From: ChronoRixun <174843372+ChronoRixun@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 07:19:25 -0600
+Subject: [PATCH] Show 20: log every new image above 512 MiB or 2,048 layers
+ (size, layers, format)
+
+---
+ gpu/shadps4/video_core/texture_cache/image.cpp | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/gpu/shadps4/video_core/texture_cache/image.cpp b/gpu/shadps4/video_core/texture_cache/image.cpp
+index 75277a2..162dfa3 100644
+--- a/gpu/shadps4/video_core/texture_cache/image.cpp
++++ b/gpu/shadps4/video_core/texture_cache/image.cpp
+@@ -2,6 +2,7 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include "bbport_toggles.h"
++#include <atomic>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <ranges>
+@@ -165,6 +166,19 @@ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
+ 
+     image_uid = global_image_uid.Next();
+     mip_hashes.resize(info.resources.levels);
++    // Show 20 (12-22): name every new image above 512 MiB or with more than 2,048 layers, so a size that
++    // can't be real shows in the log (Show 24's texture-size overflow). Rare by design; at most 32 lines.
++    if (info.guest_size > (512ull << 20) || info.resources.layers > 2048) {
++        static std::atomic<int> logged{0};
++        if (logged.fetch_add(1, std::memory_order_relaxed) < 32) {
++            std::printf("Texture cache: large image at 0x%llx: %llu MiB, %ux%ux%u, %u layers, %u mips, %s\n",
++                        static_cast<unsigned long long>(info.guest_address),
++                        static_cast<unsigned long long>(info.guest_size) >> 20, info.size.width,
++                        info.size.height, info.size.depth, info.resources.layers, info.resources.levels,
++                        vk::to_string(info.pixel_format).c_str());
++            std::fflush(stdout);
++        }
++    }
+     vk::ImageCreateFlags flags{vk::ImageCreateFlagBits::eMutableFormat |
+                                vk::ImageCreateFlagBits::eExtendedUsage};
+     if (info.props.is_volume) {
+-- 
+2.50.1.windows.1
+
