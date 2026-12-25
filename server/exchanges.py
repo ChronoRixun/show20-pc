@@ -131,8 +131,18 @@ class Exchanges:
                 cards[item] = (entry[0], quantity - 1)
         return cards
 
+    @staticmethod
+    def progress(offer, recipe):
+        """Points already traded towards this offer. At least one more card always finishes it."""
+        return min(offer.get("progress", 0), recipe.target - POINTS_PER_COPY)
+
     def feed(self, token, offer, recipe, page):
         spent = "receipt" in offer
+        if "step" in offer:
+            # The game reloads this page after every trade; from now on the same selection is a new trade.
+            state = copy.deepcopy(self.profile.data)
+            del state["exchanges"]["offers"][token]["step"]
+            self.profile.save(state)
         cards = {} if spent else self.eligible(recipe)
         pages = max(1, (len(cards) + PAGE_SIZE - 1) // PAGE_SIZE)
         page = min(max(page, 1), pages)
@@ -141,7 +151,7 @@ class Exchanges:
         feed = ET.Element("feed", page=str(page), total_pages=str(pages))
         text = ("Exchange complete. Reopen Players for another offer." if spent else recipe.text)
         node(feed, "mission", id=token, display_type=0, max_progress=recipe.target,
-             current_progress=recipe.target if spent else 0, description=text, **{DESCRIPTION_FIELD: text})
+             current_progress=recipe.target if spent else self.progress(offer, recipe), description=text, **{DESCRIPTION_FIELD: text})
         items = node(feed, "items", count=len(visible), total=len(cards))
         for order, item in enumerate(visible, 1):
             card, spare = cards[item]
@@ -161,8 +171,11 @@ class Exchanges:
         if receipt and rows == receipt["selection"]:
             self.log(f"[show20] exchange_result mission={token} replay=1 spent=0 packs=0")
             return result(True)
-        if (receipt or rows is None or sum(qty for _, qty in rows) != recipe.copies
-                or not self.shop.available(BY_KEY[recipe.reward])):
+        if offer.get("step") == rows:
+            # The same request again before the page was reloaded: its cards are already traded.
+            self.log(f"[show20] exchange_partial mission={token} replay=1 spent=0")
+            return result(False)
+        if receipt or rows is None or not self.shop.available(BY_KEY[recipe.reward]):
             self.log(f"[show20] exchange_refused mission={token} reason=selection")
             return result(False)
         eligible = self.eligible(recipe)
@@ -170,19 +183,39 @@ class Exchanges:
             self.log(f"[show20] exchange_refused mission={token} reason=inventory")
             return result(False)
 
-        state = copy.deepcopy(self.profile.data)
+        # As in the original game, a smaller trade keeps its value (a recording of the real game, 12-23).
+        # Every card is worth POINTS_PER_COPY and the goal is a multiple of it, so the goal can always be met
+        # exactly: only the copies still needed are taken, and any extra copies stay with the player.
+        before = self.progress(offer, recipe)
+        needed = (recipe.target - before) // POINTS_PER_COPY
+        taken = []
         for item, count in rows:
+            take = min(count, needed - sum(qty for _, qty in taken))
+            if take:
+                taken.append([item, take])
+        copies = sum(qty for _, qty in taken)
+        state = copy.deepcopy(self.profile.data)
+        for item, count in taken:
             state["inventory"][item] -= count
-        pack = grant_pack(state, BY_KEY[recipe.reward])
         data = state["exchanges"]
-        data["offers"][token]["receipt"] = {"selection": rows, "pack": pack}
+        saved = data["offers"][token]
+        if copies < needed:
+            saved["progress"] = before + copies * POINTS_PER_COPY
+            saved["step"] = rows
+            self.profile.save(state)
+            self.log(f"[show20] exchange_partial mission={token} rarity={RARITIES[recipe.rarity]} replay=0 "
+                     f"spent={copies} progress={saved['progress']}/{recipe.target}")
+            return result(False)  # The game shows the new progress after reloading; "complete" is only for 1.
+        pack = grant_pack(state, BY_KEY[recipe.reward])
+        saved.pop("step", None)
+        saved["receipt"] = {"selection": rows, "pack": pack}
         rarity = str(recipe.rarity)
         del data["active"][rarity]
         counts = data.setdefault("counts", {})
         counts[rarity] = counts.get(rarity, 0) + 1
         self.profile.save(state)
         self.log(f"[show20] exchange_result mission={token} rarity={RARITIES[recipe.rarity]} "
-                 f"replay=0 spent={recipe.copies} packs=1 item={pack} repeats={counts[rarity]}")
+                 f"replay=0 spent={copies} packs=1 item={pack} repeats={counts[rarity]}")
         return result(True)
 
     def reply(self, name, query):
