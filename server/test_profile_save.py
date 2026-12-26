@@ -176,6 +176,35 @@ class ProfileSaveTests(unittest.TestCase):
         self.path.write_bytes(b"")
         self.assertEqual(self.restart().data["wallet"]["stubs"], 1000)
 
+    def test_other_progress_in_the_file_never_costs_the_backup(self):
+        """Ported from Show 26's test_dd_saves (12-26, shared progress_file 3e84e1cb): an older version started without
+        the file and made a new team, an older copy was put back, or the file is empty. The good copy must survive."""
+        fresh = self.folder / "fresh.json"
+        new_team = json.loads(json.dumps(make(fresh).data))
+        progress_file.forget()
+        for name, content in (("new team", dict(new_team, wallet=dict(new_team["wallet"], stubs=0))),
+                              ("older copy", dict(new_team, wallet=dict(new_team["wallet"], stubs=5))),
+                              ("empty", {})):
+            with self.subTest(name):
+                progress_file.forget()
+                for leftover in self.folder.glob("player*"):   # dated backups of the last subtest too
+                    leftover.unlink()
+                rich = make(self.path)
+                earn(rich, 89001)                      # 90,001 Stubs saved, with its backup
+                progress_file.flush_all(last=True)
+                progress_file.forget()
+                self.path.write_text(json.dumps(content), encoding="utf-8")
+                for _ in range(3):                     # each later start leaves the good copy alone
+                    try:
+                        earn(self.restart(), 7)
+                    except Exception:                  # an empty file is not accepted, as before
+                        pass
+                    progress_file.flush_all(last=True)
+                    progress_file.forget()
+                copies = {path.name: stubs_in(path) for path in self.folder.glob("player*.json")
+                          if json.loads(path.read_text(encoding="utf-8") or "{}").get("wallet")}
+                self.assertEqual(sum(1 for stubs in copies.values() if stubs == 90001), 1, copies)
+
     def test_a_missing_profile_comes_back_from_its_copy(self):
         profile = make(self.path)
         earn(profile, 300)
