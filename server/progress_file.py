@@ -318,7 +318,9 @@ class ProgressFile:
                 current = _digest(file.read()) == self.disk
         except OSError:
             current = False
-        if not current:             # The last run ended before it wrote the backup.
+        if current:
+            self.found = None       # compared, nothing to keep
+        else:                       # The last run ended before it wrote the backup.
             self._back_up(data)
         self._keep_start()
         return state
