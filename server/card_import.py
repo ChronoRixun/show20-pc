@@ -468,6 +468,9 @@ class Fetch:
         raise NetworkError("no reply")
 
 
+REPLACE_TRIES, REPLACE_PAUSE = 20, 0.1
+
+
 def atomic_write(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
     part = path.with_name(f".{path.name}.{uuidlib.uuid4().hex}.part")
@@ -476,7 +479,16 @@ def atomic_write(path, data):
             out.write(data)
             out.flush()
             os.fsync(out.fileno())
-        os.replace(part, path)
+        # Windows refuses the swap while anybody has the old file open, even only to read it (the launcher's import
+        # status, a virus scanner): try again for up to about 2 s, as progress_file does.
+        for attempt in range(REPLACE_TRIES):
+            try:
+                os.replace(part, path)
+                break
+            except PermissionError:
+                if attempt == REPLACE_TRIES - 1:
+                    raise
+                time.sleep(REPLACE_PAUSE)
     finally:
         try:
             part.unlink()

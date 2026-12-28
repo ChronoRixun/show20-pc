@@ -119,8 +119,8 @@ class PartialExchangeTests(ExchangeTests):
         self.assertEqual(self.inventory(), 6)
 
     def test_the_released_server_opens_a_new_save_unharmed(self):
-        # 0.1.5's exchanges.py (main) on a save with partial progress: it ignores the value and still trades.
-        old = subprocess.run(["git", "show", "origin/main:server/exchanges.py"], capture_output=True,
+        # 0.1.5's exchanges.py (tag set-v0.1.5; main moved on with 0.1.6-beta.1) on a save with partial progress: it ignores the value and still trades.
+        old = subprocess.run(["git", "show", "set-v0.1.5:server/exchanges.py"], capture_output=True,
                              cwd=Path(__file__).resolve().parent, check=False)
         if old.returncode:
             self.skipTest("git history is not available")
