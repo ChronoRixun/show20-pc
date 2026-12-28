@@ -1,0 +1,317 @@
+From df15ea132e72f14e52671298753363e54b6d5654 Mon Sep 17 00:00:00 2001
+From: ChronoRixun <174843372+ChronoRixun@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 14:59:40 -0600
+Subject: [PATCH] Saves: files the game keeps twice (_0 and _1) open again once
+ their other copy was read
+
+---
+ src/runtime_file.c       |  49 +++++++++---
+ tests/test_plain_files.c | 158 +++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 195 insertions(+), 12 deletions(-)
+
+diff --git a/src/runtime_file.c b/src/runtime_file.c
+index 4e70fe0..d9f99ed 100644
+--- a/src/runtime_file.c
++++ b/src/runtime_file.c
+@@ -6,6 +6,7 @@
+ #define _GNU_SOURCE
+ #include "runtime.h"
+ #include "dir_list.h"
++#include <ctype.h>
+ #include <stdatomic.h>
+ #include "host_path.h"
+ #include <stdio.h>
+@@ -420,8 +421,9 @@ static int plain_file(const char *guest) {
+     return 1;
+ }
+ /* GOOD: the game has read it or made it itself in this session, so what it writes is the player's, not a default.
+- * LATE: good, but its last change was refused, because another program held it at that moment. */
+-enum { PLAIN_NEW, PLAIN_GOOD, PLAIN_LATE, PLAIN_CLOSED };
++ * LATE: good, but its last change was refused, because another program held it at that moment.
++ * GONE: the game has deleted it. What another program may still hold of it is nothing to protect. */
++enum { PLAIN_NEW, PLAIN_GOOD, PLAIN_LATE, PLAIN_GONE, PLAIN_CLOSED };
+ typedef struct Plain { struct Plain *next; atomic_int state; char path[]; } Plain;
+ static _Atomic(Plain *) plain_files;
+ static atomic_int plain_closed;
+@@ -451,7 +453,7 @@ static int plain_state(const char *path,int set) {
+     return state;
+ }
+ static void plain_close(const char *guest,const char *path) {
+-    if (plain_state(path,-1)==PLAIN_CLOSED) return;
++    if (plain_state(path,-1)>=PLAIN_GONE) return;
+     plain_state(path,PLAIN_CLOSED);
+     printf("Runtime: %s is there but could NOT be read; it stays closed until the next start\n",guest);
+ }
+@@ -471,13 +473,27 @@ static int plain_unreadable(const char *path) {
+     close(h);
+     return failed;
+ }
++/* The game keeps some files twice, NAME_<account>_0 and NAME_<account>_1, one save apart. It knows the content if it has seen one of them;
++ * only if it could read neither, it would write default values over both. The state of the other one, NEW if there is none. */
++static int plain_other(const char *guest) {
++    char twin[1024],path[1024];
++    const size_t n=strlen(guest);
++    if (n<5 || n>=sizeof(twin) || guest[n-2]!='_' || (guest[n-1]!='0' && guest[n-1]!='1')) return PLAIN_NEW;
++    size_t account=n-2;
++    while (account && isxdigit((unsigned char)guest[account-1])) --account;
++    if (account==n-2 || !account || guest[account-1]!='_') return PLAIN_NEW;
++    memcpy(twin,guest,n+1);
++    twin[n-1]=guest[n-1]=='0' ? '1' : '0';
++    return translate(twin,path,sizeof(path)) ? PLAIN_NEW : plain_state(path,-1);
++}
++static int plain_seen(int state) { return state==PLAIN_GOOD || state==PLAIN_LATE; }
+ static int save_event(const char *guest,int what) {
+     if (plain_file(guest)) {
+         char path[1024];
+         if (what==SAVE_FILE_ASK && !atomic_load(&plain_closed)) return 0;
+         if (translate(guest,path,sizeof(path))) return 0;
+         if (what==SAVE_FILE_NOT_READ) plain_close(guest,path);
+-        return plain_state(path,-1)==PLAIN_CLOSED;
++        return plain_state(path,-1)==PLAIN_CLOSED && !plain_seen(plain_other(guest));
+     }
+     if (strncmp(guest,"/savedata",9)) return 0;
+     RuntimeSaveWatch watch=atomic_load(&save_watch);
+@@ -490,14 +506,18 @@ static int must_not_change(const char *guest) {
+     char path[1024];
+     if (!plain_file(guest) || translate(guest,path,sizeof(path))) return 0;
+     const long long began=host_clock_ms();
+-    const int state=plain_state(path,-1);
++    const int state=plain_state(path,-1), other=plain_other(guest);
++    if (state==PLAIN_NEW && other==PLAIN_CLOSED) return 1; /* neither seen yet: it may read this one, not write it */
+     for (int tries=1;plain_unreadable(path);++tries) {
+         /* Refused just before: the game does not wait a second at every change while a backup runs. */
+-        if (!host_give_up(began,tries,state==PLAIN_LATE ? 1 : HOST_TRIES)) continue;
+-        if (state==PLAIN_NEW) plain_close(guest,path);
+-        else if (state!=PLAIN_LATE) {
++        if (!host_give_up(began,tries,state>=PLAIN_LATE ? 1 : HOST_TRIES)) continue;
++        if (state==PLAIN_NEW && !plain_seen(other)) plain_close(guest,path);
++        else if (state<PLAIN_LATE) {
+             plain_state(path,PLAIN_LATE);
+             printf("Runtime: %s can NOT be read right now; this change is not saved\n",guest);
++        } else if (state==PLAIN_CLOSED) {
++            static atomic_uint lines; /* its other copy was read, so it is open again as soon as it can be read */
++            if (atomic_fetch_add(&lines,1)<20) printf("Runtime: %s still can NOT be read; this change is not saved\n",guest);
+         }
+         return 1;
+     }
+@@ -621,13 +641,14 @@ static int64_t close_now(int fd) {
+     File *f=get(fd);
+     if (!f) { pthread_mutex_unlock(&lock); return -EBADF; }
+     char plain[sizeof(f->path)],path[1024];
+-    snprintf(plain,sizeof(plain),"%s",f->host>=0 && f->in_save && !f->not_read ? f->path : "");
++    HostStat s; /* an empty one says nothing about what was in it */
++    snprintf(plain,sizeof(plain),"%s",f->host>=0 && f->in_save && !f->not_read && !host_fstat(f->host,&s) && s.st_size ? f->path : "");
+     if (f->host>=0) close(f->host);
+     free_listing(f->dir);
+     *f=(File){0};
+     pthread_mutex_unlock(&lock);
+     /* Read or made by the game without an error. */
+-    if (plain_file(plain) && !translate(plain,path,sizeof(path)) && plain_state(path,-1)==PLAIN_NEW) plain_state(path,PLAIN_GOOD);
++    if (plain_file(plain) && !translate(plain,path,sizeof(path)) && (plain_state(path,-1)==PLAIN_NEW || plain_state(path,-1)==PLAIN_GONE)) plain_state(path,PLAIN_GOOD);
+     return 0;
+ }
+ static int64_t do_close(int fd) {
+@@ -903,6 +924,7 @@ static int64_t path_op_now(const char *guest,int op,int mode) {
+     if (op && must_not_change(guest)) return -EACCES;
+     int r= op==0 ? mkdir(path,mode ? mode : 0755) : op==1 ? rmdir(path) : unlink(path);
+     int error=r ? errno : 0;
++    if (op==2 && !error && plain_file(guest)) plain_state(path,PLAIN_GONE);
+     if (op && !strncmp(guest,"/savedata",9)) {
+         static atomic_uint lines;
+         if (atomic_fetch_add(&lines,1)<100)
+@@ -926,10 +948,13 @@ static int64_t rename_now(const char *from,const char *to) {
+     if (e) return -e;
+ #ifdef _WIN32
+     /* POSIX rename replaces an existing target; the CRT's fails. */
+-    return MoveFileExA(a,b,MOVEFILE_REPLACE_EXISTING) ? 0 : -compat_errno_from_win32(GetLastError());
++    const int error=MoveFileExA(a,b,MOVEFILE_REPLACE_EXISTING) ? 0 : compat_errno_from_win32(GetLastError());
+ #else
+-    return rename(a,b) ? -errno : 0;
++    const int error=rename(a,b) ? errno : 0;
+ #endif
++    if (!error && plain_file(from)) plain_state(a,PLAIN_GONE);
++    if (!error && plain_file(to)) plain_state(b,PLAIN_GOOD);
++    return -error;
+ }
+ static int64_t do_rename(const char *from,const char *to) {
+     if (!(guarded(from) || guarded(to))) return rename_now(from,to);
+diff --git a/tests/test_plain_files.c b/tests/test_plain_files.c
+index c60f015..7ac1fb2 100644
+--- a/tests/test_plain_files.c
++++ b/tests/test_plain_files.c
+@@ -64,7 +64,58 @@ static void deny(const char *guest, const char *rights) {
+     CHECK(!system(command));
+ }
+ #endif
++/* One start of a game that keeps a counter twice, as Show 20 most likely does: it reads both copies, goes on from the
++ * one with the newer date and writes both, one after the other. A process of its own, so that nothing is left of the
++ * start before. By the date, not by the higher number: without the rule the loss would show. */
++static int counter(const char *guest) {
++    char bytes[32] = {0};
++    return game_reads(guest, bytes) > 0 ? atoi(bytes) : -1;
++}
++static long long date(const char *guest) {
++    char path[1000];
++    host(path, sizeof(path), guest);
++#ifdef _WIN32
++    WIN32_FILE_ATTRIBUTE_DATA a;
++    CHECK(GetFileAttributesExA(path, GetFileExInfoStandard, &a));
++    return (long long)a.ftLastWriteTime.dwHighDateTime << 32 | a.ftLastWriteTime.dwLowDateTime;
++#else
++    struct stat a;
++    CHECK(!stat(path, &a));
++    return (long long)a.st_mtim.tv_sec * 1000000000 + a.st_mtim.tv_nsec;
++#endif
++}
++static void pair(const char *first, const char *second) {
++    game_writes("/download0/UP_8_0", first);
++    usleep(60000);
++    game_writes("/download0/UP_8_1", second);
++    usleep(60000);
++}
++static int played(void) {
++    const int a = counter("/download0/UP_8_0"), b = counter("/download0/UP_8_1");
++    const int now = a < 0 ? b : b < 0 || date("/download0/UP_8_0") > date("/download0/UP_8_1") ? a : b;
++    char text[16];
++    snprintf(text, sizeof(text), "%d", now + 1);
++    pair(text, text);
++    return now;
++}
++static int start_again(const char *program, const char *folder, int expected) {
++    char command[2400];
++#ifdef _WIN32
++    snprintf(command, sizeof(command), "\"\"%s\" \"%s\" %d\"", program, folder, expected);
++#else
++    snprintf(command, sizeof(command), "\"%s\" \"%s\" %d", program, folder, expected);
++#endif
++    return system(command);
++}
+ int main(int argc, char **argv) {
++    if (argc == 3) {
++        char again[900];
++        snprintf(again, sizeof(again), "%s/app0", argv[1]); snprintf(user, sizeof(user), "%s/user", argv[1]);
++        runtime_file_configure(again, user);
++        const int found = played();
++        fprintf(stderr, "started again: goes on from %d, expected %s\n", found, argv[2]);
++        return found != atoi(argv[2]);
++    }
+     CHECK(argc == 2);
+     char app0[900], bytes[32];
+     snprintf(app0, sizeof(app0), "%s/app0", argv[1]);
+@@ -171,6 +222,113 @@ int main(int argc, char **argv) {
+     CloseHandle(held);
+     CHECK(game_writes("/data/LIST", "new") == 3 && holds("/data/LIST", "new") && !atomic_load(&plain_closed));
+ #endif
++#ifdef _WIN32
++    /* The game deletes a file and writes it anew, and a scanner still holds what is left of the old one: on some drives
++     * the name stays until it lets go. Reading that fails, but it is no file of the player's any more. */
++    for (int seen = 0; seen < 2; ++seen) {
++        char rest[32], left[1000];
++        restart();
++        CHECK(game_writes("/download0/ANEW", "old") == 3);
++        if (!seen) restart(); /* deleted without ever having been read */
++        CHECK(!path_op("/download0/ANEW", 2, 0));
++        host(left, sizeof(left), "/download0/ANEW");
++        FILE *leftover = fopen(left, "wb");
++        CHECK(leftover && fputs("old", leftover) >= 0 && !fclose(leftover));
++        HANDLE scanner = hold("/download0/ANEW", 0);
++        CHECK(game_reads("/download0/ANEW", rest) < 0 && game_writes("/download0/ANEW", "new") < 0);
++        CloseHandle(scanner);
++        CHECK(!remove(left) && game_writes("/download0/ANEW", "new") == 3 && holds("/download0/ANEW", "new"));
++        /* From then on it is a file like any other. */
++        restart();
++        scanner = hold("/download0/ANEW", 0);
++        CHECK(game_reads("/download0/ANEW", rest) < 0);
++        CloseHandle(scanner);
++        CHECK(game_writes("/download0/ANEW", "x") == -EACCES && holds("/download0/ANEW", "new"));
++    }
++    /* While the scanner holds the leftover, no change waits for it. Renamed into place, it is a file of the player's again. */
++    restart();
++    char seen_again[32];
++    CHECK(game_writes("/download0/MOVED", "old") == 3 && game_writes("/download0/MOVED.TMP", "player") == 6 && !path_op("/download0/MOVED", 2, 0));
++    CHECK(!do_rename("/download0/MOVED.TMP", "/download0/MOVED"));
++    HANDLE backup = hold("/download0/MOVED", 0);
++    CHECK(game_reads("/download0/MOVED", seen_again) < 0);
++    CloseHandle(backup);
++    CHECK(game_writes("/download0/MOVED", "x") == -EACCES && holds("/download0/MOVED", "player"));
++    restart();
++    char rest_of_it[1000];
++    CHECK(game_writes("/download0/WAITS", "old") == 3 && !path_op("/download0/WAITS", 2, 0));
++    host(rest_of_it, sizeof(rest_of_it), "/download0/WAITS");
++    FILE *old_one = fopen(rest_of_it, "wb");
++    CHECK(old_one && !fclose(old_one));
++    backup = hold("/download0/WAITS", 0);
++    const long long no_wait = host_clock_ms();
++    CHECK(game_writes("/download0/WAITS", "x") < 0 && game_writes("/download0/WAITS", "x") < 0 && host_clock_ms() - no_wait < 500);
++    CloseHandle(backup);
++    /* Two files that only look like a pair are two files; and an empty copy says nothing about the other one. */
++    const char *twins[][2] = {{"/download0/LOOK_0", "/download0/LOOK_1"}, {"/download0/UP_6_0", "/download0/UP_6_1"}};
++    for (int i = 0; i < 2; ++i) {
++        restart();
++        CHECK(game_writes(twins[i][0], "mine") == 4 && game_writes(twins[i][1], i ? "" : "other") == (i ? 0 : 5));
++        restart();
++        backup = hold(twins[i][0], 0);
++        CHECK(game_reads(twins[i][0], seen_again) < 0 && game_reads(twins[i][1], seen_again) == (i ? 0 : 5));
++        CloseHandle(backup);
++        CHECK(game_writes(twins[i][0], "x") == -EACCES && holds(twins[i][0], "mine"));
++        CHECK(game_writes(twins[i][1], "y") == (i ? -EACCES : 1));
++    }
++    /* Files the game keeps twice. If it could read neither, it knows nothing and would write empty values: both stay. If it
++     * has seen one, it goes on from that as it always did, and only a change that is locked just then has to wait. */
++    char both_seen[32];
++    restart();
++    pair("1412", "1496");
++    HANDLE one_lock = hold("/download0/UP_8_0", 0), other_lock = hold("/download0/UP_8_1", 0);
++    CHECK(start_again(argv[0], argv[1], -1) == 0); /* both locked for a whole start */
++    CloseHandle(one_lock); CloseHandle(other_lock);
++    CHECK(holds("/download0/UP_8_0", "1412") && holds("/download0/UP_8_1", "1496") && !start_again(argv[0], argv[1], 1496));
++    /* Both locked while the game reads, free when it writes. */
++    restart();
++    one_lock = hold("/download0/UP_8_0", 0); other_lock = hold("/download0/UP_8_1", 0);
++    CHECK(game_reads("/download0/UP_8_0", both_seen) < 0 && game_reads("/download0/UP_8_1", both_seen) < 0);
++    CloseHandle(one_lock); CloseHandle(other_lock);
++    CHECK(game_writes("/download0/UP_8_0", "0") == -EACCES && game_writes("/download0/UP_8_1", "0") == -EACCES);
++    CHECK(holds("/download0/UP_8_0", "1497") && holds("/download0/UP_8_1", "1497"));
++    /* One could not be read, the other one it has not looked at: it may read that one, but not write it before. */
++    restart();
++    one_lock = hold("/download0/UP_8_0", 0);
++    CHECK(game_reads("/download0/UP_8_0", both_seen) < 0);
++    CloseHandle(one_lock);
++    CHECK(game_writes("/download0/UP_8_1", "0") == -EACCES && holds("/download0/UP_8_1", "1497"));
++    CHECK(game_reads("/download0/UP_8_1", both_seen) == 4); /* seen now: both are open again */
++    one_lock = hold("/download0/UP_8_0", 0); /* still held, all session long: refused each time, and nothing is lost */
++    for (int i = 0; i < 3; ++i) CHECK(game_writes("/download0/UP_8_0", "1498") == -EACCES);
++    CloseHandle(one_lock);
++    CHECK(holds("/download0/UP_8_0", "1497") && holds("/download0/UP_8_1", "1497"));
++    CHECK(game_writes("/download0/UP_8_0", "1498") == 4 && game_writes("/download0/UP_8_1", "1498") == 4);
++    /* A healthy session, and a backup holds the other one, looked at or not: only that change is refused, without a long wait
++     * the second time. */
++    for (int looked = 0; looked < 2; ++looked) {
++        restart();
++        CHECK(game_reads("/download0/UP_8_0", both_seen) == 4 && (!looked || game_reads("/download0/UP_8_1", both_seen) == 4));
++        other_lock = hold("/download0/UP_8_1", 0);
++        CHECK(game_writes("/download0/UP_8_1", "x") == -EACCES && game_writes("/download0/UP_8_0", "1498") == 4);
++        const long long soon = host_clock_ms();
++        CHECK(game_writes("/download0/UP_8_1", "x") == -EACCES && host_clock_ms() - soon < 500);
++        CloseHandle(other_lock);
++        CHECK(game_writes("/download0/UP_8_1", "1498") == 4 && holds("/download0/UP_8_1", "1498"));
++    }
++    /* The other one does not exist: a single file, closed as any other. */
++    restart();
++    CHECK(game_writes("/download0/ONLY_5_0", "mine") == 4);
++    restart();
++    one_lock = hold("/download0/ONLY_5_0", 0);
++    CHECK(game_reads("/download0/ONLY_5_0", both_seen) < 0 && game_reads("/download0/ONLY_5_1", both_seen) == -ENOENT);
++    CloseHandle(one_lock);
++    CHECK(game_writes("/download0/ONLY_5_0", "0") == -EACCES && game_writes("/download0/ONLY_5_1", "0") == -EACCES && holds("/download0/ONLY_5_0", "mine"));
++#endif
++    /* Without any lock, on every system: a second start goes on from what the first one wrote. */
++    restart();
++    pair("7", "8");
++    CHECK(!start_again(argv[0], argv[1], 8) && !start_again(argv[0], argv[1], 9));
+     fprintf(stderr, "plain files: all checks passed\n");
+     return 0;
+ }
+-- 
+2.50.1.windows.1
+

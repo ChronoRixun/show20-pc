@@ -1,0 +1,583 @@
+From c5c3b51449f65b408d7f21d989f3ec5517a09378 Mon Sep 17 00:00:00 2001
+From: ChronoRixun <174843372+ChronoRixun@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 16:22:44 -0600
+Subject: [PATCH] Show 20: test for drawing streamed textures from their loaded
+ mips
+
+The tail decision (which mip to start from or none, the tail's T#
+fields, the per-mip layout match) moves unchanged into
+gpu/shim/core/show20_lod_tail.h, with no Vulkan or SDL, and
+BindShow20LoadedTail calls it. tests/test_show20_lod_tail.cpp
+(target show20-lod-tail-test) checks the 1024 BC texture with mip 0
+missing (empty when switched off, drawn from mip 1 with the fix), the
+whole chain mapped, holes, unhandled bindings, layout matches for BC,
+non-pow2 BC1, linear and sub-block mips, and the minimum LOD cases.
+---
+ gpu/CMakeLists.txt                            |   3 +
+ .../renderer_vulkan/vk_rasterizer.cpp         |  68 ++--
+ gpu/shim/core/show20_lod_tail.h               | 100 ++++++
+ tests/test_show20_lod_tail.cpp                | 337 ++++++++++++++++++
+ 4 files changed, 470 insertions(+), 38 deletions(-)
+ create mode 100644 gpu/shim/core/show20_lod_tail.h
+ create mode 100644 tests/test_show20_lod_tail.cpp
+
+diff --git a/gpu/CMakeLists.txt b/gpu/CMakeLists.txt
+index c8464cd..88b5357 100644
+--- a/gpu/CMakeLists.txt
++++ b/gpu/CMakeLists.txt
+@@ -363,6 +363,9 @@ endforeach()
+ add_executable(ui-composition-test EXCLUDE_FROM_ALL ../tests/test_ui_composition.cpp)
+ target_compile_options(ui-composition-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+ target_include_directories(ui-composition-test PRIVATE ..)
++add_executable(show20-lod-tail-test EXCLUDE_FROM_ALL ../tests/test_show20_lod_tail.cpp)
++target_compile_options(show20-lod-tail-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
++target_include_directories(show20-lod-tail-test PRIVATE shim)
+ 
+ add_executable(scene-resolution-test EXCLUDE_FROM_ALL ../tests/test_scene_resolution.cpp ../tests/test_gpu_runtime_stubs.cpp)
+ target_include_directories(scene-resolution-test PRIVATE shim shadps4 third_party/gcn/include)
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 1e9e1be..df0671e 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -24,6 +24,7 @@
+ #include "core/light_constants.h"
+ #include "core/memory.h"
+ #include "core/show23_gfx.h"
++#include "core/show20_lod_tail.h"
+ #include <vk_mem_alloc.h>
+ #include "shader_recompiler/runtime_info.h"
+ #include "video_core/amdgpu/liverpool.h"
+@@ -4570,52 +4571,43 @@ static bool BindShow20LoadedTail(Rasterizer& rasterizer, const AmdGpu::Image& ts
+                                  VideoCore::TextureCache::ImageDesc& desc) {
+     static const bool enabled = Show23Gfx::g_show20 && !Show23Gfx::EnvOff("BB_SHOW20_LOD_TAIL");
+     const auto& info = desc.info;
+-    if (!enabled || !tsharp.lod_hw_cnt_en || image_desc.is_written ||
+-        info.type != AmdGpu::ImageType::Color2D || info.resources.layers != 1 ||
+-        AmdGpu::IsMacroTiled(info.array_mode)) {
+-        return false;
+-    }
+-    // The first mip the minimum LOD allows, or the first loaded one after it.
++    // The decision itself is in core/show20_lod_tail.h (tests/test_show20_lod_tail.cpp).
+     const u32 min_lod = u32(tsharp.min_lod);
+-    u32 first = std::max(min_lod >> 8, 1u);
+-    for (; first < info.resources.levels; ++first) {
+-        const u32 offset = info.mips_layout[first].offset;
+-        if (offset < info.guest_size &&
+-            rasterizer.IsMapped(info.guest_address + offset, info.guest_size - offset)) {
+-            break;
+-        }
+-    }
+-    if (first >= info.resources.levels) {
+-        return false;
+-    }
+-    const u32 offset = info.mips_layout[first].offset;
+-    const VAddr address = info.guest_address + offset;
+-    if ((address & 0xff) != 0) {
++    const Show20LodTail::Binding b{
++        .counted = bool(tsharp.lod_hw_cnt_en),
++        .written = image_desc.is_written,
++        .plain_2d = info.type == AmdGpu::ImageType::Color2D,
++        .layers = info.resources.layers,
++        .macro_tiled = AmdGpu::IsMacroTiled(info.array_mode),
++        .min_lod = min_lod,
++        .levels = info.resources.levels,
++        .address = info.guest_address,
++        .size = info.guest_size,
++    };
++    const u32 first = Show20LodTail::FirstLoadedMip(
++        enabled, b, info.mips_layout,
++        [&rasterizer](VAddr address, u64 size) { return rasterizer.IsMapped(address, size); });
++    if (first == 0) {
+         return false;
+     }
++    const auto fields = Show20LodTail::TailOf(
++        first, info.guest_address + info.mips_layout[first].offset, u32(tsharp.width),
++        u32(tsharp.height), tsharp.Pitch(), u32(tsharp.last_level), u32(tsharp.base_level), min_lod);
+     AmdGpu::Image tail = tsharp;
+-    tail.base_address = address >> 8;
+-    tail.width = std::max(u32(tsharp.width + 1) >> first, 1u) - 1;
+-    tail.height = std::max(u32(tsharp.height + 1) >> first, 1u) - 1;
+-    tail.pitch = std::max(tsharp.Pitch() >> first, 1u) - 1;
+-    tail.last_level = tsharp.last_level - first;
+-    tail.base_level = std::max(u32(tsharp.base_level), first) - first;
+-    tail.min_lod = min_lod > (first << 8) ? min_lod - (first << 8) : 0;
++    tail.base_address = fields.base_address;
++    tail.width = fields.width;
++    tail.height = fields.height;
++    tail.pitch = fields.pitch;
++    tail.last_level = fields.last_level;
++    tail.base_level = fields.base_level;
++    tail.min_lod = fields.min_lod;
+     VideoCore::TextureCache::ImageDesc tail_desc{tail, image_desc};
+-    // The tail's mips must be exactly the original's mips from `first` on.
+     const auto& tail_info = tail_desc.info;
+-    if (!tail_info.Plausible() || tail_info.guest_size != info.guest_size - offset ||
+-        tail_info.resources.levels != info.resources.levels - first) {
++    if (!Show20LodTail::SameMips(b, info.mips_layout, first, tail_info.Plausible(),
++                                 tail_info.guest_size, tail_info.resources.levels,
++                                 tail_info.mips_layout)) {
+         return false;
+     }
+-    for (u32 m = 0; m < tail_info.resources.levels; ++m) {
+-        const auto& a = tail_info.mips_layout[m];
+-        const auto& b = info.mips_layout[first + m];
+-        if (a.size != b.size || a.pitch != b.pitch || a.height != b.height ||
+-            a.offset != b.offset - offset) {
+-            return false;
+-        }
+-    }
+     // A few lines, then every power of two: shows the case is still met at bat.
+     static std::atomic<u32> uses{0};
+     if (const u32 n = uses.fetch_add(1, std::memory_order_relaxed) + 1; n <= 16 || !(n & (n - 1))) {
+diff --git a/gpu/shim/core/show20_lod_tail.h b/gpu/shim/core/show20_lod_tail.h
+new file mode 100644
+index 0000000..31d1d3e
+--- /dev/null
++++ b/gpu/shim/core/show20_lod_tail.h
+@@ -0,0 +1,100 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// Show 20's streamed textures with missing top mips (2026-12-26). The game streams the finest mips
++// of player textures and raises the T#'s minimum LOD past the ones it does not keep; the T# still
++// points at mip 0. With the 512 limit, mip 0 of a 1024 texture is never loaded, so the full-range
++// mapping check in vk_rasterizer.cpp BindTextures left the binding empty and the gear was drawn
++// from zeros (grey gloves, brown bat and shoes instead of the team's). BindShow20LoadedTail binds
++// the mapped tail of the chain as its own texture instead. This header is only its decision: which
++// mip the tail starts at (or none), the tail's T# fields, and whether the tail's layout is exactly
++// the original's mips. No SDL or Vulkan here: tests/test_show20_lod_tail.cpp checks it alone.
++#pragma once
++
++#include <algorithm>
++#include <cstdint>
++
++namespace Show20LodTail {
++
++/// A texture binding whose whole mip chain is not mapped, as BindTextures sees it.
++struct Binding {
++    bool counted;          // T# lod_hw_cnt_en: the game streams this texture's mips
++    bool written;          // bound for storage writes
++    bool plain_2d;         // ImageInfo::type is Color2D
++    std::uint32_t layers;  // ImageInfo resources.layers
++    bool macro_tiled;      // AmdGpu::IsMacroTiled(ImageInfo::array_mode)
++    std::uint32_t min_lod; // T# min_lod, 8.8 fixed point
++    std::uint32_t levels;  // ImageInfo resources.levels
++    std::uint64_t address; // guest address of mip 0
++    std::uint32_t size;    // guest size of the whole chain
++};
++
++/// The first mip of the tail to bind: the first one the minimum LOD allows, or the first loaded
++/// one after it. 0 means none: the binding stays empty, as before (mip 0 is never a tail).
++/// `mips[i].offset` is mip i's offset from mip 0 (ImageInfo::mips_layout);
++/// `is_mapped(address, size)` is Rasterizer::IsMapped.
++template <typename Mips, typename IsMapped>
++std::uint32_t FirstLoadedMip(bool enabled, const Binding& b, const Mips& mips,
++                             IsMapped&& is_mapped) {
++    if (!enabled || !b.counted || b.written || !b.plain_2d || b.layers != 1 || b.macro_tiled) {
++        return 0;
++    }
++    std::uint32_t first = std::max<std::uint32_t>(b.min_lod >> 8, 1u);
++    for (; first < b.levels; ++first) {
++        const std::uint32_t offset = mips[first].offset;
++        if (offset < b.size && is_mapped(b.address + offset, b.size - offset)) {
++            break;
++        }
++    }
++    if (first >= b.levels) {
++        return 0;
++    }
++    // A T# address has 256-byte granularity.
++    if (((b.address + mips[first].offset) & 0xff) != 0) {
++        return 0;
++    }
++    return first;
++}
++
++/// The tail's T# fields. width, height, last_level, base_level and min_lod are the original T#
++/// fields (width and height minus one, as stored); pitch is AmdGpu::Image::Pitch() (plus one).
++/// The result is in T# form again: base_address (>> 8) and pitch, width, height minus one.
++struct Tail {
++    std::uint64_t base_address;
++    std::uint32_t width, height, pitch, last_level, base_level, min_lod;
++};
++
++inline Tail TailOf(std::uint32_t first, std::uint64_t tail_address, std::uint32_t width,
++                   std::uint32_t height, std::uint32_t pitch, std::uint32_t last_level,
++                   std::uint32_t base_level, std::uint32_t min_lod) {
++    Tail t{};
++    t.base_address = tail_address >> 8;
++    t.width = std::max<std::uint32_t>((width + 1) >> first, 1u) - 1;
++    t.height = std::max<std::uint32_t>((height + 1) >> first, 1u) - 1;
++    t.pitch = std::max<std::uint32_t>(pitch >> first, 1u) - 1;
++    t.last_level = last_level - first;
++    t.base_level = std::max<std::uint32_t>(base_level, first) - first;
++    t.min_lod = min_lod > (first << 8) ? min_lod - (first << 8) : 0;
++    return t;
++}
++
++/// The tail image's own layout (computed by ImageInfo from the tail T#) must be exactly the
++/// original's mips from `first` on: same sizes, pitches, heights, and offsets shifted by mip
++/// `first`'s offset. Anything else, and the binding stays empty.
++template <typename Mips, typename TailMips>
++bool SameMips(const Binding& b, const Mips& mips, std::uint32_t first, bool tail_plausible,
++              std::uint32_t tail_size, std::uint32_t tail_levels, const TailMips& tail_mips) {
++    const std::uint32_t offset = mips[first].offset;
++    if (!tail_plausible || tail_size != b.size - offset || tail_levels != b.levels - first) {
++        return false;
++    }
++    for (std::uint32_t m = 0; m < tail_levels; ++m) {
++        const auto& t = tail_mips[m];
++        const auto& o = mips[first + m];
++        if (t.size != o.size || t.pitch != o.pitch || t.height != o.height ||
++            t.offset != o.offset - offset) {
++            return false;
++        }
++    }
++    return true;
++}
++
++} // namespace Show20LodTail
+diff --git a/tests/test_show20_lod_tail.cpp b/tests/test_show20_lod_tail.cpp
+new file mode 100644
+index 0000000..7a108fb
+--- /dev/null
++++ b/tests/test_show20_lod_tail.cpp
+@@ -0,0 +1,337 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// Desk test for gpu/shim/core/show20_lod_tail.h: a Show 20 streamed texture whose top mip is not
++// loaded is drawn from its loaded mips instead of being left empty (the 512 limit's wrong gear).
++//   ninja -C <build dir> show20-lod-tail-test && <build dir>/show20-lod-tail-test
++//   or: clang++ -std=c++20 -Wall -Wextra -Werror -I gpu/shim tests/test_show20_lod_tail.cpp
++// The engine's caller (vk_rasterizer.cpp BindTextures) only asks when the whole chain is not
++// mapped; Bind() below models that branch. enabled=false is BB_SHOW20_LOD_TAIL=0, which is the
++// old behaviour: the binding is rejected and stays empty.
++#include <algorithm>
++#include <bit>
++#include <cstdint>
++#include <cstdio>
++#include <vector>
++
++#include "core/show20_lod_tail.h"
++
++using u32 = std::uint32_t;
++using u64 = std::uint64_t;
++using Show20LodTail::Binding;
++
++static int failures = 0;
++
++static void Check(bool ok, const char* what) {
++    std::printf("%s: %s\n", ok ? "PASS" : "FAIL", what);
++    failures += ok ? 0 : 1;
++}
++
++// Same fields as VideoCore::ImageInfo::MipInfo.
++struct Mip {
++    u32 size, pitch, height, offset;
++};
++
++// A copy of ImageInfo::UpdateSize (image_info.cpp) for the layouts the tail accepts: 2D, one layer,
++// one sample, micro-tiled (1D thin, tile.h ImageSizeMicroTiled) or linear aligned
++// (ImageSizeLinearAligned). width/height in pixels, pitch as AmdGpu::Image::Pitch().
++struct Layout {
++    std::vector<Mip> mips;
++    u32 size = 0;
++};
++
++static Layout MakeLayout(u32 pitch, u32 height, u32 levels, u32 num_bits, bool block, bool pow2,
++                         bool linear) {
++    Layout l;
++    u64 total = 0;
++    for (u32 mip = 0; mip < levels; ++mip) {
++        u32 mip_w = pitch >> mip;
++        u32 mip_h = height >> mip;
++        if (block) {
++            mip_w = (mip_w + 3) / 4;
++            mip_h = (mip_h + 3) / 4;
++        }
++        mip_w = std::max(mip_w, 1u);
++        mip_h = std::max(mip_h, 1u);
++        if (pow2) {
++            mip_w = std::bit_ceil(mip_w);
++            mip_h = std::bit_ceil(mip_h);
++        }
++        Mip m{};
++        u64 slice = 0;
++        if (linear) {
++            const u32 pitch_align = std::max(8u, 64u / ((num_bits + 7) / 8));
++            u32 p = (mip_w + pitch_align - 1) & ~(pitch_align - 1);
++            u64 log_sz = u64(p) * mip_h;
++            const u32 slice_align = std::max(64u, 256u / ((num_bits + 7) / 8));
++            while (log_sz % slice_align) {
++                p += pitch_align;
++                log_sz = u64(p) * mip_h;
++            }
++            m.pitch = p;
++            m.height = mip_h;
++            slice = (log_sz * num_bits + 7) / 8;
++        } else {
++            u32 p = (mip_w + 7) & ~7u;
++            const u32 h = (mip_h + 7) & ~7u;
++            u64 log_sz = (u64(p) * h * num_bits + 7) / 8;
++            while (log_sz % 256) {
++                p += 8;
++                log_sz = (u64(p) * h * num_bits + 7) / 8;
++            }
++            m.pitch = p;
++            m.height = h;
++            slice = log_sz;
++        }
++        if (block) {
++            m.pitch = std::max(m.pitch * 4, 32u);
++            m.height = std::max(m.height * 4, 32u);
++        }
++        m.size = u32(slice);
++        m.offset = u32(total);
++        total += slice;
++        l.mips.push_back(m);
++    }
++    l.size = u32(total);
++    return l;
++}
++
++// A texture as the T# and ImageInfo describe it, plus which of its mips the game has mapped.
++struct Texture {
++    u32 width = 0, height = 0, pitch = 0, levels = 0, num_bits = 0;
++    bool block = false, pow2 = false, linear = false;
++    u64 address = 0;
++    u32 min_lod = 0; // 8.8
++    u32 base_level = 0;
++    bool counted = true, written = false, plain_2d = true, macro_tiled = false;
++    u32 layers = 1;
++    std::vector<bool> mapped; // per mip, all mapped to start with
++};
++
++static Texture MakeTexture(u32 width, u32 height, u32 pitch, u32 levels, u32 num_bits, bool block,
++                           bool pow2, bool linear, u64 address, u32 min_lod) {
++    Texture t;
++    t.width = width;
++    t.height = height;
++    t.pitch = pitch;
++    t.levels = levels;
++    t.num_bits = num_bits;
++    t.block = block;
++    t.pow2 = pow2;
++    t.linear = linear;
++    t.address = address;
++    t.min_lod = min_lod;
++    t.mapped.assign(levels, true);
++    return t;
++}
++
++static Layout LayoutOf(const Texture& t) {
++    return MakeLayout(t.pitch, t.height, t.levels, t.num_bits, t.block, t.pow2, t.linear);
++}
++
++static Binding BindingOf(const Texture& t, const Layout& l) {
++    return Binding{t.counted, t.written, t.plain_2d, t.layers, t.macro_tiled, t.min_lod,
++                   t.levels,  t.address, l.size};
++}
++
++// Rasterizer::IsMapped over the texture's mips: every mip the range touches must be mapped.
++static auto MappedFn(const Texture& t, const Layout& l) {
++    return [&t, &l](u64 address, u64 size) {
++        for (u32 m = 0; m < t.levels; ++m) {
++            const u64 begin = t.address + l.mips[m].offset, end = begin + l.mips[m].size;
++            if (begin < address + size && address < end && !t.mapped[m]) {
++                return false;
++            }
++        }
++        return true;
++    };
++}
++
++enum class Bound { Full, Tail, Empty };
++struct Result {
++    Bound bound;
++    u32 first;
++    Show20LodTail::Tail tail;
++};
++
++// BindTextures' branch and BindShow20LoadedTail, with the tail's own layout computed from the
++// tail T# exactly as ImageInfo does (here: MakeLayout).
++static Result Bind(const Texture& t, bool enabled = true) {
++    const Layout l = LayoutOf(t);
++    const auto mapped = MappedFn(t, l);
++    if (mapped(t.address, l.size)) {
++        return {Bound::Full, 0, {}}; // whole chain mapped: the unchanged path, no tail code
++    }
++    const Binding b = BindingOf(t, l);
++    const u32 first = Show20LodTail::FirstLoadedMip(enabled, b, l.mips, mapped);
++    if (first == 0) {
++        return {Bound::Empty, 0, {}};
++    }
++    const auto tail = Show20LodTail::TailOf(first, t.address + l.mips[first].offset, t.width - 1,
++                                            t.height - 1, t.pitch, t.levels - 1, t.base_level,
++                                            t.min_lod);
++    const Layout tl = MakeLayout(tail.pitch + 1, tail.height + 1, tail.last_level + 1, t.num_bits,
++                                 t.block, t.pow2, t.linear);
++    if (!Show20LodTail::SameMips(b, l.mips, first, true, tl.size, u32(tl.mips.size()), tl.mips)) {
++        return {Bound::Empty, first, tail};
++    }
++    return {Bound::Tail, first, tail};
++}
++
++// The gear texture of the 12-26 runs: 1024x1024 BC (128-bit blocks), 1D thin, pow2-padded,
++// 11 mips, minimum LOD 1, mip 0 never loaded (rt-064447 trace: lod=min1.00/base0/last10, g0=u).
++static Texture Gear() {
++    Texture t = MakeTexture(1024, 1024, 1024, 11, 128, true, true, false, 0x8144780000ull, 256);
++    t.mapped[0] = false;
++    return t;
++}
++
++int main() {
++    // The model reproduces the engine's logged size of such a texture ("1024x1024x1, 1398784").
++    Check(LayoutOf(Gear()).size == 1398784, "layout model: 1024x1024 BC7 chain is 1398784 bytes");
++
++    // Main case: top mip missing, rest loaded.
++    {
++        const Texture t = Gear();
++        const Result old = Bind(t, false);
++        Check(old.bound == Bound::Empty, "old behaviour (switched off): top mip missing -> empty");
++        const Result r = Bind(t);
++        Check(r.bound == Bound::Tail && r.first == 1,
++              "top mip missing, rest loaded -> drawn from mip 1");
++        Check(r.tail.base_address == (0x8144780000ull + 0x100000) >> 8,
++              "tail starts at mip 1's address (mip 0 is 1 MiB)");
++        Check(r.tail.width == 511 && r.tail.height == 511 && r.tail.pitch == 511,
++              "tail is 512x512, pitch 512");
++        Check(r.tail.last_level == 9 && r.tail.base_level == 0 && r.tail.min_lod == 0,
++              "tail has 10 mips, base 0, minimum LOD 0");
++    }
++
++    // (a) The whole chain mapped: the unchanged path.
++    {
++        Texture t = Gear();
++        t.mapped.assign(11, true);
++        Check(Bind(t).bound == Bound::Full, "(a) whole chain mapped -> full texture, as before");
++        t.min_lod = 0;
++        Check(Bind(t).bound == Bound::Full, "(a) whole chain mapped, minimum LOD 0 -> full texture");
++    }
++
++    // (b) A hole: the tail must be wholly mapped, so it starts after the hole; with the hole in
++    // the last mip no tail is wholly mapped and the binding stays empty.
++    {
++        Texture t = Gear();
++        t.mapped[4] = false;
++        const Result r = Bind(t);
++        Check(r.bound == Bound::Tail && r.first == 5,
++              "(b) mips 0 and 4 missing -> never a tail over the hole (from mip 5)");
++        t = Gear();
++        t.mapped[10] = false;
++        Check(Bind(t).bound == Bound::Empty, "(b) last mip missing too -> empty");
++        t = Gear();
++        t.mapped.assign(11, false);
++        Check(Bind(t).bound == Bound::Empty, "(b) nothing mapped -> empty");
++    }
++
++    // (c) Bindings the tail does not handle stay empty.
++    {
++        Texture t = Gear();
++        t.counted = false;
++        Check(Bind(t).bound == Bound::Empty, "(c) not streamed (lod_hw_cnt_en off) -> empty");
++        t = Gear();
++        t.layers = 2;
++        Check(Bind(t).bound == Bound::Empty, "(c) two layers -> empty");
++        t = Gear();
++        t.macro_tiled = true;
++        Check(Bind(t).bound == Bound::Empty, "(c) macro-tiled (2D/3D/PRT) -> empty");
++        t = Gear();
++        t.plain_2d = false;
++        Check(Bind(t).bound == Bound::Empty, "(c) not a plain 2D image -> empty");
++        t = Gear();
++        t.written = true;
++        Check(Bind(t).bound == Bound::Empty, "(c) storage binding -> empty");
++        // A mip whose address is not on 256 bytes cannot be a T# base.
++        const Texture g = Gear();
++        const Layout l = LayoutOf(g);
++        std::vector<Mip> odd = l.mips;
++        odd[1].offset += 0x80;
++        const auto mapped = [](u64, u64) { return true; };
++        Check(Show20LodTail::FirstLoadedMip(true, BindingOf(g, l), odd, mapped) == 0,
++              "(c) tail address not 256-byte aligned -> empty");
++    }
++
++    // (d) The tail's own layout equals the original's mips, and a mismatch is refused.
++    {
++        // Block format, pow2, down to mips of less than one block (2x2 and 1x1 pixels).
++        const Texture g = Gear();
++        const Layout l = LayoutOf(g);
++        Check(l.mips[9].size == l.mips[10].size && l.mips[10].size == l.mips[8].size,
++              "(d) mips 8-10 (4, 2, 1 px) are one padded block tile each");
++        const Result r = Bind(g);
++        Check(r.bound == Bound::Tail, "(d) BC 1024 pow2 tail matches mip for mip, sub-block mips too");
++        // BC1 (64-bit blocks), not pow2, not square, tail from mip 2.
++        Texture bc1 = MakeTexture(768, 384, 768, 9, 64, true, false, false, 0x812a000000ull, 2 << 8);
++        bc1.mapped[0] = bc1.mapped[1] = false;
++        const Result r1 = Bind(bc1);
++        Check(r1.bound == Bound::Tail && r1.first == 2 && r1.tail.width == 191 &&
++                  r1.tail.height == 95 && r1.tail.last_level == 6,
++              "(d) BC1 768x384 non-pow2: tail 192x96 from mip 2, 7 mips");
++        // Linear RGBA8.
++        Texture lin = MakeTexture(1024, 1024, 1024, 11, 32, false, false, true, 0x8150000000ull, 256);
++        lin.mapped[0] = false;
++        Check(Bind(lin).bound == Bound::Tail, "(d) linear RGBA8: tail matches");
++        // A tail layout that is not the original's (shifted by one mip) is refused.
++        const Layout wrong = MakeLayout(256, 256, 9, 128, true, true, false);
++        Check(!Show20LodTail::SameMips(BindingOf(g, l), l.mips, 1, true, wrong.size,
++                                       u32(wrong.mips.size()), wrong.mips),
++              "(d) tail layout of another size -> refused");
++        std::vector<Mip> moved = LayoutOf(Gear()).mips;
++        const Layout tail = MakeLayout(512, 512, 10, 128, true, true, false);
++        std::vector<Mip> bad = tail.mips;
++        bad[3].pitch += 32;
++        Check(!Show20LodTail::SameMips(BindingOf(g, l), moved, 1, true, tail.size,
++                                       u32(bad.size()), bad),
++              "(d) one mip's pitch differs -> refused");
++        bad = tail.mips;
++        bad[9].offset += 256;
++        Check(!Show20LodTail::SameMips(BindingOf(g, l), moved, 1, true, tail.size,
++                                       u32(bad.size()), bad),
++              "(d) one mip's offset differs -> refused");
++        Check(!Show20LodTail::SameMips(BindingOf(g, l), moved, 1, false, tail.size,
++                                       u32(tail.mips.size()), tail.mips),
++              "(d) implausible tail -> refused");
++        Check(Show20LodTail::SameMips(BindingOf(g, l), moved, 1, true, tail.size,
++                                      u32(tail.mips.size()), tail.mips),
++              "(d) the true tail layout -> accepted");
++    }
++
++    // (e) The minimum LOD decides where the tail starts, never finer.
++    {
++        Texture t = Gear();
++        t.min_lod = 2 << 8; // mip 1 is loaded, but the game allows mip 2 and coarser only
++        Result r = Bind(t);
++        Check(r.bound == Bound::Tail && r.first == 2 && r.tail.min_lod == 0 &&
++                  r.tail.width == 255 && r.tail.last_level == 8,
++              "(e) minimum LOD 2 with mip 1 loaded -> from mip 2, 256x256");
++        t.min_lod = (2 << 8) + 128; // 2.5
++        r = Bind(t);
++        Check(r.bound == Bound::Tail && r.first == 2 && r.tail.min_lod == 128,
++              "(e) minimum LOD 2.5 -> from mip 2, tail minimum LOD 0.5");
++        t = Gear();
++        t.mapped[1] = false; // minimum LOD 1 but mip 1 not loaded yet: first loaded after it
++        r = Bind(t);
++        Check(r.bound == Bound::Tail && r.first == 2, "(e) minimum LOD 1, mip 1 missing -> mip 2");
++        t = Gear();
++        t.min_lod = 0; // descriptor not raised yet: mip 0 is still never a tail
++        r = Bind(t);
++        Check(r.bound == Bound::Tail && r.first == 1, "(e) minimum LOD 0, mip 0 missing -> mip 1");
++        t = Gear();
++        t.min_lod = 11 << 8; // past the last mip
++        Check(Bind(t).bound == Bound::Empty, "(e) minimum LOD past the last mip -> empty");
++        t = Gear();
++        t.base_level = 3; // a view that starts below the tail keeps its own base
++        t.min_lod = 256;
++        r = Bind(t);
++        Check(r.bound == Bound::Tail && r.first == 1 && r.tail.base_level == 2,
++              "(e) view base 3, tail from mip 1 -> tail view base 2");
++    }
++
++    std::printf("%d failure(s)\n", failures);
++    return failures ? 1 : 0;
++}
+-- 
+2.50.1.windows.1
+

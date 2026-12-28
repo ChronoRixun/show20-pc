@@ -1,0 +1,32 @@
+From 9a066f460a10e0709ba3ad21d31c09e3a23243a8 Mon Sep 17 00:00:00 2001
+From: ChronoRixun <174843372+ChronoRixun@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 15:16:46 -0600
+Subject: [PATCH] Constants: work still queued is asked before the GPU-modified
+ mark
+
+Between the two questions the recording thread could mark a range and finish its packet; asked in this order, one of the two always says yes.
+---
+ gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index c5af186..58041d6 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -839,9 +839,11 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
+             continue;
+         }
+         // The stream path of BufferCache::ObtainBuffer, taken here: small, read-only, not
+-        // written by the GPU (now or by work still queued for the recording thread).
++        // written by the GPU (now or by work still queued for the recording thread). Queued work
++        // is asked first: once its packet has run, the range is marked. The other way round, it
++        // could be marked and done between the two questions, and both would say no.
+         if (size == 0 || size > VideoCore::BufferCache::STREAM_THRESHOLD ||
+-            buffer_cache.IsRegionGpuModified(address, size) || PendingWriteOverlaps(address, size)) {
++            PendingWriteOverlaps(address, size) || buffer_cache.IsRegionGpuModified(address, size)) {
+             continue;
+         }
+         copy(index, nullptr, address, size);
+-- 
+2.50.1.windows.1
+

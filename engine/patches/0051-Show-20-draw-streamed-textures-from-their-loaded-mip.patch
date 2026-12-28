@@ -1,0 +1,123 @@
+From 2266b1341baf8bc0921c9d1e65a90dc25c45834c Mon Sep 17 00:00:00 2001
+From: ChronoRixun <174843372+ChronoRixun@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 16:16:40 -0600
+Subject: [PATCH] Show 20: draw streamed textures from their loaded mips, not
+ empty
+
+The game streams the finest mips of player textures and raises the
+T#'s minimum LOD past the ones it does not keep; the address still
+points at mip 0. With the 512 limit, mip 0 of a 1024 texture is never
+loaded, so the full-range mapping check left the binding empty and the
+gear material read zeros: grey gloves, brown bat and shoes instead of
+the team's. Bind the mapped tail (first allowed mip onwards) as its own
+texture for counted read-only 2D textures in 1D-tiled or linear layout.
+Every other binding is unchanged. BB_SHOW20_LOD_TAIL=0 turns it off.
+Log: "Show 20 LOD tail: ..." (16 lines, then every power of two).
+---
+ .../renderer_vulkan/vk_rasterizer.cpp         | 83 ++++++++++++++++++-
+ 1 file changed, 81 insertions(+), 2 deletions(-)
+
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 58041d6..1e9e1be 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -4553,6 +4553,82 @@ static void RejectTexture(VAddr address, const VideoCore::ImageInfo& info, const
+     }
+ }
+ 
++/// Show 20 (CUSA17357) streams the finest mips of player textures through a memory pool. A mip
++/// it does not keep is decommitted and the T#'s minimum LOD is raised past it, so the GPU samples
++/// the first loaded mip; the T# address still points at the missing mip 0. The 512 limit tells
++/// the game no mip wider than 512 is wanted, so mip 0 of a 1024 texture is never loaded, the
++/// full-range mapping check left the binding empty, and the material shader read zeros: other
++/// gear colours (grey gloves, brown bat and shoes) instead of a blurrier copy of the right ones.
++/// The mips from the first one the minimum LOD allows (or the first loaded one after it) form a
++/// texture of their own (in 1D-tiled and linear layouts a mip's layout depends only on its own
++/// size), so that tail is bound instead. Only counted (streamed) read-only 2D textures whose
++/// whole tail is mapped; anything else stays empty as before. Implicit-LOD sampling reads the
++/// same texels as the guest; an explicit LOD or a size query sees the tail as mip 0.
++/// BB_SHOW20_LOD_TAIL=0 turns it off.
++static bool BindShow20LoadedTail(Rasterizer& rasterizer, const AmdGpu::Image& tsharp,
++                                 const Shader::ImageResource& image_desc,
++                                 VideoCore::TextureCache::ImageDesc& desc) {
++    static const bool enabled = Show23Gfx::g_show20 && !Show23Gfx::EnvOff("BB_SHOW20_LOD_TAIL");
++    const auto& info = desc.info;
++    if (!enabled || !tsharp.lod_hw_cnt_en || image_desc.is_written ||
++        info.type != AmdGpu::ImageType::Color2D || info.resources.layers != 1 ||
++        AmdGpu::IsMacroTiled(info.array_mode)) {
++        return false;
++    }
++    // The first mip the minimum LOD allows, or the first loaded one after it.
++    const u32 min_lod = u32(tsharp.min_lod);
++    u32 first = std::max(min_lod >> 8, 1u);
++    for (; first < info.resources.levels; ++first) {
++        const u32 offset = info.mips_layout[first].offset;
++        if (offset < info.guest_size &&
++            rasterizer.IsMapped(info.guest_address + offset, info.guest_size - offset)) {
++            break;
++        }
++    }
++    if (first >= info.resources.levels) {
++        return false;
++    }
++    const u32 offset = info.mips_layout[first].offset;
++    const VAddr address = info.guest_address + offset;
++    if ((address & 0xff) != 0) {
++        return false;
++    }
++    AmdGpu::Image tail = tsharp;
++    tail.base_address = address >> 8;
++    tail.width = std::max(u32(tsharp.width + 1) >> first, 1u) - 1;
++    tail.height = std::max(u32(tsharp.height + 1) >> first, 1u) - 1;
++    tail.pitch = std::max(tsharp.Pitch() >> first, 1u) - 1;
++    tail.last_level = tsharp.last_level - first;
++    tail.base_level = std::max(u32(tsharp.base_level), first) - first;
++    tail.min_lod = min_lod > (first << 8) ? min_lod - (first << 8) : 0;
++    VideoCore::TextureCache::ImageDesc tail_desc{tail, image_desc};
++    // The tail's mips must be exactly the original's mips from `first` on.
++    const auto& tail_info = tail_desc.info;
++    if (!tail_info.Plausible() || tail_info.guest_size != info.guest_size - offset ||
++        tail_info.resources.levels != info.resources.levels - first) {
++        return false;
++    }
++    for (u32 m = 0; m < tail_info.resources.levels; ++m) {
++        const auto& a = tail_info.mips_layout[m];
++        const auto& b = info.mips_layout[first + m];
++        if (a.size != b.size || a.pitch != b.pitch || a.height != b.height ||
++            a.offset != b.offset - offset) {
++            return false;
++        }
++    }
++    // A few lines, then every power of two: shows the case is still met at bat.
++    static std::atomic<u32> uses{0};
++    if (const u32 n = uses.fetch_add(1, std::memory_order_relaxed) + 1; n <= 16 || !(n & (n - 1))) {
++        std::printf("Show 20 LOD tail: %ux%u texture at %#llx drawn from mip %u (min lod %.2f, "
++                    "finer mips not loaded), use %u\n",
++                    info.size.width, info.size.height,
++                    static_cast<unsigned long long>(info.guest_address), first,
++                    double(min_lod) / 256.0, n);
++    }
++    desc = tail_desc;
++    return true;
++}
++
+ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* prepared,
+                               Shader::Backend::Bindings& binding, u32& write_index,
+                               bool& barrier, bool on_helper) {
+@@ -4893,8 +4969,11 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
+                 if (feedback && tsharp.lod_hw_cnt_en && image_desc.CanCountLod()) {
+                     nonresident_slots |= u64{1} << image_index;
+                 }
+-                RejectTexture(desc.info.guest_address, desc.info, "unmapped memory");
+-                continue;
++                if (mip_fallback_mode != Shader::MipStorageFallbackMode::None ||
++                    !BindShow20LoadedTail(*this, tsharp, image_desc, desc)) {
++                    RejectTexture(desc.info.guest_address, desc.info, "unmapped memory");
++                    continue;
++                }
+             }
+             const u64 generation = texture_cache.RegistryGeneration();
+             image_id = texture_cache.FindImage(desc);
+-- 
+2.50.1.windows.1
+

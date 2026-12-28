@@ -1,0 +1,31 @@
+From bca1fb7abd352f1576484e60513a2a73d4c3f93b Mon Sep 17 00:00:00 2001
+From: ChronoRixun <174843372+ChronoRixun@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 16:38:18 -0600
+Subject: [PATCH] Test: a whole 1024 BC7 chain has 1402880 bytes; 1398784 is
+ the one with 7 mips
+
+---
+ tests/test_show20_lod_tail.cpp | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/tests/test_show20_lod_tail.cpp b/tests/test_show20_lod_tail.cpp
+index d56dc25..6896920 100644
+--- a/tests/test_show20_lod_tail.cpp
++++ b/tests/test_show20_lod_tail.cpp
+@@ -186,8 +186,11 @@ static Texture Gear() {
+ }
+ 
+ int main() {
+-    // The model reproduces the engine's logged size of such a texture ("1024x1024x1, 1398784").
+-    Check(LayoutOf(Gear()).size == 1398784, "layout model: 1024x1024 BC7 chain is 1398784 bytes");
++    // The model reproduces the engine's logged sizes of such textures: "1024x1024x1, 1402880" is a
++    // whole chain (11 mips), "1024x1024x1, 1398784" one that ends at 16x16 (7 mips).
++    Check(LayoutOf(Gear()).size == 1402880, "layout model: 1024x1024 BC7, 11 mips: 1402880 bytes");
++    Check(LayoutOf(MakeTexture(1024, 1024, 1024, 7, 128, true, true, false, 0x8144780000ull, 256))
++                  .size == 1398784, "layout model: 1024x1024 BC7, 7 mips: 1398784 bytes");
+ 
+     // Main case: top mip missing, rest loaded.
+     {
+-- 
+2.50.1.windows.1
+

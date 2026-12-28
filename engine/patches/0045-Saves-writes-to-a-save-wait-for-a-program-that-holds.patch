@@ -1,0 +1,385 @@
+From 5e99a2a73d9ea4d07b7753d92d88b0d89bd55087 Mon Sep 17 00:00:00 2001
+From: ChronoRixun <174843372+ChronoRixun@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 04:45:24 -0600
+Subject: [PATCH] Saves: writes to a save wait for a program that holds the
+ file; the game's plain files never wait
+
+---
+ gpu/shim/bbgpu.cpp           |  4 +--
+ src/probe.c                  |  2 +-
+ src/runtime_file.c           | 54 ++++++++++++++++++++++++++----------
+ src/runtime_savedata.c       | 30 ++++++++++++++------
+ tests/test_dir_listing.c     | 45 +++++++++++++++++++++++++++++-
+ tests/test_save_listing.c    |  4 +++
+ tests/test_save_unreadable.c | 53 ++++++++++++++++++++++++++++++++++-
+ 7 files changed, 164 insertions(+), 28 deletions(-)
+
+diff --git a/gpu/shim/bbgpu.cpp b/gpu/shim/bbgpu.cpp
+index 91a3ffc..d9cca67 100644
+--- a/gpu/shim/bbgpu.cpp
++++ b/gpu/shim/bbgpu.cpp
+@@ -276,10 +276,10 @@ extern "C" int bbgpu_init(const BbGpuConfig* config) {
+         std::printf("Window closed (close button, Alt+F4 or system quit request)\n");
+         std::fflush(stdout);
+         Vulkan::FlushPipelineCacheForExit();
+-        const int waited = runtime_finish_writing(5000, [] { g_window->PollEvents(); });
++        const int waited = runtime_finish_writing(12000, [] { g_window->PollEvents(); });
+         if (waited) {
+             std::printf(waited > 0 ? "Closing: waited for a save in progress to finish\n"
+-                                   : "Closing: a save is still in progress after 5 s\n");
++                                   : "Closing: a save is still in progress after 12 s\n");
+             std::fflush(stdout);
+         }
+         std::_Exit(0);
+diff --git a/src/probe.c b/src/probe.c
+index e24f65f..c17a24d 100644
+--- a/src/probe.c
++++ b/src/probe.c
+@@ -1415,7 +1415,7 @@ static void patch_u2_convoy_sink(uint64_t image_size) {
+  * applied at start). Descriptors are closed first so the old GPU device and its memory are
+  * released before the new process opens its own. */
+ void runtime_restart(void) {
+-    if (runtime_finish_writing(5000,NULL)<0) puts("Restart: a save is still in progress after 5 s");
++    if (runtime_finish_writing(12000,NULL)<0) puts("Restart: a save is still in progress after 12 s");
+     fflush(NULL);
+ #ifdef _WIN32
+     /* run.py sets BB_RESTART_COMMAND: the launch command line, started again (new patches). */
+diff --git a/src/runtime_file.c b/src/runtime_file.c
+index f4399a6..4e70fe0 100644
+--- a/src/runtime_file.c
++++ b/src/runtime_file.c
+@@ -52,7 +52,7 @@ typedef struct {
+ _Static_assert(sizeof(GuestStat)==120,"FreeBSD stat layout");
+ 
+ typedef struct { char *names; size_t count, *offsets; unsigned char *types; } Listing;
+-typedef struct { int used, host; Listing *dir; size_t position; char path[512]; int in_save, not_read, writes; } File; /* writes: guarded and open for writing; not_read: a read of it failed; in_save: a file of a save, or a guarded plain file: decided once, when it is opened */
++typedef struct { int used, host; Listing *dir; size_t position; char path[512]; int in_save, emptied, not_read, writes; } File; /* writes: guarded and open for writing; not_read: a read of it failed; in_save: a file of a save, or a guarded plain file: decided once, when it is opened */
+ typedef struct { char guest[64]; char host[512]; } Mount;
+ static File files[MAX_FILES];
+ static Mount mounts[MAX_MOUNTS];
+@@ -595,7 +595,7 @@ static int64_t open_file(const char *guest,int flags,int mode) {
+     int fd=-1;
+     for (int i=3;i<MAX_FILES;++i) if (!files[i].used) { fd=i; break; }
+     if (fd<0) { pthread_mutex_unlock(&lock); if (host>=0) close(host); free_listing(dir); return -EMFILE; }
+-    files[fd]=(File){.used=1,.writes=(flags&3) && guarded(guest),.in_save=!strncmp(guest,"/savedata",9) || plain_file(guest),.host=host,.dir=dir};
++    files[fd]=(File){.used=1,.writes=(flags&3) && guarded(guest),.emptied=(flags&0x400)!=0,.in_save=!strncmp(guest,"/savedata",9) || plain_file(guest),.host=host,.dir=dir};
+     snprintf(files[fd].path,sizeof(files[fd].path),"%s",guest);
+     ++opens;
+     if (overlay) __atomic_add_fetch(&art_overlay_opens,1,__ATOMIC_RELAXED);
+@@ -726,12 +726,14 @@ static int64_t open_guarded(const char *guest,int flags,int mode) {
+     if (flags&(3|0x400) ? must_not_change(guest) : save_event(guest,SAVE_FILE_ASK)) return -EACCES;
+     int64_t fd=open_seen(guest,flags,mode);
+     /* Not there is an answer, too. Anything else means that the game does not get to see the content, unless it only
+-     * wants to write. Another program often holds a file for a moment only. */
++     * wants to write. Another program often holds a file for a moment only, against reading or only against writing. */
+     const long long began=host_clock_ms();
+-    for (int tries=1;fd<0 && fd!=-ENOENT && (flags&3)!=1;++tries) {
+-        int64_t readable=flags&(3|0x200|0x400) ? open_seen(guest,0,0) : fd;
+-        if (readable>=0) { files[readable].not_read=1; do_close((int)readable); break; } /* it can be read, only not written */
+-        if (host_give_up(began,tries,HOST_TRIES)) { save_event(guest,SAVE_FILE_NOT_READ); break; }
++    for (int tries=1;fd<0 && fd!=-ENOENT;++tries) {
++        int64_t readable=(flags&3)!=1 && flags&(3|0x200|0x400) ? open_seen(guest,0,0) : fd;
++        if (readable>=0) { files[readable].not_read=1; do_close((int)readable); }
++        const int missed=readable<0 && (flags&3)!=1; /* otherwise it can be read, only not written */
++        if (!missed && (fd!=-EACCES || plain_file(guest))) break; /* the game may write a plain file while it draws: no wait */
++        if (host_give_up(began,tries,HOST_TRIES)) { if (missed) save_event(guest,SAVE_FILE_NOT_READ); break; }
+         fd=open_seen(guest,flags,mode);
+     }
+     return fd;
+@@ -744,9 +746,9 @@ static int64_t do_open(const char *guest,int flags,int mode) {
+     runtime_change_end();
+     return fd;
+ }
+-/* A file that was open for writing before a read of its save failed. */
++/* A file that was open for writing before a read of its save failed. One the game has emptied is finished all the same. */
+ static int save_closed(int fd) {
+-    return fd>=3 && fd<MAX_FILES && files[fd].in_save && files[fd].used && save_event(files[fd].path,SAVE_FILE_ASK);
++    return fd>=3 && fd<MAX_FILES && files[fd].in_save && files[fd].used && !files[fd].emptied && save_event(files[fd].path,SAVE_FILE_ASK);
+ }
+ static int64_t do_read(int fd,void *buffer,uint64_t size) {
+     int h=host_fd(fd);
+@@ -770,12 +772,34 @@ static int64_t do_pread(int fd,void *buffer,uint64_t size,int64_t offset) {
+     __atomic_add_fetch(&reads,1,__ATOMIC_RELAXED); __atomic_add_fetch(&bytes_read,(uint64_t)n,__ATOMIC_RELAXED);
+     return n;
+ }
++/* While it saves, the game gives up only when the disk is full. After any other error at the first write it tries the
++ * same write again without end, and that save stays open. The old save is empty by then, so we try for as long as a
++ * player may wait, and only then tell it that the disk is full. */
++#ifndef SAVE_WRITE_MS
++#define SAVE_WRITE_MS 10000
++#endif
++static int of_save(int fd) { return fd>=3 && fd<MAX_FILES && files[fd].in_save && !strncmp(files[fd].path,"/savedata",9); }
++static int64_t write_all(int fd,int h,const void *buffer,uint64_t size,int64_t offset) {
++    ssize_t n=offset<0 ? host_write(h,buffer,size) : pwrite(h,buffer,size,offset);
++    if (n>=0) return n;
++    int error=errno;
++    if (!of_save(fd)) return -error;
++    for (const long long began=host_clock_ms();error!=ENOSPC && host_clock_ms()-began<SAVE_WRITE_MS;) {
++        usleep(50000);
++        if (host_fd(fd)!=h) return -ENOSPC; /* closed meanwhile: the number may belong to another file */
++        n=offset<0 ? host_write(h,buffer,size) : pwrite(h,buffer,size,offset);
++        if (n>=0) return n;
++        error=errno;
++    }
++    if (error!=ENOSPC) printf("Runtime: a save can NOT be written (error %d); the game is told that the disk is full\n",error);
++    return -ENOSPC;
++}
+ static int64_t write_now(int fd,const void *buffer,uint64_t size) {
+     int h=host_fd(fd);
+     if (h<0) return -EBADF;
+-    if (save_closed(fd)) return -EACCES;
+-    ssize_t n=host_write(h,buffer,size);
+-    if (n<0) return -errno;
++    if (save_closed(fd)) return of_save(fd) ? -ENOSPC : -EACCES;
++    int64_t n=write_all(fd,h,buffer,size,-1);
++    if (n<0) return n;
+     __atomic_add_fetch(&writes,1,__ATOMIC_RELAXED);
+     return n;
+ }
+@@ -789,9 +813,9 @@ static int64_t do_write(int fd,const void *buffer,uint64_t size) {
+ static int64_t pwrite_now(int fd,const void *buffer,uint64_t size,int64_t offset) {
+     int h=host_fd(fd);
+     if (h<0) return -EBADF;
+-    if (save_closed(fd)) return -EACCES;
+-    ssize_t n=pwrite(h,buffer,size,offset);
+-    return n<0 ? -errno : n;
++    if (save_closed(fd)) return of_save(fd) ? -ENOSPC : -EACCES;
++    if (offset<0) return -EINVAL;
++    return write_all(fd,h,buffer,size,offset);
+ }
+ static int64_t do_pwrite(int fd,const void *buffer,uint64_t size,int64_t offset) {
+     const int counted=changes(fd);
+diff --git a/src/runtime_savedata.c b/src/runtime_savedata.c
+index 49af199..41418cf 100644
+--- a/src/runtime_savedata.c
++++ b/src/runtime_savedata.c
+@@ -242,8 +242,8 @@ static int content_unreadable(char *host) {
+ /* A save the game could not read, it replaces with its own default values and writes those a little later. By then the
+  * other program may have let go of the file, and the good save would be written over after all. So a save that could not
+  * be read, not even after a second, stays closed until the next start: for writing, and for reading, too, or somebody
+- * plays for hours in a career that can't be saved. New names and what the player deletes are not affected. */
+-enum { SAVE_NEW, SAVE_GOOD, SAVE_CLOSED };
++ * plays for hours in a career that can't be saved. New names are not affected. */
++enum { SAVE_NEW, SAVE_GOOD, SAVE_MISSED, SAVE_CLOSED }; /* MISSED: was good, a later read failed, but it stays open */
+ static struct { uint64_t key; int state; } known_saves[512];
+ static size_t known_count;
+ static int search_failed; /* the save folder itself could not be read: the game has missed every save it had not opened */
+@@ -261,12 +261,17 @@ static int save_state(const char *host, int set) {
+     pthread_mutex_unlock(&given_up_lock);
+     return state;
+ }
+-/* One that was fine earlier in this session: a career, Franchise or March to October the game has loaded stays open, or
+- * its progress could not be saved. Everything else closes: the game reads it again and again and has default values. */
++/* Kinds of saves that stay open after a failed read in the middle of a session, so that the progress can still be saved.
++ * None yet: only kinds for which a run of THIS game has shown that it does not write default values then. */
++static const char *const progress_saves[]={NULL};
++/* One that was fine earlier in this session: progress the game has loaded stays open, or it could not be saved any more.
++ * Everything else closes: the game reads it again and again and has default values. */
+ static int32_t save_not_read(const char *host, int reading) {
+     const char *slash=strrchr(host,'/'), *name=slash ? slash+1 : host;
+-    int progress=!strncmp(name,"CARR",4) || !strncmp(name,"FRAN",4) || !strncmp(name,"MTO",3);
+-    if (save_state(host,-1)==SAVE_GOOD && (progress || !reading)) return ERR_INTERNAL;
++    int progress=0;
++    for (size_t i=0;progress_saves[i];++i) progress|=!strncmp(name,progress_saves[i],strlen(progress_saves[i]));
++    const int state=save_state(host,-1);
++    if ((state==SAVE_GOOD || state==SAVE_MISSED) && (progress || !reading)) { save_state(host,SAVE_MISSED); return ERR_INTERNAL; }
+     if (save_state(host,SAVE_CLOSED)!=SAVE_CLOSED) printf("Runtime: save data '%s' stays closed until the next start\n",name);
+     return ERR_INTERNAL;
+ }
+@@ -311,6 +316,7 @@ static int32_t mount_now(int32_t user, const char *title, const DirName *dir, ui
+         runtime_file_unmount(point); pthread_mutex_unlock(&lock); return ERR_INTERNAL;
+     }
+     if (!exists) { Param empty={0}; write_param(meta,&empty); }
++    else if (!(mode & MODE_RDONLY)) make_dirs(meta); /* copied by hand without its second folder: title and picture need it */
+     slots[slot].used=1;
+     slots[slot].writable=!(mode & MODE_RDONLY);
+     snprintf(slots[slot].host,sizeof(slots[slot].host),"%s",host);
+@@ -412,8 +418,11 @@ static ABI int32_t save_icon(const MountPoint *point, const Icon *icon) {
+     if (slot>=0) {
+         char path[700]; snprintf(path,sizeof(path),"%s/icon0.png",slots[slot].meta);
+         FILE *f=fopen(path,"wb");
+-        r=f && fwrite(icon->buffer,1,icon->data_size,f)==icon->data_size ? 0 : ERR_INTERNAL;
+-        if (f) fclose(f);
++        int written=f && fwrite(icon->buffer,1,icon->data_size,f)==icon->data_size;
++        if (f && fclose(f)) written=0;
++        /* No error for the game: it would never close the save then, and every later one of this name would fail. */
++        if (!written) printf("Runtime: the picture of a save can NOT be written; the save itself is not affected\n");
++        r=0;
+     }
+     pthread_mutex_unlock(&lock);
+     return r;
+@@ -428,6 +437,11 @@ static int32_t delete_now(const Delete *d) {
+     struct stat st;
+     if (stat(host,&st)) return ERR_NOT_FOUND;
+     printf("Runtime: the game deletes save data '%s'\n",d->dir->data);
++    /* It only looks damaged to the game, because another program held it. */
++    if (save_state(host,-1)>=SAVE_MISSED) {
++        printf("Runtime: save data '%s' could not be read before and is NOT deleted; possible after the next start\n",d->dir->data);
++        return 0;
++    }
+     /* Renamed first: that fails as a whole if a file in it is in use, instead of leaving half a save. The search
+      * passes over names with a dot at the front; what could not be removed goes with a later deletion. */
+     char gone[700];
+diff --git a/tests/test_dir_listing.c b/tests/test_dir_listing.c
+index 37f5d59..7820c28 100644
+--- a/tests/test_dir_listing.c
++++ b/tests/test_dir_listing.c
+@@ -2,6 +2,7 @@
+  *     dir-listing-test <empty folder> */
+ #define _GNU_SOURCE
+ #include "dir_list_fault.h"
++#define SAVE_WRITE_MS 1500 /* the test does not wait as long as a game */
+ #include "../src/runtime_file.c"
+ 
+ #define CHECK(condition) do { if (!(condition)) { \
+@@ -113,10 +114,17 @@ int main(int argc, char **argv) {
+     /* Open for writing already when a read of its save fails: nothing more is written. */
+     CHECK((file = do_open("/savedata0/SAVE_000.dat", 1, 0)) >= 0);
+     refuse = 1;
+-    CHECK(do_write((int)file, "bad", 3) == -EACCES && do_pwrite((int)file, "bad", 3, 0) == -EACCES && do_ftruncate((int)file, 0) == -EACCES);
++    CHECK(do_write((int)file, "bad", 3) == -ENOSPC && do_pwrite((int)file, "bad", 3, 0) == -ENOSPC && do_ftruncate((int)file, 0) == -EACCES);
+     refuse = 0;
+     CHECK(do_write((int)file, "good", 4) == 4);
+     runtime_file_close((int)file);
++    /* But one the game has emptied to write it anew is finished: half a save would help nobody. */
++    CHECK((file = do_open("/savedata0/SAVE_000.dat", 1 | 0x200 | 0x400, 0644)) >= 0 && do_write((int)file, "go", 2) == 2);
++    refuse = 1;
++    CHECK(do_write((int)file, "od", 2) == 2 && do_open("/savedata0/SAVE_000.dat", 1 | 0x200 | 0x400, 0644) == -EACCES);
++    refuse = 0;
++    runtime_file_close((int)file);
++    CHECK((content = fopen(path, "rb")) && fread(bytes, 1, 8, content) == 4 && !memcmp(bytes, "good", 4) && !fclose(content));
+ #ifdef _WIN32
+     HANDLE held = CreateFileA(path, GENERIC_READ, FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+     CHECK(held != INVALID_HANDLE_VALUE && do_open("/savedata0/SAVE_000.dat", 0, 0) < 0 && heard[SAVE_FILE_NOT_READ] == 1);
+@@ -134,6 +142,41 @@ int main(int argc, char **argv) {
+     held = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+     CHECK(held != INVALID_HANDLE_VALUE && do_open("/savedata0/SAVE_000.dat", 2, 0) < 0 && heard[SAVE_FILE_NOT_READ] == 2);
+     CloseHandle(held);
++    /* The same for a moment only, and the game saves: it opens the file for writing and empties it. Nothing gets lost. */
++    const int ways[] = {1 | 0x200 | 0x400, 2};
++    for (int i = 0; i < 2; ++i) {
++        held = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
++        CHECK(held != INVALID_HANDLE_VALUE && !pthread_create(&releaser, NULL, release_soon, held));
++        file = do_open("/savedata0/SAVE_000.dat", ways[i], 0644);
++        CHECK(!pthread_join(releaser, NULL) && file >= 0 && do_write((int)file, "good", 4) == 4 && heard[SAVE_FILE_NOT_READ] == 2);
++        runtime_file_close((int)file);
++    }
++    /* Emptied already, and another program holds the content for a moment: the new save arrives all the same. */
++    for (int i = 0; i < 2; ++i) {
++        OVERLAPPED start = {0};
++        CHECK((file = do_open("/savedata0/SAVE_000.dat", ways[0], 0644)) >= 0);
++        held = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
++        CHECK(held != INVALID_HANDLE_VALUE && LockFileEx(held, LOCKFILE_EXCLUSIVE_LOCK, 0, 100, 0, &start));
++        CHECK(!pthread_create(&releaser, NULL, release_soon, held));
++        CHECK((i ? do_pwrite((int)file, "good", 4, 0) : do_write((int)file, "good", 4)) == 4 && !pthread_join(releaser, NULL));
++        runtime_file_close((int)file);
++        CHECK((content = fopen(path, "rb")) && fread(bytes, 1, 8, content) == 4 && !memcmp(bytes, "good", 4) && !fclose(content));
++    }
++    /* A write that fails: only "disk full" makes the game give up; after any other error it tries again without end. */
++    OVERLAPPED part = {0};
++    held = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
++    CHECK(held != INVALID_HANDLE_VALUE && LockFileEx(held, LOCKFILE_EXCLUSIVE_LOCK, 0, 100, 0, &part));
++    CHECK((file = do_open("/savedata0/SAVE_000.dat", 1, 0)) >= 0);
++    CHECK(do_write((int)file, "good", 4) == -ENOSPC && do_pwrite((int)file, "good", 4, 0) == -ENOSPC);
++    CloseHandle(held);
++    CHECK(do_write((int)file, "good", 4) == 4);
++    runtime_file_close((int)file);
++    /* For longer: an error after about a second, and the old save is whole. */
++    held = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
++    const long long began = host_clock_ms();
++    CHECK(held != INVALID_HANDLE_VALUE && do_open("/savedata0/SAVE_000.dat", ways[0], 0644) == -EACCES && host_clock_ms() - began < 3000);
++    CloseHandle(held);
++    CHECK((content = fopen(path, "rb")) && fread(bytes, 1, 8, content) == 4 && !memcmp(bytes, "good", 4) && !fclose(content));
+     CHECK((file = do_open("/savedata0/SAVE_000.dat", 0, 0)) >= 0);
+     OVERLAPPED all = {0};
+     held = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+diff --git a/tests/test_save_listing.c b/tests/test_save_listing.c
+index e0fdf08..8ed7f50 100644
+--- a/tests/test_save_listing.c
++++ b/tests/test_save_listing.c
+@@ -117,6 +117,10 @@ int main(int argc, char **argv) {
+     capture();
+     DirName gone = {"CAREER2"};
+     Delete request = {.user = 1, .dir = &gone};
++    /* The folder could not be listed before, so nobody knows whether the game takes this one for damaged: it stays. */
++    CHECK(save_delete(&request) == 0 && captured("is NOT deleted") && search("CAREER%") == 0 && result.hits == 3);
++    known_count = 0; search_failed = 0; /* the next start */
++    capture();
+     CHECK(save_delete(&request) == 0);
+     CHECK(captured("the game deletes save data 'CAREER2'") && captured("'CAREER2' deleted") && !captured("could NOT"));
+     CHECK(search("CAREER%") == 0 && result.hits == 2);
+diff --git a/tests/test_save_unreadable.c b/tests/test_save_unreadable.c
+index e3246e4..e2cf364 100644
+--- a/tests/test_save_unreadable.c
++++ b/tests/test_save_unreadable.c
+@@ -212,8 +212,56 @@ int main(int argc, char **argv) {
+     CHECK(told(&mounted, SAVE_FILE_NOT_READ) == 0 && told(&mounted, SAVE_FILE_ASK) == 1);
+     CHECK(!save_umount(&mounted.point) && !game_reads("SETT01") && save_file_told("/savedata9/SAVE_000.dat", SAVE_FILE_ASK) == 0);
+ 
++    /* Closed, and the game wants to delete it as damaged: it stays. After the next start it can be deleted. */
++    restart();
++    CHECK(mount_save("DOOMED1", MODE_CREATE2, &mounted) == 0 && !save_umount(&mounted.point));
++    restart();
++    DirName doomed = {"DOOMED1"};
++    Delete damaged = {0};
++    damaged.user = 1; damaged.dir = &doomed;
++    at(path, sizeof(path), "DOOMED1");
++    lock_save("DOOMED1", 1);
++    CHECK(!game_reads("DOOMED1"));
++    lock_save("DOOMED1", 0);
++    save_delete(&damaged);
++    CHECK(!access(path, 0));
++    restart();
++    CHECK(!save_delete(&damaged) && access(path, 0));
++    /* The same for a career that was fine before: it is not deleted either. */
++    CHECK(mount_save("CARRDOOM", MODE_CREATE2, &mounted) == 0 && !save_umount(&mounted.point) && game_reads("CARRDOOM"));
++    snprintf(doomed.data, sizeof(doomed.data), "CARRDOOM");
++    at(path, sizeof(path), "CARRDOOM");
++    lock_save("CARRDOOM", 1);
++    CHECK(!game_reads("CARRDOOM"));
++    lock_save("CARRDOOM", 0);
++    CHECK(!save_delete(&damaged) && !access(path, 0) && !game_reads("CARRDOOM"));
++    CHECK(mount_save("CARRDOOM", 2, &mounted) == ERR_INTERNAL);
++    CHECK(!save_delete(&damaged) && !access(path, 0));
++    restart();
++    CHECK(!save_delete(&damaged) && access(path, 0));
++
++    /* The picture of a save can't be written: the game would leave the save open after an error and could not save to it
++     * again until the next start. And a save without its second folder, copied by hand, gets one. */
++    restart();
++    char picture[940];
++    Icon icon = {0};
++    icon.buffer = "picture"; icon.data_size = 7;
++    at(picture, sizeof(picture), "SETT01.sce_sys/icon0.png");
++    CHECK(mount_save("SETT01", 2, &mounted) == 0 && !save_icon(&mounted.point, &icon));
++#ifdef _WIN32
++    HANDLE viewer = CreateFileA(picture, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
++    CHECK(viewer != INVALID_HANDLE_VALUE && !save_icon(&mounted.point, &icon));
++    CloseHandle(viewer);
++#endif
++    CHECK(!save_umount(&mounted.point) && save_icon(&mounted.point, &icon) == ERR_NOT_MOUNTED);
++    char second[940], aside[940];
++    at(second, sizeof(second), "SETT01.sce_sys"); at(aside, sizeof(aside), "aside");
++    CHECK(!rename(second, aside) && mount_save("SETT01", MODE_RDONLY, &mounted) == 0 && !save_umount(&mounted.point) && access(second, 0));
++    CHECK(mount_save("SETT01", 2, &mounted) == 0 && !save_icon(&mounted.point, &icon) && !access(picture, 0) && !save_umount(&mounted.point));
++    CHECK(!remove(picture) && !rmdir(second) && !rename(aside, second));
++
+     /* Fine at first, not read later: a loaded career stays open, settings and ballplayers close. */
+-    const struct { const char *name; int open; } later[] = {{"CARR01", 1}, {"FRAN01", 1}, {"MTO01", 1}, {"SETT02", 0}, {"CBP01", 0}, {"AUDIO01", 0},
++    const struct { const char *name; int open; } later[] = {{"CARR01", 0}, {"FRAN01", 0}, {"MTO01", 0}, {"PLYF01", 0}, {"SETT02", 0}, {"CBP01", 0}, {"AUDIO01", 0},
+                                                               {"CTEAM01", 0}, {"MYCARR1", 0}};
+     for (size_t i = 0; i < sizeof(later) / sizeof(*later); ++i) {
+         char inside[64], other[940];
+@@ -251,6 +299,9 @@ int main(int argc, char **argv) {
+     CHECK(mount_save("SETT012", 2, &mounted) == ERR_INTERNAL && game_reads("SETT01"));
+     DirName closed = {"SETT012"};
+     CHECK(save_delete(&(Delete){.user = 1, .title = &(TitleId){.data = "CUSA35521", .pad = {0}}, .dir = &closed}) == 0);
++    CHECK(mount_save("SETT012", 2, &mounted) == ERR_INTERNAL && !access(other, 0)); /* closed, so it was not deleted */
++    restart();
++    CHECK(save_delete(&(Delete){.user = 1, .title = &(TitleId){.data = "CUSA35521", .pad = {0}}, .dir = &closed}) == 0);
+     CHECK(mount_save("SETT012", MODE_CREATE2, &mounted) == 0 && mounted.status == 1 && !save_umount(&mounted.point));
+     CHECK(mount_save("SETT012", 2, &mounted) == 0 && !save_umount(&mounted.point));
+ #endif
+-- 
+2.50.1.windows.1
+

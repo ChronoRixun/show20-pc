@@ -1,0 +1,925 @@
+From fa343616dc5abd73a2ac429d411e0cb808c5f898 Mon Sep 17 00:00:00 2001
+From: ChronoRixun <174843372+ChronoRixun@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 04:45:24 -0600
+Subject: [PATCH] Saves: the chooser for loading, and for the save that is
+ replaced when all places are taken
+
+---
+ gpu/CMakeLists.txt           |  16 +++
+ gpu/bbgpu.h                  |  13 ++
+ gpu/shim/bbport_overlay.cpp  | 208 +++++++++++++++++++++++++++-
+ src/runtime.h                |  17 ++-
+ src/runtime_pad.c            |  13 ++
+ src/runtime_savedata.c       |  44 +++---
+ src/runtime_services.c       | 128 +++++++++++++++---
+ tests/test_save_unreadable.c |   6 +-
+ tests/test_saved_load.c      | 254 +++++++++++++++++++++++++++++++++++
+ 9 files changed, 643 insertions(+), 56 deletions(-)
+ create mode 100644 tests/test_saved_load.c
+
+diff --git a/gpu/CMakeLists.txt b/gpu/CMakeLists.txt
+index 6db54a9..c8464cd 100644
+--- a/gpu/CMakeLists.txt
++++ b/gpu/CMakeLists.txt
+@@ -452,3 +452,19 @@ target_link_libraries(fsr4-bench PRIVATE ffx-vulkan::fsr4-v07-vulkan ffx-vulkan:
+ add_executable(light-constants-test EXCLUDE_FROM_ALL ../tests/test_light_constants.cpp)
+ target_include_directories(light-constants-test PRIVATE shim shadps4)
+ target_compile_options(light-constants-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
++
++# The save dialog's list: loading, and saving without a free slot. Uses real save folders, a new one for every run.
++if (WIN32)
++    add_executable(saved-load-test EXCLUDE_FROM_ALL ../tests/test_saved_load.c ../src/runtime_services.c ../src/runtime_savedata.c)
++    set_target_properties(saved-load-test PROPERTIES C_STANDARD 11 C_EXTENSIONS OFF)
++    target_compile_options(saved-load-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
++    target_include_directories(saved-load-test PRIVATE .. ../src)
++    target_link_libraries(saved-load-test PRIVATE ws2_32 -pthread)
++    enable_testing()
++    add_test(NAME saved-load-test-folder COMMAND ${CMAKE_COMMAND} -E rm -rf ${CMAKE_CURRENT_BINARY_DIR}/saved-load-test-data)
++    add_test(NAME saved-load-test-parents COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/saved-load-test-data/savedata/1/CUSA35521)
++    add_test(NAME saved-load-test COMMAND saved-load-test ${CMAKE_CURRENT_BINARY_DIR}/saved-load-test-data)
++    set_tests_properties(saved-load-test-folder PROPERTIES FIXTURES_SETUP saved-load-test-folder)
++    set_tests_properties(saved-load-test-parents PROPERTIES FIXTURES_REQUIRED saved-load-test-folder FIXTURES_SETUP saved-load-test-data)
++    set_tests_properties(saved-load-test PROPERTIES FIXTURES_REQUIRED saved-load-test-data)
++endif()
+diff --git a/gpu/bbgpu.h b/gpu/bbgpu.h
+index efe857c..6da3e34 100644
+--- a/gpu/bbgpu.h
++++ b/gpu/bbgpu.h
+@@ -30,6 +30,19 @@ void bbgpu_dump_guest_writes(void *ucontext);
+  * no window exists; poll returns 0 typing, 1 confirmed, 2 cancelled (UTF-8 text). */
+ int bbgpu_text_input_begin(const char *initial_utf8, const char *prompt_utf8);
+ int bbgpu_text_input_poll(char *out_utf8, uint64_t size);
++typedef struct {
++    const char *title;
++    int64_t modified;
++} BbGpuSaveRow;
++enum {
++    BBGPU_SAVE_UP = 1, BBGPU_SAVE_DOWN = 2, BBGPU_SAVE_CONFIRM = 4, BBGPU_SAVE_CANCEL = 8,
++    BBGPU_SAVE_PENDING = -2, BBGPU_SAVE_CANCELLED = -1
++};
++/* Chooser for loading, or for the save that is replaced when all places are taken. Begin copies the rows. Poll returns
++ * pending, cancelled or a row index. */
++int bbgpu_save_list_begin(const BbGpuSaveRow *rows, uint32_t count, uint32_t selected, int replace);
++int bbgpu_save_list_poll(uint32_t pressed);
++void bbgpu_save_list_end(void);
+ /* 1 while the in-game settings menu is open: the game's pad input is held neutral. */
+ int bbgpu_overlay_captures_input(void);
+ /* Button prompts (button_prompts.cpp), the device used last: 0 keyboard or mouse (pictures of the
+diff --git a/gpu/shim/bbport_overlay.cpp b/gpu/shim/bbport_overlay.cpp
+index a029c01..71b1a1b 100644
+--- a/gpu/shim/bbport_overlay.cpp
++++ b/gpu/shim/bbport_overlay.cpp
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ #include "bbport_overlay.h"
++#include "../bbgpu.h"
+ 
+ #include <algorithm>
+ #include <atomic>
+@@ -64,6 +65,78 @@ bool dirty = false; // settings changed while open: saved on close
+ // The game's text dialog (SetTextEntry), guarded by imgui_mutex.
+ bool text_entry_active = false;
+ std::string text_entry_prompt, text_entry_text;
++
++struct SaveRow {
++    std::string title, date;
++};
++std::atomic<bool> save_list_active{false};
++bool save_replaces = false; // no free slot: the chosen save is replaced, after a second question
++bool save_asks_again = false;
++std::chrono::steady_clock::time_point save_asked{};
++std::vector<SaveRow> save_rows;
++int save_cursor, save_result;
++bool save_scroll_to_cursor;
++
++void SaveListInput(uint32_t pressed) {
++    if (save_result != BBGPU_SAVE_PENDING) {
++        return;
++    }
++    if (save_asks_again) {
++        // One press can arrive twice, from the window and from the game's controller.
++        if (std::chrono::steady_clock::now() - save_asked < std::chrono::milliseconds(500)) {
++            return;
++        }
++        if (pressed & BBGPU_SAVE_CANCEL) {
++            save_asks_again = false;
++            save_scroll_to_cursor = true;
++            save_asked = std::chrono::steady_clock::now();
++        } else if (pressed & BBGPU_SAVE_CONFIRM) {
++            save_result = save_cursor;
++        }
++        return;
++    }
++    if (save_replaces && std::chrono::steady_clock::now() - save_asked < std::chrono::milliseconds(500)) {
++        return; // the press that went back must not cancel as well
++    }
++    if (pressed & BBGPU_SAVE_CANCEL) {
++        save_result = BBGPU_SAVE_CANCELLED;
++        return;
++    }
++    const int move = bool(pressed & BBGPU_SAVE_DOWN) - bool(pressed & BBGPU_SAVE_UP);
++    const int next = std::clamp(save_cursor + move, 0, static_cast<int>(save_rows.size()) - 1);
++    save_scroll_to_cursor |= next != save_cursor;
++    save_cursor = next;
++    if (pressed & BBGPU_SAVE_CONFIRM) {
++        if (save_replaces) {
++            save_asks_again = true;
++            save_asked = std::chrono::steady_clock::now();
++        } else {
++            save_result = save_cursor;
++        }
++    }
++}
++
++uint32_t SaveListKey(SDL_Keycode key) {
++    switch (key) {
++    case SDLK_UP: return BBGPU_SAVE_UP;
++    case SDLK_DOWN: return BBGPU_SAVE_DOWN;
++    case SDLK_RETURN:
++    case SDLK_KP_ENTER:
++    case SDLK_SPACE: return BBGPU_SAVE_CONFIRM;
++    case SDLK_ESCAPE: return BBGPU_SAVE_CANCEL;
++    default: return 0;
++    }
++}
++
++uint32_t SaveListButton(u8 button) {
++    switch (button) {
++    case SDL_GAMEPAD_BUTTON_DPAD_UP: return BBGPU_SAVE_UP;
++    case SDL_GAMEPAD_BUTTON_DPAD_DOWN: return BBGPU_SAVE_DOWN;
++    case SDL_GAMEPAD_BUTTON_SOUTH: return BBGPU_SAVE_CONFIRM;
++    case SDL_GAMEPAD_BUTTON_EAST: return BBGPU_SAVE_CANCEL;
++    default: return 0;
++    }
++}
+ float base_scale = 1.0f;
+ 
+ // Present rate for the FPS counter.
+@@ -593,6 +666,75 @@ void TextEntryBox() {
+     ImGui::End();
+ }
+ 
++void SaveListBox() {
++    const ImGuiViewport* viewport = ImGui::GetMainViewport();
++    const float width = std::min(viewport->WorkSize.x * 0.86f, 610.0f * base_scale);
++    ImGui::SetNextWindowPos(viewport->GetWorkCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
++    ImGui::SetNextWindowSize(ImVec2(width, 0.0f));
++    ImGui::SetNextWindowBgAlpha(0.96f);
++    ImGui::Begin("##saved_data", nullptr, ImGuiWindowFlags_NoDecoration |
++        ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoNav);
++    if (save_asks_again) {
++        ImGui::TextUnformatted("Replace this save? It will be gone for good.");
++        ImGui::Separator();
++        ImGui::TextUnformatted(save_rows[save_cursor].title.c_str());
++        ImGui::TextDisabled("%s", save_rows[save_cursor].date.c_str());
++        ImGui::Separator();
++        if (ImGui::Button("Replace")) {
++            SaveListInput(BBGPU_SAVE_CONFIRM);
++        }
++        ImGui::SameLine();
++        if (ImGui::Button("Back")) {
++            SaveListInput(BBGPU_SAVE_CANCEL);
++        }
++        ImGui::TextDisabled("Enter / A to replace.  Esc / B to go back to the list.");
++        ImGui::End();
++        return;
++    }
++    if (save_replaces) {
++        ImGui::TextUnformatted("No free save slot. Which save should be replaced?");
++        ImGui::TextUnformatted("Cancel, and nothing is saved.");
++    } else {
++        ImGui::TextUnformatted("Load saved data");
++    }
++    ImGui::Separator();
++    const float line = ImGui::GetTextLineHeight();
++    const float padding = ImGui::GetStyle().FramePadding.y;
++    const float row_height = 2.0f * (line + padding);
++    const float rows_height = (row_height + ImGui::GetStyle().ItemSpacing.y) * save_rows.size();
++    ImGui::BeginChild("##files", ImVec2(0.0f, std::min(rows_height, viewport->WorkSize.y * 0.56f)));
++    for (int i = 0; i < static_cast<int>(save_rows.size()); ++i) {
++        ImGui::PushID(i);
++        if (ImGui::Selectable("##file", i == save_cursor, 0, ImVec2(0.0f, row_height))) {
++            save_cursor = i;
++        }
++        if (save_scroll_to_cursor && i == save_cursor) {
++            ImGui::SetScrollHereY();
++            save_scroll_to_cursor = false;
++        }
++        const ImVec2 row = ImGui::GetItemRectMin();
++        const float x = row.x + ImGui::GetStyle().FramePadding.x;
++        ImDrawList* draw = ImGui::GetWindowDrawList();
++        draw->AddText(ImVec2(x, row.y + padding), ImGui::GetColorU32(ImGuiCol_Text),
++                      save_rows[i].title.c_str());
++        draw->AddText(ImVec2(x, row.y + padding + line), ImGui::GetColorU32(ImGuiCol_TextDisabled),
++                      save_rows[i].date.c_str());
++        ImGui::PopID();
++    }
++    ImGui::EndChild();
++    ImGui::Separator();
++    if (ImGui::Button(save_replaces ? "Replace" : "Load")) {
++        SaveListInput(BBGPU_SAVE_CONFIRM);
++    }
++    ImGui::SameLine();
++    if (ImGui::Button("Cancel")) {
++        SaveListInput(BBGPU_SAVE_CANCEL);
++    }
++    ImGui::TextDisabled(save_replaces ? "Move with arrows or D-pad.  Enter / A to replace.  Esc / B to cancel."
++                                      : "Move with arrows or D-pad.  Enter / A to load.  Esc / B to cancel.");
++    ImGui::End();
++}
++
+ void FpsCounter() {
+     const ImGuiViewport* viewport = ImGui::GetMainViewport();
+     const float pad = 12.0f * base_scale;
+@@ -895,11 +1037,18 @@ bool HandleEvent(const SDL_Event& event) {
+     }
+     ImGuiIO& io = ImGui::GetIO();
+     // The menu or the quit prompt takes the input (ImGui gets it, the game does not).
+-    const bool is_open = menu_open || quit_prompt;
++    const bool is_open = menu_open || quit_prompt || save_list_active;
+     switch (event.type) {
+     case SDL_EVENT_KEY_DOWN:
+     case SDL_EVENT_KEY_UP: {
+         const bool down = event.type == SDL_EVENT_KEY_DOWN;
++        if (save_list_active) {
++            const uint32_t action = SaveListKey(event.key.key);
++            if (down && (!event.key.repeat || (action & (BBGPU_SAVE_UP | BBGPU_SAVE_DOWN)))) {
++                SaveListInput(action);
++            }
++            return true;
++        }
+         if (down && !event.key.repeat && event.key.key == SDLK_INSERT) {
+             SetQuitPrompt(false);
+             SetOpen(!menu_open);
+@@ -932,6 +1081,12 @@ bool HandleEvent(const SDL_Event& event) {
+     case SDL_EVENT_GAMEPAD_BUTTON_UP: {
+         const bool down = event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN;
+         const u8 button = event.gbutton.button;
++        if (save_list_active) {
++            if (down) {
++                SaveListInput(SaveListButton(button));
++            }
++            return true;
++        }
+         if (button == SDL_GAMEPAD_BUTTON_LEFT_STICK) {
+             l3_down = down;
+         } else if (button == SDL_GAMEPAD_BUTTON_RIGHT_STICK) {
+@@ -992,9 +1147,53 @@ bool HandleEvent(const SDL_Event& event) {
+     }
+ }
+ 
++extern "C" int bbgpu_save_list_begin(const BbGpuSaveRow* rows, uint32_t count, uint32_t selected,
++                                     int replace) {
++    std::scoped_lock lock{imgui_mutex};
++    if (!initialized || save_list_active) {
++        return 0;
++    }
++    save_rows.clear();
++    save_rows.reserve(count);
++    for (uint32_t i = 0; i < count; ++i) {
++        char date[32] = {};
++        const int64_t modified = rows[i].modified;
++        SDL_DateTime local{};
++        if (modified > 0 && modified <= SDL_MAX_TIME / SDL_NS_PER_SECOND &&
++            SDL_TimeToDateTime(SDL_SECONDS_TO_NS(modified), &local, true)) {
++            std::snprintf(date, sizeof(date), "%04d-%02d-%02d %02d:%02d:%02d",
++                          local.year, local.month, local.day, local.hour, local.minute, local.second);
++        }
++        save_rows.push_back({rows[i].title, date});
++    }
++    save_cursor = static_cast<int>(selected);
++    save_scroll_to_cursor = true;
++    save_replaces = replace != 0;
++    save_asks_again = false;
++    save_asked = std::chrono::steady_clock::now(); // the press that confirmed the name comes first
++    save_result = BBGPU_SAVE_PENDING;
++    save_list_active = true;
++    return 1;
++}
++
++extern "C" int bbgpu_save_list_poll(uint32_t pressed) {
++    std::scoped_lock lock{imgui_mutex};
++    if (!save_list_active) {
++        return BBGPU_SAVE_CANCELLED;
++    }
++    SaveListInput(pressed);
++    return save_result;
++}
++
++extern "C" void bbgpu_save_list_end(void) {
++    std::scoped_lock lock{imgui_mutex};
++    save_list_active = false;
++    save_rows.clear();
++}
++
+ bool Visible() {
+     return initialized &&
+-           (menu_open || quit_prompt || text_entry_active || BbSettings::Get().show_fps ||
++           (menu_open || quit_prompt || text_entry_active || save_list_active || BbSettings::Get().show_fps ||
+             toast_busy);
+ }
+ 
+@@ -1007,7 +1206,7 @@ void NotifyTrophy(int grade, std::string game, std::string name, std::vector<uns
+ }
+ 
+ bool CapturesInput() {
+-    return menu_open || quit_prompt || text_entry_active;
++    return menu_open || quit_prompt || text_entry_active || save_list_active;
+ }
+ 
+ void SetTextEntry(bool active, const std::string& prompt, const std::string& text) {
+@@ -1095,6 +1294,9 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent) {
+     if (quit_prompt && !menu_open) {
+         QuitPrompt();
+     }
++    if (save_list_active) {
++        SaveListBox();
++    }
+     TrophyToast();
+     ImGui::Render();
+ 
+diff --git a/src/runtime.h b/src/runtime.h
+index e907f16..9498e3e 100644
+--- a/src/runtime.h
++++ b/src/runtime.h
+@@ -121,8 +121,21 @@ void runtime_savedata_report(void);
+ void runtime_change_begin(void);
+ void runtime_change_end(void);
+ int runtime_finish_writing(unsigned timeout_ms,void (*meanwhile)(void));
+-int runtime_savedata_pick(int32_t user, const char *title, const char (*names)[32], uint32_t count,
+-                          int which, const char *focus, char out[32], void *param_out);
++uint32_t runtime_pad_savedata_buttons(void);
++typedef struct {
++    char title[128], subtitle[128], detail[1024];
++    uint32_t user_param;
++    int32_t pad;
++    int64_t mtime;
++    uint8_t reserved[32];
++} RuntimeSaveDataParam;
++typedef struct {
++    char dir[32];
++    RuntimeSaveDataParam param;
++} RuntimeSaveDataEntry;
++/* Existing directories in the guest's list order. The caller owns the returned array. */
++RuntimeSaveDataEntry *runtime_savedata_list(int32_t user, const char *title, const char (*names)[32],
++                                           uint32_t count, uint32_t *found);
+ void runtime_thread_attach_host(const char *name);
+ uintptr_t runtime_fiber_resolve(const char *name);
+ void runtime_fiber_report(void);
+diff --git a/src/runtime_pad.c b/src/runtime_pad.c
+index 45fbb5f..2a37f33 100644
+--- a/src/runtime_pad.c
++++ b/src/runtime_pad.c
+@@ -1097,6 +1097,19 @@ static void replay_sample(PadData *d) {
+ /* After the menu or the text dialog closes, buttons still held (the Cross that accepted a
+  * name) stay hidden until released: the game would take them as a new press. */
+ static int hold_after_capture;
++uint32_t runtime_pad_savedata_buttons(void) {
++    pthread_mutex_lock(&lock);
++    read_inject();
++    uint32_t buttons=0;
++    if (injected.buttons & BTN_UP) buttons|=BBGPU_SAVE_UP;
++    if (injected.buttons & BTN_DOWN) buttons|=BBGPU_SAVE_DOWN;
++    if (injected.buttons & BTN_CROSS) buttons|=BBGPU_SAVE_CONFIRM;
++    if (injected.buttons & BTN_CIRCLE) buttons|=BBGPU_SAVE_CANCEL;
++    hold_after_capture=1;
++    pthread_mutex_unlock(&lock);
++    return buttons;
++}
++
+ static void sample(PadData *d) {
+     sample_host(d);
+     if (bbgpu_overlay_captures_input()) { hold_after_capture=1; return; }
+diff --git a/src/runtime_savedata.c b/src/runtime_savedata.c
+index 41418cf..e498113 100644
+--- a/src/runtime_savedata.c
++++ b/src/runtime_savedata.c
+@@ -40,12 +40,7 @@
+ typedef struct { char data[10]; char pad[6]; } TitleId;
+ typedef struct { char data[32]; } DirName;
+ typedef struct { char data[16]; } MountPoint;
+-typedef struct {
+-    char title[128], subtitle[128], detail[1024];
+-    uint32_t user_param; int32_t pad;
+-    int64_t mtime;
+-    uint8_t reserved[32];
+-} Param;
++typedef RuntimeSaveDataParam Param;
+ typedef struct { int32_t user; int32_t pad; const TitleId *title; const DirName *dir; const void *fingerprint;
+                  uint64_t blocks; uint32_t mode; uint8_t reserved[32]; } Mount1;
+ typedef struct { int32_t user; int32_t pad; const DirName *dir; uint64_t blocks; uint32_t mode;
+@@ -465,34 +460,29 @@ static ABI int32_t save_delete(const Delete *d) {
+     runtime_change_end();
+     return error;
+ }
+-/* An existing slot of a save list (slots that do not exist are not listed, as on the console):
+- * which = 0 first, 1 last, 2 latest written, 3 oldest, 4 the one named focus.
+- * Returns 1 with the slot in out (and its parameters), or -1 when there is none. */
+-int runtime_savedata_pick(int32_t user, const char *title, const char (*names)[32], uint32_t count,
+-                          int which, const char *focus, char out[32], void *param_out) {
++RuntimeSaveDataEntry *runtime_savedata_list(int32_t user, const char *title, const char (*names)[32],
++                                           uint32_t count, uint32_t *found) {
++    *found=0;
++    if (!names || !count) return NULL;
++    RuntimeSaveDataEntry *entries=calloc(count,sizeof(*entries));
++    if (!entries) return NULL;
+     char base[600];
+     root(user,title,base,sizeof(base));
+-    int best=-1;
+-    Param p, best_param;
+-    memset(&best_param,0,sizeof(best_param));
+-    for (uint32_t i=0;names && i<count;++i) {
+-        char name[33]; memcpy(name,names[i],32); name[32]=0;
+-        if (!valid_name(name,sizeof(name))) continue;
++    for (uint32_t i=0;i<count;++i) {
++        const char *name=names[i];
++        if (!valid_name(name,sizeof(names[i]))) continue;
+         char host[640], meta[680];
+         snprintf(host,sizeof(host),"%s/%s",base,name);
+-        snprintf(meta,sizeof(meta),"%s/%s.sce_sys",base,name);
+         struct stat st;
+-        int presence=host_presence(host); /* one that can't be read takes part */
++        int presence=host_presence(host); /* one that can't be read stays in the list */
+         if (!presence || (presence>0 && !stat(host,&st) && !S_ISDIR(st.st_mode))) continue;
+-        read_param(meta,&p);
+-        int better = which==0 ? best<0 : which==1 ? 1 : which==2 ? best<0 || p.mtime>best_param.mtime
+-                   : which==3 ? best<0 || p.mtime<best_param.mtime : focus && !strncmp(focus,name,32);
+-        if (better) { best=(int)i; best_param=p; }
++        snprintf(meta,sizeof(meta),"%s/%s.sce_sys",base,name);
++        RuntimeSaveDataEntry *entry=&entries[(*found)++];
++        memcpy(entry->dir,name,sizeof(entry->dir));
++        read_param(meta,&entry->param);
++        entry->param.title[sizeof(entry->param.title)-1]=0;
+     }
+-    if (best<0) return -1;
+-    memcpy(out,names[best],32);
+-    if (param_out) memcpy(param_out,&best_param,sizeof(best_param));
+-    return 1;
++    return entries;
+ }
+ /* SQL-LIKE pattern: % any run, _ one character. */
+ static int like(const char *s, const char *p) {
+diff --git a/src/runtime_services.c b/src/runtime_services.c
+index aa5e367..34f2f65 100644
+--- a/src/runtime_services.c
++++ b/src/runtime_services.c
+@@ -250,19 +250,74 @@ static ABI int32_t commerce_result(void *result) {
+     return 0;
+ }
+ static ABI int32_t profile_open_a(const void *p) { (void)p; return dialog_open(3); }
+-/* SaveDataDialog. Dialogs that only wait (progress bar, a message without buttons, the
+- * "progress" system message) stay running until the game closes them, as on the console;
+- * the others are answered OK/Yes when the game next asks for the status.
++/* SaveDataDialog. Progress stays running until closed. Loads with multiple existing
++ * files, and saves without a free slot, go through the window's chooser; other dialogs use their existing defaults.
+  * OrbisSaveDataDialogParam: BaseParam(48), size, mode, dispType, pad, animParam, items,
+  * userMsgParam, sysMsgParam, errorCodeParam, progressBarParam, userData, optionParam. */
+ enum { SAVE_LIST=1, SAVE_USER_MSG=2, SAVE_SYSTEM_MSG=3, SAVE_ERROR_CODE=4, SAVE_PROGRESS_BAR=5 };
+-#define SAVE_PARAM_SIZE 1328 /* OrbisSaveDataParam */
+-static struct { uint32_t mode; int waits, pick; void *user_data; char dir[32]; unsigned char param[SAVE_PARAM_SIZE]; } save_dialog;
+-/* List mode: SaveDialogItems {userId, pad, titleId*, dirName*, dirNameNum, pad, newItem*,
+- * focusPos, pad, focusPosDirName*, ...}; dispType 1 save, 2 load, 3 delete. The entry the
+- * dialog focuses is taken, as when the player confirms at once: focusPos 0 list head (the new
+- * save entry comes first), 1 list tail, 2 first slot, 3 last slot, 4 latest, 5 oldest, 6 named.
+- * pick: 1 existing slot, 0 the new save entry (empty name: the game names it), -1 cancelled. */
++static struct {
++    uint32_t mode;
++    int waits, pick;
++    void *user_data;
++    char dir[32];
++    RuntimeSaveDataParam param;
++    RuntimeSaveDataEntry *entries;
++    uint32_t count, buttons;
++} save_dialog;
++
++static void close_load_list(void) {
++    if (!save_dialog.entries) return;
++    bbgpu_save_list_end();
++    free(save_dialog.entries);
++    save_dialog.entries=NULL;
++    save_dialog.count=0;
++}
++
++/* The guest's focus determines the initial cursor, independently of confirmation. */
++static int save_list_focus(const RuntimeSaveDataEntry *entries, uint32_t count, uint32_t position,
++                           const char *name) {
++    if (!count) return -1;
++    if (position==0 || position==2) return 0;
++    if (position==1 || position==3) return (int)count-1;
++    if (position==6) {
++        for (uint32_t i=0;i<count;++i)
++            if (name && !strncmp(name,entries[i].dir,sizeof(entries[i].dir))) return (int)i;
++        return -1;
++    }
++    uint32_t selected=0;
++    for (uint32_t i=1;i<count;++i) {
++        int64_t candidate=entries[i].param.mtime, previous=entries[selected].param.mtime;
++        if (position==5 ? candidate<previous : candidate>previous) selected=i;
++    }
++    return (int)selected;
++}
++
++static void save_list_choose(const RuntimeSaveDataEntry *entry) {
++    save_dialog.pick=1;
++    memcpy(save_dialog.dir,entry->dir,sizeof(save_dialog.dir));
++    save_dialog.param=entry->param;
++}
++
++static int open_load_list(RuntimeSaveDataEntry *entries, uint32_t count, uint32_t selected, int replace) {
++    BbGpuSaveRow *rows=calloc(count,sizeof(*rows));
++    if (!rows) return 0;
++    for (uint32_t i=0;i<count;++i) {
++        rows[i].title=entries[i].param.title[0] ? entries[i].param.title : entries[i].dir;
++        rows[i].modified=entries[i].param.mtime;
++    }
++    save_dialog.buttons=runtime_pad_savedata_buttons();
++    int opened=bbgpu_save_list_begin(rows,count,selected,replace);
++    free(rows);
++    if (opened) {
++        save_dialog.entries=entries;
++        save_dialog.count=count;
++    }
++    return opened;
++}
++
++/* SaveDialogItems {userId, pad, titleId*, dirName*, dirNameNum, pad, newItem*,
++ * focusPos, pad, focusPosDirName*, ...}; dispType 1 save, 2 load, 3 delete.
++ * pick: 1 existing slot, 0 new save data, -1 cancelled. */
+ static void save_list(const unsigned char *param) {
+     uint32_t type; const unsigned char *items;
+     memcpy(&type,param+56,4); memcpy(&items,param+72,8);
+@@ -275,17 +330,36 @@ static void save_list(const unsigned char *param) {
+     memcpy(&count,items+24,4); memcpy(&new_item,items+32,8); memcpy(&focus_pos,items+40,4);
+     memcpy(&focus,items+48,8);
+     int offer_new=type==1 && new_item;
+-    static const int which[]={0,1,0,1,2,3,4};
+-    if (focus_pos==0 && offer_new) save_dialog.pick=0;
+-    else save_dialog.pick=runtime_savedata_pick(user,title,names,count,focus_pos<7 ? which[focus_pos] : 2,
+-                                                focus,save_dialog.dir,save_dialog.param);
+-    if (save_dialog.pick<0 && offer_new) save_dialog.pick=0;
++    if (focus_pos==0 && offer_new) {
++        save_dialog.pick=0;
++    } else {
++        uint32_t found;
++        RuntimeSaveDataEntry *entries=runtime_savedata_list(user,title,names,count,&found);
++        int selected=save_list_focus(entries,found,focus_pos,focus);
++        /* Saving without a new save on offer: all places are taken. The player chooses which one goes, not we. */
++        if (found>1 && (type==2 || (type==1 && !offer_new))) {
++            if (open_load_list(entries,found,selected<0 ? 0 : (uint32_t)selected,type==1)) {
++                printf("Runtime: SaveDataDialog list (%s, %u slots, focus %u): awaiting selection\n",
++                       type==1 ? "save, no free slot" : "load",found,focus_pos);
++                return;
++            }
++            puts("Runtime: SaveDataDialog chooser unavailable; cancelled");
++        } else if (selected>=0) {
++            save_list_choose(&entries[selected]);
++        } else if (offer_new) {
++            save_dialog.pick=0;
++        }
++        free(entries);
++    }
+     printf("Runtime: SaveDataDialog list (%s, %u slots, focus %u): %s%.32s\n",type==1 ? "save" : "load",count,focus_pos,
+            save_dialog.pick<0 ? "nothing to choose, cancelled" : save_dialog.pick ? "chose " : "new save data",
+            save_dialog.pick>0 ? save_dialog.dir : "");
+ }
+ static ABI int32_t save_init(void) { return dialog_init(2); }
+-static ABI int32_t save_term(void) { return dialog_term(2); }
++static ABI int32_t save_term(void) {
++    close_load_list();
++    return dialog_term(2);
++}
+ static ABI int32_t save_open(const unsigned char *param) {
+     if (!dialogs[2].initialized) return DIALOG_NOT_INITIALIZED;
+     if (!param) return (int32_t)0x80B80006; /* ARG_NULL */
+@@ -296,6 +370,7 @@ static ABI int32_t save_open(const unsigned char *param) {
+     memcpy(&user_msg,param+80,8); memcpy(&sys_msg,param+88,8); memcpy(&user_data,param+112,8);
+     if (mode==SAVE_USER_MSG && user_msg) memcpy(&buttons,user_msg,4);   /* OK, YESNO, NONE, OKCANCEL */
+     if (mode==SAVE_SYSTEM_MSG && sys_msg) memcpy(&kind,sys_msg,4);      /* NODATA, CONFIRM, OVERWRITE, ... PROGRESS=5 */
++    close_load_list();
+     save_dialog.mode=mode; save_dialog.user_data=user_data;
+     save_dialog.waits=mode==SAVE_PROGRESS_BAR || (mode==SAVE_USER_MSG && buttons==2) || (mode==SAVE_SYSTEM_MSG && kind==5);
+     if (mode==SAVE_LIST) save_list(param);
+@@ -305,12 +380,22 @@ static ABI int32_t save_open(const unsigned char *param) {
+     return 0;
+ }
+ static ABI int32_t save_status(void) {
+-    if (dialogs[2].status==2 && !save_dialog.waits) dialogs[2].status=3;
+-    return dialogs[2].status;
++    if (dialogs[2].status!=2 || save_dialog.waits) return dialogs[2].status;
++    if (save_dialog.entries) {
++        uint32_t buttons=runtime_pad_savedata_buttons();
++        int selected=bbgpu_save_list_poll(buttons & ~save_dialog.buttons);
++        save_dialog.buttons=buttons;
++        if (selected==BBGPU_SAVE_PENDING) return 2;
++        if (selected>=0 && (uint32_t)selected<save_dialog.count) {
++            save_list_choose(&save_dialog.entries[selected]);
++            printf("Runtime: SaveDataDialog confirmed row %d: %.32s\n",selected+1,save_dialog.dir);
++        }
++        close_load_list();
++    }
++    return dialogs[2].status=3;
+ }
+ static ABI int32_t profile_result(void *result) { if (result) memset(result,0,4); return 0; }
+-/* Result {mode, result, buttonId, pad, dirName*, param*, userData*}: OK / Yes. The output
+- * pointers the game passes in (dirName, param) are left alone. */
++/* Result {mode, result, buttonId, pad, dirName*, param*, userData*}. */
+ static ABI int32_t save_result(unsigned char *result) {
+     if (!result) return (int32_t)0x80B80006; /* ARG_NULL */
+     if (dialogs[2].status!=3) return (int32_t)0x80B80005; /* NOT_FINISHED */
+@@ -322,7 +407,7 @@ static ABI int32_t save_result(unsigned char *result) {
+         char *dir; unsigned char *out_param;
+         memcpy(&dir,result+16,8); memcpy(&out_param,result+24,8);
+         if (dir) memcpy(dir,save_dialog.dir,32);
+-        if (out_param && save_dialog.pick>0) memcpy(out_param,save_dialog.param,SAVE_PARAM_SIZE);
++        if (out_param && save_dialog.pick>0) memcpy(out_param,&save_dialog.param,sizeof(save_dialog.param));
+     }
+     return 0;
+ }
+@@ -330,6 +415,7 @@ static ABI int32_t save_ready(void) { return 1; }
+ static ABI int32_t save_progress(int32_t target,uint32_t rate) { (void)target; (void)rate; return 0; }
+ static ABI int32_t save_close(const void *param) {
+     (void)param;
++    close_load_list();
+     if (dialogs[2].status==2) dialogs[2].status=3;
+     return 0;
+ }
+diff --git a/tests/test_save_unreadable.c b/tests/test_save_unreadable.c
+index e2cf364..086fe23 100644
+--- a/tests/test_save_unreadable.c
++++ b/tests/test_save_unreadable.c
+@@ -100,9 +100,9 @@ int main(int argc, char **argv) {
+         if (!error) save_umount(&mounted.point);
+     }
+     const char names[][32] = {"SETT01", "MISSING"};
+-    char picked[32] = "";
+-    CHECK(runtime_savedata_pick(1, "CUSA35521", names, 2, 0, NULL, picked, NULL) == 1);
+-    CHECK(!strcmp(picked, "SETT01")); /* the dialog still finds it */
++    uint32_t found = 0;
++    free(runtime_savedata_list(1, "CUSA35521", names, 2, &found));
++    CHECK(found == 1); /* it stays in the dialog's list */
+     lock_save("SETT01", 0);
+     CHECK(title_is("SETT01", "Good"));
+     CHECK(mount_save("SETT01", MODE_CREATE2, &mounted) == ERR_INTERNAL && !game_reads("SETT01")); /* closed until the next start */
+diff --git a/tests/test_saved_load.c b/tests/test_saved_load.c
+new file mode 100644
+index 0000000..7cb9bd8
+--- /dev/null
++++ b/tests/test_saved_load.c
+@@ -0,0 +1,254 @@
++/* Exercise the guest dialog exports and real filesystem slot enumeration. */
++#define _GNU_SOURCE
++#include "runtime.h"
++#include "gpu/bbgpu.h"
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <time.h>
++
++#define CHECK(condition) do { if (!(condition)) { \
++    fprintf(stderr, "Saved load regression, line %d: %s\n", __LINE__, #condition); exit(1); \
++} } while (0)
++
++enum { RUNNING = 2, FINISHED = 3, PARAM_SIZE = 1328 };
++static const char *user_dir;
++static uint32_t held;
++static unsigned row_count;
++static int cursor, overlay_result, active, overlay_available = 1, replaces;
++static char row_titles[3][128];
++
++int bbgpu_save_list_begin(const BbGpuSaveRow *rows, uint32_t count, uint32_t selected, int replace) {
++    replaces = replace;
++    CHECK(!active && count == 3 && selected < count);
++    if (!overlay_available) return 0;
++    active = 1;
++    row_count = count;
++    cursor = (int)selected;
++    overlay_result = BBGPU_SAVE_PENDING;
++    for (unsigned i = 0; i < count; ++i)
++        snprintf(row_titles[i], sizeof(row_titles[i]), "%s", rows[i].title);
++    return 1;
++}
++int bbgpu_save_list_poll(uint32_t pressed) {
++    CHECK(active);
++    if ((pressed & BBGPU_SAVE_UP) && cursor > 0) --cursor;
++    if ((pressed & BBGPU_SAVE_DOWN) && cursor + 1 < (int)row_count) ++cursor;
++    if (pressed & BBGPU_SAVE_CONFIRM) overlay_result = cursor;
++    if (pressed & BBGPU_SAVE_CANCEL) overlay_result = BBGPU_SAVE_CANCELLED;
++    return overlay_result;
++}
++void bbgpu_save_list_end(void) { CHECK(active); active = 0; }
++uint32_t runtime_pad_savedata_buttons(void) { return held; }
++
++const char *runtime_file_user_dir(void) { return user_dir; }
++const char *runtime_symbol(const char *name) { return name; }
++uintptr_t runtime_lookup(const RuntimeExport *table, size_t count, const char *name) {
++    for (size_t i = 0; i < count; ++i)
++        if (!strcmp(table[i].name, name)) return (uintptr_t)table[i].function;
++    return 0;
++}
++
++/* These exports link into the harness but must never be called by this test. */
++uintptr_t bbgpu_resolve(const char *name) { (void)name; abort(); }
++int bbgpu_text_input_begin(const char *text, const char *prompt) { (void)text; (void)prompt; abort(); }
++void bbgpu_text_input_accept(void) { abort(); }
++int bbgpu_text_input_poll(char *text, uint64_t size) { (void)text; (void)size; abort(); }
++int runtime_pad_ime_confirm_down(void) { abort(); }
++long compat_utc_offset(time_t t) { (void)t; abort(); }
++int show23_local_requested(void) { return 0; }
++void show23_local_login_seen(void) { abort(); }
++int show20_local_requested(void) { return 0; }
++void show20_local_trace(const char *event, int64_t value, int64_t extra) { (void)event; (void)value; (void)extra; }
++void compat_sleep_ns(uint64_t ns) { (void)ns; abort(); }
++int compat_remove_tree(const char *path) { (void)path; abort(); }
++int compat_errno_from_win32(unsigned long error) { (void)error; abort(); }
++_Thread_local int runtime_ndgi_open;
++int32_t *runtime_errno(void) { abort(); }
++int runtime_file_mount(const char *guest, const char *host) { (void)guest; (void)host; abort(); }
++void runtime_file_watch_saves(RuntimeSaveWatch watch) { (void)watch; }
++void runtime_change_begin(void) { abort(); }
++void runtime_change_end(void) { abort(); }
++void runtime_file_unmount(const char *guest) { (void)guest; abort(); }
++int64_t runtime_file_close(int fd) { (void)fd; abort(); }
++int64_t runtime_file_open(const char *path, int flags, int mode) {
++    (void)path; (void)flags; (void)mode; abort();
++}
++int64_t runtime_file_read(int fd, void *buffer, uint64_t size) {
++    (void)fd; (void)buffer; (void)size; abort();
++}
++
++typedef struct {
++    int32_t user, pad;
++    const char *title;
++    const char (*names)[32];
++    uint32_t count, pad2;
++    const void *new_item;
++    uint32_t focus_pos, pad3;
++    const char *focus;
++} Items;
++typedef struct {
++    unsigned char base[48];
++    uint32_t size, mode, type, pad;
++    const void *anim;
++    const Items *items;
++    const void *messages[4];
++    void *user_data;
++} Dialog;
++typedef struct {
++    uint32_t mode, result, button, pad;
++    char *dir;
++    unsigned char *param;
++    void *user_data;
++} Result;
++
++static ABI int32_t (*init)(void), (*status)(void), (*term)(void);
++static ABI int32_t (*open_dialog)(const Dialog *);
++static ABI int32_t (*result)(Result *);
++static ABI int32_t (*close_dialog)(const void *);
++static const char slots[][32] = {"CTEAM_Z", "CTEAM_MISSING", "CTEAM_A", "CTEAM_B"};
++
++static void write_metadata(const char *slot, const char *title, const char *subtitle, const char *detail) {
++    char path[1024];
++    snprintf(path, sizeof(path), "%s/savedata/1/CUSA35521/%s.sce_sys/param.bin", user_dir, slot);
++    unsigned char param[PARAM_SIZE] = {0};
++    memcpy(param, title, strlen(title));
++    memcpy(param + 128, subtitle, strlen(subtitle));
++    memcpy(param + 256, detail, strlen(detail));
++    FILE *f = fopen(path, "wb");
++    CHECK(f && fwrite(param, sizeof(param), 1, f) == 1 && fclose(f) == 0);
++}
++
++static void make_save(const char *slot, const char *title) {
++    char path[1024];
++    snprintf(path, sizeof(path), "%s/savedata/1/CUSA35521/%s", user_dir, slot);
++    CHECK(mkdir(path, 0755) == 0);
++    snprintf(path, sizeof(path), "%s/savedata/1/CUSA35521/%s.sce_sys", user_dir, slot);
++    CHECK(mkdir(path, 0755) == 0);
++    write_metadata(slot, title, "", "");
++}
++
++/* Synthetic LE59 container with one profile, matching the layout of the show's team export. */
++static void expect_result(uint32_t outcome, const char *name, const char *title) {
++    char dir[32] = "untouched";
++    unsigned char param[PARAM_SIZE] = "untouched";
++    Result response = {.dir = dir, .param = param};
++    CHECK(status() == FINISHED);
++    CHECK(result(&response) == 0 && response.mode == 1 && response.result == outcome);
++    CHECK(!strcmp(dir, name) && !strcmp((char *)param, title));
++    CHECK(term() == 0 && !active);
++}
++
++static void start(const Items *items, uint32_t type) {
++    Dialog dialog = {.size = sizeof(dialog), .mode = 1, .type = type, .items = items};
++    CHECK(init() == 0 && open_dialog(&dialog) == 0);
++}
++
++static void release_buttons(void) {
++    held = 0;
++    CHECK(status() == RUNNING);
++}
++
++int main(int argc, char **argv) {
++    CHECK(argc == 2);
++    user_dir = argv[1];
++    runtime_savedata_configure("CUSA35521");
++    make_save(slots[0], "First");
++    make_save(slots[2], "Second");
++    make_save(slots[3], "Third");
++
++    init = (void *)runtime_services_resolve("sceSaveDataDialogInitialize");
++    open_dialog = (void *)runtime_services_resolve("sceSaveDataDialogOpen");
++    status = (void *)runtime_services_resolve("sceSaveDataDialogUpdateStatus");
++    result = (void *)runtime_services_resolve("sceSaveDataDialogGetResult");
++    close_dialog = (void *)runtime_services_resolve("sceSaveDataDialogClose");
++    term = (void *)runtime_services_resolve("sceSaveDataDialogTerminate");
++
++    Items items = {.user = 1, .names = slots, .count = 4};
++    held = BBGPU_SAVE_CONFIRM;
++    start(&items, 2);
++    CHECK(status() == RUNNING); /* The press that opens Load must not confirm row one. */
++    CHECK(active && row_count == 3 && cursor == 0 && !replaces);
++    CHECK(!strcmp(row_titles[0], "First") && !strcmp(row_titles[1], "Second")
++          && !strcmp(row_titles[2], "Third"));
++    release_buttons();
++    held = BBGPU_SAVE_DOWN;
++    CHECK(status() == RUNNING && cursor == 1);
++    CHECK(status() == RUNNING && cursor == 1); /* Held input advances only once. */
++    release_buttons();
++    held = BBGPU_SAVE_CONFIRM;
++    expect_result(0, slots[2], "Second");
++
++    held = 0;
++    items.focus_pos = 6;
++    items.focus = slots[3];
++    start(&items, 2);
++    CHECK(status() == RUNNING && cursor == 2);
++    overlay_result = 2; /* A selection confirmed by the actual GUI follows the same result path. */
++    expect_result(0, slots[3], "Third");
++
++    items.focus_pos = 0;
++    start(&items, 2);
++    held = BBGPU_SAVE_CONFIRM;
++    expect_result(0, slots[0], "First");
++
++    held = 0;
++    start(&items, 2);
++    held = BBGPU_SAVE_CANCEL;
++    expect_result(1, "untouched", "untouched");
++    held = 0;
++    start(&items, 2);
++    CHECK(close_dialog(NULL) == 0);
++    expect_result(1, "untouched", "untouched");
++
++    overlay_available = 0;
++    start(&items, 2);
++    expect_result(1, "untouched", "untouched");
++
++    items.names = slots + 1;
++    items.count = 2;
++    start(&items, 2);
++    expect_result(0, slots[2], "Second");
++    items.count = 1;
++    start(&items, 2);
++    expect_result(1, "untouched", "untouched");
++
++    items.names = slots;
++    items.count = 4;
++    items.new_item = &items;
++    start(&items, 1);
++    expect_result(0, "", "untouched");
++    /* Saving, and the game offers no new save because all places are taken: the player chooses which one is replaced.
++     * It was the first one, without a question. */
++    items.new_item = NULL;
++    start(&items, 1);
++    expect_result(1, "untouched", "untouched"); /* nobody can be asked: nothing is replaced */
++    overlay_available = 1;
++    held = BBGPU_SAVE_CONFIRM;
++    start(&items, 1);
++    CHECK(status() == RUNNING && active && replaces && row_count == 3); /* the press that opened it replaces nothing */
++    release_buttons();
++    held = BBGPU_SAVE_DOWN;
++    CHECK(status() == RUNNING && cursor == 1);
++    release_buttons();
++    held = BBGPU_SAVE_CONFIRM;
++    expect_result(0, slots[2], "Second");
++    held = 0;
++    start(&items, 1);
++    held = BBGPU_SAVE_CANCEL;
++    expect_result(1, "untouched", "untouched");
++    held = 0;
++    items.new_item = &items;
++    start(&items, 1);
++    expect_result(0, "", "untouched"); /* with a place left: a new save, no list */
++    items.new_item = NULL;
++    items.names = slots + 2;
++    items.count = 1;
++    start(&items, 1);
++    expect_result(0, slots[2], "Second"); /* a kind with one place only, like the settings */
++    items.names = slots;
++    items.count = 4;
++    puts("Saved load passed: 3 entries, held input, focus, cancel, close, unavailable UI, single/empty loads and new saves");
++    return 0;
++}
+-- 
+2.50.1.windows.1
+

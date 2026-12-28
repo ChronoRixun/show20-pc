@@ -1,0 +1,25 @@
+From 1b3417165057c0add55caed604d2ed0e43274f87 Mon Sep 17 00:00:00 2001
+From: ChronoRixun <174843372+ChronoRixun@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 18:18:48 -0600
+Subject: [PATCH] Test: test_saved_load gets a stand-in for runtime_file_gap
+ (it links without runtime_file.c)
+
+---
+ tests/test_saved_load.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/tests/test_saved_load.c b/tests/test_saved_load.c
+index 5eab0de..0249a44 100644
+--- a/tests/test_saved_load.c
++++ b/tests/test_saved_load.c
+@@ -71,6 +71,7 @@ void runtime_file_watch_saves(RuntimeSaveWatch watch) { (void)watch; }
+ void runtime_change_begin(void) { abort(); }
+ void runtime_change_end(void) { abort(); }
+ void runtime_file_unmount(const char *guest) { (void)guest; abort(); }
++int runtime_file_gap(const char *guest) { (void)guest; return 0; } /* read rule (04095df); never reached: unmount aborts */
+ int64_t runtime_file_close(int fd) { (void)fd; abort(); }
+ int64_t runtime_file_open(const char *path, int flags, int mode) {
+     (void)path; (void)flags; (void)mode; abort();
+-- 
+2.50.1.windows.1
+

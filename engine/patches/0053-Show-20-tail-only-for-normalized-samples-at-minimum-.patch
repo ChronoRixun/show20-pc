@@ -1,0 +1,165 @@
+From 614b67502a0ce2590b83eee188be1664af8500e0 Mon Sep 17 00:00:00 2001
+From: ChronoRixun <174843372+ChronoRixun@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 16:28:15 -0600
+Subject: [PATCH] Show 20: tail only for normalized samples at minimum LOD 1,
+ never remembered
+
+Review changes to the loaded-mips tail:
+- A binding that needs the native image (texel fetch, size query,
+  offset, unnormalized coordinates) stays empty: the half-size tail
+  would read wrong texels there. The gear shader cede60d921d214d4 reads
+  its streamed slots with normalized samples only.
+- Only when the T#'s minimum LOD is at least 1.0, the case the game
+  sets itself; below that the binding stays empty as before.
+- A tail is stored neither in the per-T# memo nor in the texture set,
+  so it never outlives the top mip's arrival and is never reused by a
+  shader that needs the native image.
+Test cases added for needs_native and minimum LOD 0, 0.5 and 0.996.
+---
+ .../renderer_vulkan/vk_rasterizer.cpp         | 17 ++++++++++++----
+ gpu/shim/core/show20_lod_tail.h               | 10 +++++++---
+ tests/test_show20_lod_tail.cpp                | 20 +++++++++++++------
+ 3 files changed, 34 insertions(+), 13 deletions(-)
+
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index df0671e..10c603a 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -4562,9 +4562,10 @@ static void RejectTexture(VAddr address, const VideoCore::ImageInfo& info, const
+ /// gear colours (grey gloves, brown bat and shoes) instead of a blurrier copy of the right ones.
+ /// The mips from the first one the minimum LOD allows (or the first loaded one after it) form a
+ /// texture of their own (in 1D-tiled and linear layouts a mip's layout depends only on its own
+-/// size), so that tail is bound instead. Only counted (streamed) read-only 2D textures whose
+-/// whole tail is mapped; anything else stays empty as before. Implicit-LOD sampling reads the
+-/// same texels as the guest; an explicit LOD or a size query sees the tail as mip 0.
++/// size), so that tail is bound instead. Only counted (streamed) read-only 2D textures with a
++/// minimum LOD of at least 1, read with normalized samples only (no needs_native), whose whole
++/// tail is mapped; anything else stays empty as before. Implicit-LOD sampling reads the same
++/// texels as the guest; an explicit LOD or a LOD query sees the tail's mip 0 as mip 0.
+ /// BB_SHOW20_LOD_TAIL=0 turns it off.
+ static bool BindShow20LoadedTail(Rasterizer& rasterizer, const AmdGpu::Image& tsharp,
+                                  const Shader::ImageResource& image_desc,
+@@ -4576,6 +4577,7 @@ static bool BindShow20LoadedTail(Rasterizer& rasterizer, const AmdGpu::Image& ts
+     const Show20LodTail::Binding b{
+         .counted = bool(tsharp.lod_hw_cnt_en),
+         .written = image_desc.is_written,
++        .needs_native = image_desc.needs_native,
+         .plain_2d = info.type == AmdGpu::ImageType::Color2D,
+         .layers = info.resources.layers,
+         .macro_tiled = AmdGpu::IsMacroTiled(info.array_mode),
+@@ -4957,6 +4959,11 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
+                 desc.view_info.range.extent.levels = 1;
+             }
+ 
++            // A tail (BindShow20LoadedTail) is not remembered, neither for this T# nor in the
++            // texture set: the memo paths skip the mapping check, so a remembered tail would stay
++            // after the top mip is loaded and could be reused by a shader that needs the native
++            // image. It is resolved again at every bind.
++            bool tail = false;
+             if (!IsMapped(desc.info.guest_address, desc.info.guest_size)) {
+                 if (feedback && tsharp.lod_hw_cnt_en && image_desc.CanCountLod()) {
+                     nonresident_slots |= u64{1} << image_index;
+@@ -4966,10 +4973,12 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
+                     RejectTexture(desc.info.guest_address, desc.info, "unmapped memory");
+                     continue;
+                 }
++                tail = true;
++                set_ok = false;
+             }
+             const u64 generation = texture_cache.RegistryGeneration();
+             image_id = texture_cache.FindImage(desc);
+-            if (mip_fallback_mode == Shader::MipStorageFallbackMode::None &&
++            if (mip_fallback_mode == Shader::MipStorageFallbackMode::None && !tail &&
+                 generation == texture_cache.RegistryGeneration() &&
+                 desc_entry.pinned != bind_epoch) {
+                 desc_entry.found_generation = generation;
+diff --git a/gpu/shim/core/show20_lod_tail.h b/gpu/shim/core/show20_lod_tail.h
+index 31d1d3e..b01b435 100644
+--- a/gpu/shim/core/show20_lod_tail.h
++++ b/gpu/shim/core/show20_lod_tail.h
+@@ -18,6 +18,8 @@ namespace Show20LodTail {
+ struct Binding {
+     bool counted;          // T# lod_hw_cnt_en: the game streams this texture's mips
+     bool written;          // bound for storage writes
++    bool needs_native;     // ImageResource::needs_native: texel fetches, size queries, offsets or
++                           // unnormalized coordinates, which would read the half-size tail wrong
+     bool plain_2d;         // ImageInfo::type is Color2D
+     std::uint32_t layers;  // ImageInfo resources.layers
+     bool macro_tiled;      // AmdGpu::IsMacroTiled(ImageInfo::array_mode)
+@@ -28,16 +30,18 @@ struct Binding {
+ };
+ 
+ /// The first mip of the tail to bind: the first one the minimum LOD allows, or the first loaded
+-/// one after it. 0 means none: the binding stays empty, as before (mip 0 is never a tail).
++/// one after it. Only when the minimum LOD is at least 1.0, i.e. the game itself has moved the
++/// texture off mip 0 (the observed case). 0 means none: the binding stays empty, as before.
+ /// `mips[i].offset` is mip i's offset from mip 0 (ImageInfo::mips_layout);
+ /// `is_mapped(address, size)` is Rasterizer::IsMapped.
+ template <typename Mips, typename IsMapped>
+ std::uint32_t FirstLoadedMip(bool enabled, const Binding& b, const Mips& mips,
+                              IsMapped&& is_mapped) {
+-    if (!enabled || !b.counted || b.written || !b.plain_2d || b.layers != 1 || b.macro_tiled) {
++    if (!enabled || !b.counted || b.written || b.needs_native || !b.plain_2d || b.layers != 1 ||
++        b.macro_tiled || b.min_lod < 256) {
+         return 0;
+     }
+-    std::uint32_t first = std::max<std::uint32_t>(b.min_lod >> 8, 1u);
++    std::uint32_t first = b.min_lod >> 8;
+     for (; first < b.levels; ++first) {
+         const std::uint32_t offset = mips[first].offset;
+         if (offset < b.size && is_mapped(b.address + offset, b.size - offset)) {
+diff --git a/tests/test_show20_lod_tail.cpp b/tests/test_show20_lod_tail.cpp
+index 7a108fb..d56dc25 100644
+--- a/tests/test_show20_lod_tail.cpp
++++ b/tests/test_show20_lod_tail.cpp
+@@ -101,7 +101,8 @@ struct Texture {
+     u64 address = 0;
+     u32 min_lod = 0; // 8.8
+     u32 base_level = 0;
+-    bool counted = true, written = false, plain_2d = true, macro_tiled = false;
++    bool counted = true, written = false, needs_native = false, plain_2d = true;
++    bool macro_tiled = false;
+     u32 layers = 1;
+     std::vector<bool> mapped; // per mip, all mapped to start with
+ };
+@@ -128,8 +129,8 @@ static Layout LayoutOf(const Texture& t) {
+ }
+ 
+ static Binding BindingOf(const Texture& t, const Layout& l) {
+-    return Binding{t.counted, t.written, t.plain_2d, t.layers, t.macro_tiled, t.min_lod,
+-                   t.levels,  t.address, l.size};
++    return Binding{t.counted, t.written, t.needs_native, t.plain_2d, t.layers, t.macro_tiled,
++                   t.min_lod, t.levels,  t.address,      l.size};
+ }
+ 
+ // Rasterizer::IsMapped over the texture's mips: every mip the range touches must be mapped.
+@@ -246,6 +247,10 @@ int main() {
+         t = Gear();
+         t.written = true;
+         Check(Bind(t).bound == Bound::Empty, "(c) storage binding -> empty");
++        t = Gear();
++        t.needs_native = true;
++        Check(Bind(t).bound == Bound::Empty,
++              "(c) needs the native image (texel fetch, size query, offset, unnormalized) -> empty");
+         // A mip whose address is not on 256 bytes cannot be a T# base.
+         const Texture g = Gear();
+         const Layout l = LayoutOf(g);
+@@ -318,9 +323,12 @@ int main() {
+         r = Bind(t);
+         Check(r.bound == Bound::Tail && r.first == 2, "(e) minimum LOD 1, mip 1 missing -> mip 2");
+         t = Gear();
+-        t.min_lod = 0; // descriptor not raised yet: mip 0 is still never a tail
+-        r = Bind(t);
+-        Check(r.bound == Bound::Tail && r.first == 1, "(e) minimum LOD 0, mip 0 missing -> mip 1");
++        t.min_lod = 0; // descriptor not raised: not the game's own choice, stays as before
++        Check(Bind(t).bound == Bound::Empty, "(e) minimum LOD 0, mip 0 missing -> empty");
++        t.min_lod = 128; // 0.5
++        Check(Bind(t).bound == Bound::Empty, "(e) minimum LOD 0.5, mip 0 missing -> empty");
++        t.min_lod = 255; // just under 1.0
++        Check(Bind(t).bound == Bound::Empty, "(e) minimum LOD 0.996, mip 0 missing -> empty");
+         t = Gear();
+         t.min_lod = 11 << 8; // past the last mip
+         Check(Bind(t).bound == Bound::Empty, "(e) minimum LOD past the last mip -> empty");
+-- 
+2.50.1.windows.1
+

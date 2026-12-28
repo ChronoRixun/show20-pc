@@ -1,0 +1,1378 @@
+From 13747a6dfaa1582470045df0f9bb903a89a11e90 Mon Sep 17 00:00:00 2001
+From: ChronoRixun <174843372+ChronoRixun@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 13:33:55 -0600
+Subject: [PATCH] Start and caches: a damaged cache or user folder is reported
+ instead of ending the program without a word
+
+---
+ gpu/CMakeLists.txt                            |  18 ++
+ gpu/shadps4/common/path_util.cpp              |  16 +-
+ gpu/shadps4/common/serdes.h                   |  42 ++-
+ gpu/shadps4/video_core/cache_check.h          | 123 ++++++++
+ gpu/shadps4/video_core/cache_storage.cpp      | 106 +++++--
+ gpu/shadps4/video_core/cache_storage.h        |   4 +
+ .../renderer_vulkan/vk_pipeline_cache.cpp     |  49 +++-
+ .../renderer_vulkan/vk_pipeline_cache.h       |   3 +
+ .../vk_pipeline_serialization.cpp             | 271 +++++++++++++++---
+ .../vk_pipeline_serialization.h               |  10 +
+ tests/fake/common/assert.h                    |  12 +
+ tests/test_cache_check.cpp                    |  80 ++++++
+ tests/test_cache_load.cpp                     |  81 ++++++
+ tests/test_serdes.cpp                         |  67 +++++
+ 14 files changed, 808 insertions(+), 74 deletions(-)
+ create mode 100644 gpu/shadps4/video_core/cache_check.h
+ create mode 100644 tests/fake/common/assert.h
+ create mode 100644 tests/test_cache_check.cpp
+ create mode 100644 tests/test_cache_load.cpp
+ create mode 100644 tests/test_serdes.cpp
+
+diff --git a/gpu/CMakeLists.txt b/gpu/CMakeLists.txt
+index d659717..2ae1bcc 100644
+--- a/gpu/CMakeLists.txt
++++ b/gpu/CMakeLists.txt
+@@ -298,6 +298,24 @@ if (WIN32)
+ endif()
+ 
+ # Explicit test targets; neither launches the game nor needs a Vulkan device.
++# tests/fake: an assertion ends the test with a message instead of pulling in the engine's log.
++add_executable(serdes-test EXCLUDE_FROM_ALL ../tests/test_serdes.cpp)
++add_executable(cache-check-test EXCLUDE_FROM_ALL ../tests/test_cache_check.cpp)
++target_link_libraries(cache-check-test PRIVATE PkgConfig::XXHASH)
++enable_testing()
++foreach(cache_test serdes-test cache-check-test)
++    target_include_directories(${cache_test} BEFORE PRIVATE ../tests/fake shadps4)
++    target_compile_options(${cache_test} PRIVATE -UNDEBUG -Wall -Wextra -Werror)
++    add_test(NAME ${cache_test} COMMAND ${cache_test})
++endforeach()
++# By hand, with a real cache: see the source.
++add_executable(cache-load-test EXCLUDE_FROM_ALL ../tests/test_cache_load.cpp ../tests/test_gpu_runtime_stubs.cpp)
++target_compile_options(cache-load-test PRIVATE -UNDEBUG) # the renderer's headers do not pass -Wextra
++target_include_directories(cache-load-test PRIVATE shim shadps4)
++target_link_libraries(cache-load-test PRIVATE bbgpu)
++if (WIN32)
++    target_link_libraries(cache-load-test PRIVATE onecore)
++endif()
+ add_executable(motion-history-test EXCLUDE_FROM_ALL ../tests/test_motion_history.cpp)
+ target_compile_options(motion-history-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+ target_include_directories(motion-history-test PRIVATE ..)
+diff --git a/gpu/shadps4/common/path_util.cpp b/gpu/shadps4/common/path_util.cpp
+index 1429a23..eb4701b 100644
+--- a/gpu/shadps4/common/path_util.cpp
++++ b/gpu/shadps4/common/path_util.cpp
+@@ -1,7 +1,9 @@
+ // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <cstdio>
+ #include <fstream>
++#include <system_error>
+ #include <unordered_map>
+ #include "common/logging/log.h"
+ #include "common/path_util.h"
+@@ -88,7 +90,9 @@ static auto UserPaths = [] {
+     // bbport: the port keeps GPU caches where BB_GPU_USER_DIR points.
+     const char* port_dir = std::getenv("BB_GPU_USER_DIR");
+     auto user_dir = port_dir ? std::filesystem::path(port_dir) : std::filesystem::current_path() / PORTABLE_DIR;
+-    if (!std::filesystem::exists(user_dir)) {
++    // bbport: this runs before main; an exception here ended the program without a word.
++    std::error_code user_error;
++    if (!std::filesystem::exists(user_dir, user_error)) {
+         // If it doesn't exist, use the standard path for the platform instead.
+         // NOTE: On Windows we currently just create the portable directory instead.
+ #ifdef __APPLE__
+@@ -104,14 +108,20 @@ static auto UserPaths = [] {
+ #elif _WIN32
+         // bbport: never shadPS4's %APPDATA% folder (an installed shadPS4 owns it); this runs
+         // before main, so the portable folder is created here (run.py sets BB_GPU_USER_DIR).
+-        std::filesystem::create_directories(user_dir);
++        std::filesystem::create_directories(user_dir, user_error); // reported below
+ #endif
+     }
+ 
+     std::unordered_map<PathType, fs::path> paths;
+ 
+     const auto create_path = [&](PathType shad_path, const fs::path& new_path) {
+-        std::filesystem::create_directory(new_path);
++        std::error_code error;
++        std::filesystem::create_directory(new_path, error);
++        if (error) {
++            const auto name = new_path.u8string();
++            std::fprintf(stderr, "The user folder %s could not be created: %s\n",
++                         reinterpret_cast<const char*>(name.c_str()), error.message().c_str());
++        }
+         paths.insert_or_assign(shad_path, new_path);
+     };
+ 
+diff --git a/gpu/shadps4/common/serdes.h b/gpu/shadps4/common/serdes.h
+index a8152e9..aa1ec33 100644
+--- a/gpu/shadps4/common/serdes.h
++++ b/gpu/shadps4/common/serdes.h
+@@ -56,11 +56,36 @@ struct Archive {
+         return offset >= container.size();
+     }
+ 
++    /// bbport: bytes a reader has not seen yet.
++    [[nodiscard]] size_t Left() const {
++        return offset < container.size() ? container.size() - offset : 0;
++    }
++
++    /// bbport: a reader asked for more than there is, or found a value that cannot be. Everything read since is zero.
++    /// A damaged cache file is the caller's to leave out; it used to end the game, at every start.
++    [[nodiscard]] bool Failed() const {
++        return failed;
++    }
++    void Fail() {
++        failed = true;
++    }
++
++    /// bbport: only the padding some writers leave is behind the last value read.
++    [[nodiscard]] bool RestIsZero() const {
++        for (size_t i = offset; i < container.size(); ++i) {
++            if (container[i] != 0) {
++                return false;
++            }
++        }
++        return true;
++    }
++
+     Archive() = default;
+     explicit Archive(std::vector<u8>&& v) : container{v} {}
+ 
+ private:
+     u32 offset{};
++    bool failed{};
+     std::vector<u8> container{};
+ 
+     friend struct Writer;
+@@ -105,8 +130,11 @@ struct Writer {
+ struct Reader {
+     template <typename T>
+     void Read(T* ptr, size_t size) {
+-        ASSERT_MSG(ar.offset + size <= ar.container.size(),
+-                   "Invalid or corrupted deserialization container/shader cache");
++        if (ar.failed || size > ar.Left()) {
++            ar.failed = true;
++            std::memset(reinterpret_cast<void*>(ptr), 0, size);
++            return;
++        }
+         std::memcpy(reinterpret_cast<void*>(ptr), ar.CurrPtr(), size);
+         ar.Advance(size);
+     }
+@@ -121,7 +149,11 @@ struct Reader {
+     void Read(auto& v) {
+         size_t num_elements{};
+         Read(num_elements);
+-        for (int i = 0; i < num_elements; ++i) {
++        if (num_elements > ar.Left()) { // every element takes at least one byte
++            ar.Fail();
++            return;
++        }
++        for (size_t i = 0; i < num_elements && !ar.Failed(); ++i) {
+             v.emplace_back();
+             Read(v.back());
+         }
+@@ -130,6 +162,10 @@ struct Reader {
+     void Read(std::string& s) {
+         size_t length{};
+         Read(length);
++        if (length > ar.Left()) {
++            ar.Fail();
++            return;
++        }
+         s.resize(length);
+         Read(s.data(), length);
+     }
+diff --git a/gpu/shadps4/video_core/cache_check.h b/gpu/shadps4/video_core/cache_check.h
+new file mode 100644
+index 0000000..b98325a
+--- /dev/null
++++ b/gpu/shadps4/video_core/cache_check.h
+@@ -0,0 +1,123 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// bbport: tells a whole shader cache file from a damaged one. A power cut or a frozen PC can leave a file of the right
++// name with zeros or half of its content. The metadata holds native code that is run as it is, and the SPIR-V goes to
++// the graphics driver, so neither may be used unchecked.
++//
++// New files end with a seal. Engines without this check read past it, and files without a seal (from those engines)
++// stay valid: they are only checked for their structure.
++#pragma once
++
++#include <cstddef>
++#include <cstring>
++#include <span>
++#include <vector>
++#include <xxhash.h>
++#include "common/types.h"
++
++namespace CacheCheck {
++
++struct Sum {
++    u64 bytes{};
++    u64 hash{};
++    bool operator==(const Sum&) const = default;
++};
++
++inline Sum SumOf(const void* data, size_t bytes) {
++    return {bytes, bytes ? XXH3_64bits(data, bytes) : 0};
++}
++
++struct Seal {
++    static constexpr u32 Magic = 0x4C534242; // "BBSL"
++    static constexpr u32 Version = 1;
++    u32 magic{Magic};
++    u32 version{Version};
++    Sum content; ///< the file without its seal
++    Sum binary;  ///< metadata only: the SPIR-V file that belongs to it; bytes 0 = not known
++    u64 self{};  ///< of the values above
++
++    [[nodiscard]] u64 SelfHash() const {
++        return XXH3_64bits(this, offsetof(Seal, self));
++    }
++};
++static_assert(sizeof(Seal) == 48);
++
++/// Metadata names its permutation at the front. Sealed metadata carries it with this mark, so a file whose end was lost
++/// is not taken for an old one. Engines without the check read the field and do not use it.
++constexpr u64 SealedMark = 0x5EA1ED0FCAC4E001ull;
++
++inline void AddSeal(std::vector<u8>& blob, const Sum& binary = {}) {
++    Seal seal{.content = SumOf(blob.data(), blob.size()), .binary = binary};
++    seal.self = seal.SelfHash();
++    const auto* bytes = reinterpret_cast<const u8*>(&seal);
++    blob.insert(blob.end(), bytes, bytes + sizeof(seal));
++}
++
++/// Newer: sealed by a later engine in a way this one does not know. Not used, and not removed.
++enum class Found { Sealed, Unsealed, Damaged, Newer };
++
++/// Checks the seal and takes it off. Unsealed leaves the blob as it is.
++inline Found TakeSeal(std::vector<u8>& blob, Seal& seal) {
++    if (blob.size() < sizeof(Seal)) {
++        return Found::Unsealed;
++    }
++    const size_t content = blob.size() - sizeof(Seal);
++    std::memcpy(&seal, blob.data() + content, sizeof(seal));
++    if (seal.magic != Seal::Magic) {
++        seal = {};
++        return Found::Unsealed;
++    }
++    if (seal.version > Seal::Version && seal.version < 1000) {
++        seal = {};
++        return Found::Newer;
++    }
++    if (seal.version != Seal::Version || seal.self != seal.SelfHash() ||
++        seal.content != SumOf(blob.data(), content)) {
++        seal = {};
++        return Found::Damaged;
++    }
++    blob.resize(content);
++    return Found::Sealed;
++}
++
++/// The header and a chain of instructions that ends exactly at the end, with the end of a function: cut off or partly
++/// zeroed SPIR-V fails. The chain alone let 22 % of random cuts of real files through, with its last link none of
++/// 43,620. It does not find a wrong value inside an instruction; the sum does.
++inline bool SpirvComplete(std::span<const u32> words) {
++    constexpr size_t Header = 5;
++    constexpr u32 FunctionEnd = (1u << 16) | 56;
++    if (words.size() <= Header || words[0] != 0x07230203u) {
++        return false;
++    }
++    size_t at = Header, last = Header;
++    while (at < words.size()) {
++        const size_t length = words[at] >> 16;
++        if (length == 0 || length > words.size() - at) {
++            return false;
++        }
++        last = at;
++        at += length;
++    }
++    return words[last] == FunctionEnd;
++}
++
++/// The graphics driver's own cache is handed over as it was stored, so its sum lies in a small file beside it. That file
++/// names the stored content and the one before it: it is renamed into place first, and a power cut between the two
++/// renames leaves a pair that still matches. Nothing is known without that file, or if the cache is the newer of the two:
++/// an engine without the check wrote it since (the player went back a version and forward again).
++struct DriverSums {
++    static constexpr u32 Magic = 0x44534242; // "BBSD"
++    u32 magic{Magic};
++    u32 version{1};
++    Sum current;
++    Sum previous;
++
++    [[nodiscard]] bool Known() const {
++        return magic == Magic && version == 1;
++    }
++    [[nodiscard]] bool Matches(const Sum& sum) const {
++        return sum == current || (previous.bytes && sum == previous);
++    }
++};
++static_assert(sizeof(DriverSums) == 40);
++
++} // namespace CacheCheck
+diff --git a/gpu/shadps4/video_core/cache_storage.cpp b/gpu/shadps4/video_core/cache_storage.cpp
+index fb12565..e791ab2 100644
+--- a/gpu/shadps4/video_core/cache_storage.cpp
++++ b/gpu/shadps4/video_core/cache_storage.cpp
+@@ -17,6 +17,9 @@
+ #include <atomic>
+ #include <chrono>
+ #include <condition_variable>
++#include <cstdio>
++#include <filesystem>
++#include <fstream>
+ #include <functional>
+ #include <future>
+ #include <mutex>
+@@ -59,6 +62,39 @@ void RemoveUntaggedCache(const std::filesystem::path& untagged, const std::files
+     }}.detach();
+ }
+ 
++/// Calls fn for every entry of a folder. A listing that breaks off ends it; the range form throws there.
++template <typename Fn>
++void ForEachEntry(const std::filesystem::path& folder, Fn&& fn) {
++    std::error_code error;
++    std::filesystem::directory_iterator entry{folder, error};
++    while (!error && entry != std::filesystem::directory_iterator{}) {
++        fn(*entry);
++        entry.increment(error);
++    }
++    if (error) {
++        LOG_ERROR(Render, "The shader cache folder could not be read to its end: {}", error.message());
++    }
++}
++
++/// A file that cannot be read whole counts as missing. IOFile ends the game on a read error.
++template <typename T>
++bool ReadWhole(const std::filesystem::path& path, std::vector<T>& out) {
++    out.clear();
++    std::error_code error;
++    const auto size = std::filesystem::file_size(path, error);
++    if (error || size > (u64(1) << 30)) {
++        return false;
++    }
++    std::ifstream file{path, std::ios::binary};
++    out.resize(size / sizeof(T));
++    if (!out.empty() &&
++        !file.read(reinterpret_cast<char*>(out.data()), std::streamsize(out.size() * sizeof(T)))) {
++        out.clear();
++        return false;
++    }
++    return true;
++}
++
+ } // namespace
+ 
+ namespace Storage {
+@@ -154,8 +190,14 @@ void DataBase::Open() {
+         const auto base_name = std::string{game_info.GameSerial()} + BbNanGuard::ShaderCacheSuffix();
+         cache_path = GetUserPath(PathType::CacheDir) / (base_name + DeviceSuffix());
+         RemoveUntaggedCache(GetUserPath(PathType::CacheDir) / base_name, cache_path);
+-        if (!std::filesystem::exists(cache_path)) {
+-            std::filesystem::create_directories(cache_path);
++        std::error_code error, check;
++        std::filesystem::create_directories(cache_path, error);
++        if (!std::filesystem::is_directory(cache_path, check)) {
++            // The game runs without it; every start compiles its shaders again.
++            std::printf("Shader cache: the folder %s cannot be used (%s)\n", cache_path.string().c_str(),
++                        error.message().c_str());
++            cache_path.clear();
++            return;
+         }
+         directory = cache_path;
+     }
+@@ -237,9 +279,7 @@ void LoadVector(BlobType type, std::filesystem::path& path, std::vector<T>& v) {
+         v.resize(stat.m_uncomp_size / sizeof(T));
+         mz_zip_reader_extract_to_mem(&zip_ar, index, v.data(), stat.m_uncomp_size, 0);
+     } else {
+-        const auto file = IOFile{path, FileAccessMode::Read};
+-        v.resize(file.GetSize() / sizeof(T));
+-        file.Read(v);
++        ReadWhole(path, v);
+     }
+ }
+ 
+@@ -300,17 +340,12 @@ void DataBase::ForEachBlob(BlobType type, const std::function<void(std::vector<u
+             }
+         }
+     } else {
+-        for (const auto& file_name : std::filesystem::directory_iterator{cache_path}) {
+-            if (file_name.path().extension().string().ends_with(ext)) {
+-                using namespace Common::FS;
+-                const auto& file = IOFile{file_name, FileAccessMode::Read};
+-                if (file.IsOpen()) {
+-                    std::vector<u8> data(file.GetSize());
+-                    file.Read(data);
+-                    func(std::move(data));
+-                }
++        ForEachEntry(cache_path, [&](const std::filesystem::directory_entry& entry) {
++            std::vector<u8> data;
++            if (entry.path().extension().string().ends_with(ext) && ReadWhole(entry.path(), data)) {
++                func(std::move(data));
+             }
+-        }
++        });
+     }
+ }
+ 
+@@ -332,12 +367,11 @@ std::vector<std::string> DataBase::ListBlobNames(BlobType type) {
+         }
+         return names;
+     }
+-    std::error_code ec;
+-    for (const auto& entry : std::filesystem::directory_iterator(cache_path, ec)) {
++    ForEachEntry(cache_path, [&](const std::filesystem::directory_entry& entry) {
+         if (entry.path().extension().string() == ext) {
+             names.push_back(entry.path().stem().string());
+         }
+-    }
++    });
+     return names;
+ }
+ 
+@@ -352,16 +386,46 @@ void DataBase::Clear() {
+     if (!opened || EmulatorSettings.IsPipelineCacheArchived()) {
+         return;
+     }
+-    std::error_code ec;
+     u64 removed = 0;
+-    for (const auto& entry : std::filesystem::directory_iterator(cache_path, ec)) {
++    ForEachEntry(cache_path, [&](const std::filesystem::directory_entry& entry) {
++        std::error_code ec;
+         if (entry.is_regular_file(ec) && std::filesystem::remove(entry.path(), ec)) {
+             ++removed;
+         }
+-    }
++    });
+     LOG_WARNING(Render, "Pipeline cache cleared ({} files): it is rebuilt for this build", removed);
+ }
+ 
++bool DataBase::Remove(BlobType type, const std::string& name) {
++    if (!opened || EmulatorSettings.IsPipelineCacheArchived()) {
++        return false;
++    }
++    auto path = cache_path / name;
++    path.replace_extension(GetBlobFileExtension(type));
++    std::error_code error;
++    std::filesystem::remove(path, error);
++    return !error;
++}
++
++bool DataBase::CannotRead(BlobType type, const std::string& name) const {
++    if (!opened || EmulatorSettings.IsPipelineCacheArchived()) {
++        return false;
++    }
++    auto path = cache_path / name;
++    path.replace_extension(GetBlobFileExtension(type));
++    std::error_code error;
++    const auto status = std::filesystem::status(path, error);
++    if (status.type() == std::filesystem::file_type::not_found) {
++        return false;
++    }
++    const auto size = std::filesystem::file_size(path, error);
++    if (error) {
++        return true;
++    }
++    // Asked after nothing could be loaded: whoever held it may have let go since.
++    return size != 0;
++}
++
+ void DataBase::FinishPreload() {
+     if (EmulatorSettings.IsPipelineCacheArchived()) {
+         mz_zip_writer_init_from_reader(&zip_ar, cache_path.string().c_str());
+diff --git a/gpu/shadps4/video_core/cache_storage.h b/gpu/shadps4/video_core/cache_storage.h
+index db4914b..0c70a9c 100644
+--- a/gpu/shadps4/video_core/cache_storage.h
++++ b/gpu/shadps4/video_core/cache_storage.h
+@@ -40,6 +40,10 @@ public:
+     void FinishPreload();
+     /// bbport: removes every cached blob (an incompatible cache is rebuilt, not ignored).
+     void Clear();
++    /// bbport: removes one damaged blob, so it is written again instead of being found damaged at every start.
++    bool Remove(BlobType type, const std::string& name);
++    /// bbport: the blob is there, but another program holds it or the drive does not answer. Not for a missing or empty one.
++    bool CannotRead(BlobType type, const std::string& name) const;
+ 
+     bool Save(BlobType type, const std::string& name, std::vector<u8>&& data);
+     bool Save(BlobType type, const std::string& name, std::vector<u32>&& data);
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+index 08571e3..e86a22a 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include <atomic>
+ #include <chrono>
++#include <cstdio>
+ #include <cstdlib>
+ #include <condition_variable>
+ #include <cstring>
+@@ -444,6 +445,23 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
+                              "Driver pipeline cache is from another GPU or driver version: not used");
+                     initial_data.clear();
+                 }
++                if (!initial_data.empty()) {
++                    driver_cache_sum = CacheCheck::SumOf(initial_data.data(), initial_data.size());
++                    CacheCheck::DriverSums sums{.magic = 0};
++                    std::ifstream sum_file{DriverSumPath(), std::ios::binary};
++                    std::error_code sum_error, cache_error;
++                    const auto sum_time = std::filesystem::last_write_time(DriverSumPath(), sum_error);
++                    const auto cache_time = std::filesystem::last_write_time(driver_cache_path, cache_error);
++                    // This engine writes the cache first. A cache newer than its sums is an older engine's.
++                    const bool belongs = !sum_error && !cache_error && cache_time <= sum_time;
++                    if (sum_file.read(reinterpret_cast<char*>(&sums), sizeof(sums)) && sums.Known() && belongs &&
++                        !sums.Matches(driver_cache_sum)) {
++                        std::printf("Pipeline cache: the graphics driver's part is damaged and left out: it is "
++                                    "built again\n");
++                        initial_data.clear();
++                        driver_cache_sum = {};
++                    }
++                }
+             }
+         }
+     }
+@@ -511,12 +529,41 @@ void PipelineCache::SaveDriverCache() {
+     temp += ".tmp";
+     {
+         std::ofstream file{temp, std::ios::binary | std::ios::trunc};
+-        if (!file.write(reinterpret_cast<const char*>(data.data()), std::streamsize(data.size()))) {
++        file.write(reinterpret_cast<const char*>(data.data()), std::streamsize(data.size()));
++        file.close(); // a full disk may only show here
++        if (!file) {
+             return;
+         }
+     }
++    // The sums first, with the ones of the file that is still in place: see CacheCheck::DriverSums.
++    const CacheCheck::DriverSums sums{.current = CacheCheck::SumOf(data.data(), data.size()),
++                                      .previous = driver_cache_sum};
+     std::error_code ec;
++    const auto sum_path = DriverSumPath();
++    auto sum_temp = sum_path;
++    sum_temp += ".tmp";
++    bool stored = false;
++    {
++        std::ofstream file{sum_temp, std::ios::binary | std::ios::trunc};
++        file.write(reinterpret_cast<const char*>(&sums), sizeof(sums));
++        file.close();
++        stored = bool(file);
++    }
++    if (stored) {
++        std::filesystem::rename(sum_temp, sum_path, ec);
++    }
++    if (!stored || ec) {
++        std::filesystem::remove(sum_path, ec); // no sum is better than a wrong one
++    }
+     std::filesystem::rename(temp, driver_cache_path, ec);
++    if (!ec) {
++        driver_cache_sum = sums.current;
++    }
++}
++
++std::filesystem::path PipelineCache::DriverSumPath() const {
++    auto path = driver_cache_path;
++    return path.replace_extension(".sum");
+ }
+ 
+ void PipelineCache::DriverCacheSaver(std::stop_token stop) {
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.h b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.h
+index e2f1b06..405e657 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.h
+@@ -17,6 +17,7 @@
+ #include "shader_recompiler/profile.h"
+ #include "shader_recompiler/recompiler.h"
+ #include "shader_recompiler/specialization.h"
++#include "video_core/cache_check.h"
+ #include "video_core/renderer_vulkan/vk_compute_pipeline.h"
+ #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
+ #include "video_core/renderer_vulkan/vk_resource_pool.h"
+@@ -204,6 +205,7 @@ private:
+     void WaitWarm();
+     /// The driver cache blob was written by this device and driver version.
+     bool DriverCacheHeaderMatches(const std::vector<char>& data) const;
++    [[nodiscard]] std::filesystem::path DriverSumPath() const;
+     void SaveDriverCache();
+     size_t DriverCacheSize();
+     void DriverCacheSaver(std::stop_token stop);
+@@ -275,6 +277,7 @@ private:
+     std::mutex driver_cache_mutex;
+     std::atomic<u32> driver_cache_dirty{0}; ///< pipelines created since the last save
+     size_t driver_cache_loaded_size = 0;
++    CacheCheck::Sum driver_cache_sum{}; ///< of the stored file (driver_cache_mutex)
+     std::jthread driver_cache_saver;
+ 
+     // Only if Config::collectShadersForDebug()
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
+index 2fad575..b609ca1 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
+@@ -3,15 +3,19 @@
+ 
+ #include "shader_recompiler/ir/passes/ir_passes.h"
+ #include <algorithm>
++#include <bit>
+ #include <atomic>
+ #include <chrono>
+ #include <cstdio>
+ #include <filesystem>
+ #include <shared_mutex>
+ #include <thread>
++#include <mutex>
+ #include <unordered_map>
++#include <unordered_set>
+ #include <vector>
+ #include "bbport_threads.h"
++#include "common/hash.h"
+ #include "common/serdes.h"
+ #include "common/thread.h"
+ #include "core/emulator_settings.h"
+@@ -19,9 +23,11 @@
+ #include "shader_recompiler/frontend/fetch_shader.h"
+ #include "shader_recompiler/info.h"
+ #include "shader_recompiler/backend/spirv/emit_spirv.h"
++#include "video_core/cache_check.h"
+ #include "video_core/cache_storage.h"
+ #include "video_core/renderer_vulkan/vk_instance.h"
+ #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
++#include "video_core/renderer_vulkan/vk_pipeline_serialization.h"
+ #include "video_core/renderer_vulkan/vk_shader_util.h"
+ #include "bbport_focus_fix.h"
+ 
+@@ -78,6 +84,18 @@ static std::string ShaderBinaryName(u64 pgm_hash, size_t perm_idx, const char* o
+ 
+ namespace Vulkan {
+ 
++namespace {
++/// The sums of the SPIR-V written in this session, for the metadata that is written after it.
++std::mutex binary_sums_mutex;
++std::unordered_map<std::string, CacheCheck::Sum> binary_sums;
++
++std::vector<u8> Sealed(Serialization::Archive& ar, const CacheCheck::Sum& binary = {}) {
++    std::vector<u8> blob = ar.TakeOff();
++    CacheCheck::AddSeal(blob, binary);
++    return blob;
++}
++} // namespace
++
+ void RegisterPipelineData(const ComputePipelineKey& key,
+                           ComputePipeline::SerializationSupport& sdata) {
+     if (!Storage::DataBase::Instance().IsOpened()) {
+@@ -94,7 +112,7 @@ void RegisterPipelineData(const ComputePipelineKey& key,
+     sdata.Serialize(ar);
+ 
+     Storage::DataBase::Instance().Save(Storage::BlobType::PipelineKey,
+-                                       fmt::format("c_{:#018x}", key.value), ar.TakeOff());
++                                       fmt::format("c_{:#018x}", key.value), Sealed(ar));
+ }
+ 
+ void RegisterPipelineData(const GraphicsPipelineKey& key, u64 hash,
+@@ -113,7 +131,7 @@ void RegisterPipelineData(const GraphicsPipelineKey& key, u64 hash,
+     sdata.Serialize(ar);
+ 
+     Storage::DataBase::Instance().Save(Storage::BlobType::PipelineKey,
+-                                       fmt::format("g_{:#018x}", hash), ar.TakeOff());
++                                       fmt::format("g_{:#018x}", hash), Sealed(ar));
+ }
+ 
+ void RegisterShaderMeta(const Shader::Info& info,
+@@ -132,14 +150,22 @@ void RegisterShaderMeta(const Shader::Info& info,
+     // binary together, leaving all other warmed pipelines usable.
+     meta.Write(Serialization::BinaryVersionFor(info));
+ 
+-    meta.Write(perm_hash);
++    meta.Write(u64(perm_hash) ^ CacheCheck::SealedMark);
+     meta.Write(perm_idx);
+ 
+     spec.Serialize(ar);
+     info.Serialize(ar);
+ 
++    CacheCheck::Sum binary{};
++    {
++        std::scoped_lock lock{binary_sums_mutex};
++        const auto it = binary_sums.find(Serialization::ShaderBinaryName(info.pgm_hash, perm_idx, "sum"));
++        if (it != binary_sums.end()) {
++            binary = it->second;
++        }
++    }
+     Storage::DataBase::Instance().Save(Storage::BlobType::ShaderMeta,
+-                                       fmt::format("{:#018x}", perm_hash), ar.TakeOff());
++                                       fmt::format("{:#018x}", perm_hash), Sealed(ar, binary));
+ }
+ 
+ void RegisterShaderBinary(std::vector<u32>&& spv, u64 pgm_hash, size_t perm_idx) {
+@@ -147,41 +173,85 @@ void RegisterShaderBinary(std::vector<u32>&& spv, u64 pgm_hash, size_t perm_idx)
+         return;
+     }
+ 
+-    Storage::DataBase::Instance().Save(Storage::BlobType::ShaderBinary,
+-                                       Serialization::ShaderBinaryName(pgm_hash, perm_idx, "save"),
+-                                       std::move(spv));
++    auto name = Serialization::ShaderBinaryName(pgm_hash, perm_idx, "save");
++    {
++        std::scoped_lock lock{binary_sums_mutex};
++        binary_sums[name] = CacheCheck::SumOf(spv.data(), spv.size() * sizeof(u32));
++    }
++    Storage::DataBase::Instance().Save(Storage::BlobType::ShaderBinary, name, std::move(spv));
+ }
+ 
+-bool LoadShaderMeta(Serialization::Archive& ar, Shader::Info& info,
+-                    std::optional<Shader::Gcn::FetchShaderData>& fetch_shader_data,
+-                    Shader::StageSpecialization& spec, size_t& perm_idx) {
++MetaState LoadShaderMeta(std::vector<u8>&& blob, u64 perm_hash, Shader::Info& info,
++                         std::optional<Shader::Gcn::FetchShaderData>& fetch_shader_data,
++                         Shader::StageSpecialization& spec, size_t& perm_idx, CacheCheck::Sum& binary) {
++    // The seal comes first: the metadata holds native code, which reading it already registers.
++    CacheCheck::Seal seal{};
++    const auto found = CacheCheck::TakeSeal(blob, seal);
++    if (found == CacheCheck::Found::Damaged) {
++        return MetaState::Damaged;
++    }
++    if (found == CacheCheck::Found::Newer) {
++        return MetaState::Other;
++    }
++    binary = seal.binary;
++    const size_t stored_size = blob.size();
++    Serialization::Archive ar{std::move(blob)};
+     Serialization::Reader meta{ar};
+ 
+     u32 meta_version{};
+     meta.Read(meta_version);
+     if (meta_version != Serialization::ShaderMetaVersion) {
+-        return false;
++        // All zero is what a power cut leaves; no version was ever 0.
++        return meta_version == 0 ? MetaState::Damaged : MetaState::Other;
+     }
+ 
+     u32 binary_version{};
+     meta.Read(binary_version);
+     // The high bits are flags (the folded probe, show23-gfx); the shader decides them below.
+     if ((binary_version & ~Show23Gfx::CacheFlagMask) != Serialization::ShaderBinaryVersion) {
+-        return false;
++        return MetaState::Other;
+     }
+ 
+     u64 perm_hash_ar{};
+     meta.Read(perm_hash_ar);
+     meta.Read(perm_idx);
+-
+-    spec.Deserialize(ar);
+-    info.Deserialize(ar);
++    const u64 expected =
++        found == CacheCheck::Found::Sealed ? perm_hash ^ CacheCheck::SealedMark : perm_hash;
++    constexpr size_t MaxPermutations = 65536;
++    if (perm_hash_ar != expected || perm_idx >= MaxPermutations) {
++        return MetaState::Damaged;
++    }
++
++    if (!spec.Deserialize(ar) || !info.Deserialize(ar) || !ar.RestIsZero() ||
++        HashCombine(info.pgm_hash, u64(perm_idx)) != perm_hash) {
++        return MetaState::Damaged;
++    }
++    if (found == CacheCheck::Found::Unsealed) {
++        // A file of the right size with zeros at its end is what a power cut leaves. Counts read as 0 then, and the
++        // rest looks like padding; written again, such values give a shorter file.
++        Serialization::Archive again;
++        Serialization::Writer front{again};
++        front.Write(meta_version);
++        front.Write(binary_version);
++        front.Write(perm_hash_ar);
++        front.Write(perm_idx);
++        spec.Serialize(again);
++        info.Serialize(again);
++        if (again.SizeBytes() != stored_size) {
++            return MetaState::Damaged;
++        }
++    }
++    // RefreshFlatBuf makes the buffer this large and copies up to 16 user data registers into it, unchecked.
++    const size_t flat_size = info.srt_info.flattened_bufsize_dw;
++    if (flat_size < 16 || flat_size > 65536 || info.flattened_ud_buf.size() > flat_size) {
++        return MetaState::Damaged;
++    }
+     if (binary_version != Serialization::BinaryVersionFor(info)) {
+-        return false;
++        return MetaState::Other;
+     }
+ 
+     fetch_shader_data = spec.fetch_shader_data;
+-    return true;
++    return MetaState::Usable;
+ }
+ 
+ void ComputePipelineKey::Serialize(Serialization::Archive& ar) const {
+@@ -192,7 +262,7 @@ void ComputePipelineKey::Serialize(Serialization::Archive& ar) const {
+ bool ComputePipelineKey::Deserialize(Serialization::Archive& ar) {
+     Serialization::Reader key{ar};
+     key.Read(value);
+-    return true;
++    return !ar.Failed();
+ }
+ 
+ void ComputePipeline::SerializationSupport::Serialize(Serialization::Archive& ar) const {
+@@ -215,7 +285,7 @@ bool GraphicsPipelineKey::Deserialize(Serialization::Archive& ar) {
+     Serialization::Reader key{ar};
+ 
+     key.Read(this, sizeof(*this));
+-    return true;
++    return !ar.Failed();
+ }
+ 
+ void GraphicsPipeline::SerializationSupport::Serialize(Serialization::Archive& ar) const {
+@@ -238,7 +308,17 @@ bool GraphicsPipeline::SerializationSupport::Deserialize(Serialization::Archive&
+     sdata.Read(multisampling);
+     sdata.Read(tcs);
+     sdata.Read(tes);
+-    return true;
++    if (ar.Failed()) {
++        return false;
++    }
++    // The name of the file covers the key only. This is what every whole file has here: the lists fit, the fixed
++    // settings are there and point nowhere, the shaders are complete.
++    const auto samples = static_cast<u32>(multisampling.rasterizationSamples);
++    return vertex_attributes.size() <= vertex_attributes.capacity() &&
++           vertex_bindings.size() <= vertex_bindings.capacity() && divisors.size() <= divisors.capacity() &&
++           multisampling.sType == vk::StructureType::ePipelineMultisampleStateCreateInfo && !multisampling.pNext &&
++           !multisampling.pSampleMask && std::has_single_bit(samples) && samples <= 64 &&
++           (tcs.empty() || CacheCheck::SpirvComplete(tcs)) && (tes.empty() || CacheCheck::SpirvComplete(tes));
+ }
+ 
+ namespace {
+@@ -276,6 +356,7 @@ struct LoadedStage {
+     size_t perm_idx{};
+     vk::ShaderModule module{};
+     bool parsed = false; ///< metadata read: its permutation slot is known
++    bool damaged = false; ///< a file of it was left out: the pipelines that use it are stored again
+     // Filled by the serial insertion:
+     Program* owner{};
+     std::optional<Shader::Gcn::FetchShaderData> fetch_shader{};
+@@ -294,8 +375,42 @@ struct StoredPipeline {
+     std::unique_ptr<ComputePipeline> cpipeline;
+ };
+ 
++/// One stored pipeline key. version stays 0 for a file of a newer engine.
++MetaState ReadKey(std::vector<u8> data, const std::string& name, StoredPipeline& entry, u32& version) {
++    CacheCheck::Seal seal{};
++    const auto found = CacheCheck::TakeSeal(data, seal);
++    if (found == CacheCheck::Found::Damaged) {
++        return MetaState::Damaged;
++    }
++    if (found == CacheCheck::Found::Newer) {
++        return MetaState::Other;
++    }
++    Serialization::Archive ar{std::move(data)};
++    Serialization::Reader pldata{ar};
++    pldata.Read(version);
++    if (version != Serialization::PipelineKeyVersion) {
++        // Zeros from the start are no version at all.
++        return version ? MetaState::Other : MetaState::Damaged;
++    }
++    u32 is_compute{};
++    pldata.Read(is_compute);
++    entry.compute = is_compute != 0;
++    const bool whole = entry.compute ? entry.ckey.Deserialize(ar) && entry.csdata.Deserialize(ar)
++                                     : entry.gkey.Deserialize(ar) && entry.gsdata.Deserialize(ar);
++    // A key ends exactly with its last value; bytes behind it are a seal that was lost. Its file is named after it.
++    const auto expected_name = entry.compute
++                                   ? fmt::format("c_{:#018x}", entry.ckey.value)
++                                   : fmt::format("g_{:#018x}", std::hash<GraphicsPipelineKey>{}(entry.gkey));
++    return whole && is_compute <= 1 && ar.IsEoS() && name == expected_name ? MetaState::Usable : MetaState::Damaged;
++}
+ } // namespace
+ 
++MetaState CheckPipelineKey(std::vector<u8> data, const std::string& name) {
++    StoredPipeline entry;
++    u32 version{};
++    return ReadKey(std::move(data), name, entry, version);
++}
++
+ void PipelineCache::StartWarmUp() {
+     if (!EmulatorSettings.IsPipelineCacheEnabled()) {
+         return;
+@@ -340,7 +455,14 @@ void PipelineCache::WarmUpThread() {
+                 std::vector<u8>(device_tag.begin(), device_tag.end()));
+     };
+     bool compatible = true;
+-    if (profile_data.empty()) {
++    if ((profile_data.empty() && db.CannotRead(Storage::BlobType::ShaderProfile, "profile")) ||
++        (device_data.empty() && db.CannotRead(Storage::BlobType::ShaderProfile, "device"))) {
++        // Another program holds the file: that says nothing about the cache. It used to be emptied here.
++        std::printf("Pipeline cache: it cannot be read right now and is left alone; shaders are compiled as the game "
++                    "needs them\n");
++        db.FinishPreload();
++        compatible = false;
++    } else if (profile_data.empty()) {
+         db.FinishPreload();
+         write_profile();
+         compatible = false;
+@@ -386,6 +508,18 @@ void PipelineCache::WarmUpThread() {
+     }
+     const auto device = instance.GetDevice();
+ 
++    // bbport: files a power cut or a frozen PC damaged are left out and removed; the game compiles
++    // what they held when it needs it. They used to end the game, at every start.
++    std::mutex damaged_mutex;
++    std::vector<std::string> damaged_files;
++    u32 not_removed = 0;
++    const auto drop = [&](Storage::BlobType type, const std::string& name, const char* extension) {
++        const bool removed = db.Remove(type, name);
++        std::scoped_lock lock{damaged_mutex};
++        not_removed += !removed;
++        damaged_files.push_back(name + extension);
++    };
++
+     // 1. The stored pipeline keys.
+     const auto names = db.ListBlobNames(Storage::BlobType::PipelineKey);
+     std::vector<StoredPipeline> stored(names.size());
+@@ -395,28 +529,16 @@ void PipelineCache::WarmUpThread() {
+         if (data.empty()) {
+             return;
+         }
+-        Serialization::Archive ar{std::move(data)};
+-        Serialization::Reader pldata{ar};
+         u32 version{};
+-        pldata.Read(version);
+-        if (version != Serialization::PipelineKeyVersion) {
++        const auto state = ReadKey(std::move(data), names[i], stored[i], version);
++        if (state == MetaState::Damaged) {
++            drop(Storage::BlobType::PipelineKey, names[i], ".key");
++        } else if (state == MetaState::Other && version && version != Serialization::PipelineKeyVersion) {
+             // A key of an older cache layout can never load again: drop it.
+             std::error_code ec;
+             std::filesystem::remove(db.Directory() / (names[i] + ".key"), ec);
+-            return;
+-        }
+-        u32 is_compute{};
+-        pldata.Read(is_compute);
+-        auto& entry = stored[i];
+-        entry.compute = is_compute != 0;
+-        if (entry.compute) {
+-            entry.ckey.Deserialize(ar);
+-            entry.csdata.Deserialize(ar);
+-        } else {
+-            entry.gkey.Deserialize(ar);
+-            entry.gsdata.Deserialize(ar);
+         }
+-        entry.parsed = true;
++        stored[i].parsed = state == MetaState::Usable;
+     });
+     const double t_keys = elapsed_ms();
+ 
+@@ -442,16 +564,24 @@ void PipelineCache::WarmUpThread() {
+     ParallelFor(stages.size(), threads, [&](size_t i) {
+         auto& stage = stages[i];
+         std::vector<u8> meta_blob;
+-        db.Load(Storage::BlobType::ShaderMeta, fmt::format("{:#018x}", stage_hashes[i]),
+-                meta_blob);
++        const auto meta_name = fmt::format("{:#018x}", stage_hashes[i]);
++        db.Load(Storage::BlobType::ShaderMeta, meta_name, meta_blob);
+         if (meta_blob.empty()) {
+             return;
+         }
+-        Serialization::Archive meta_ar{std::move(meta_blob)};
++        CacheCheck::Sum binary{};
+         stage.program = std::make_unique<Program>();
+         stage.spec.info = &stage.program->info;
+         std::optional<Shader::Gcn::FetchShaderData> unused;
+-        if (!LoadShaderMeta(meta_ar, stage.program->info, unused, stage.spec, stage.perm_idx) ||
++        const auto state = LoadShaderMeta(std::move(meta_blob), stage_hashes[i], stage.program->info,
++                                          unused, stage.spec, stage.perm_idx, binary);
++        if (state == MetaState::Damaged) {
++            stage.program.reset();
++            stage.damaged = true;
++            drop(Storage::BlobType::ShaderMeta, meta_name, ".meta");
++            return;
++        }
++        if (state == MetaState::Other ||
+             Shader::Backend::SPIRV::IsForcedShader(stage.program->info.pgm_hash) ||
+             BbFocusFix::FocusCentreShader(stage.program->info.pgm_hash)) {
+             stage.program.reset();
+@@ -467,13 +597,44 @@ void PipelineCache::WarmUpThread() {
+             return;
+         }
+         std::vector<u32> spv{};
+-        db.Load(Storage::BlobType::ShaderBinary,
+-                Serialization::ShaderBinaryName(info.pgm_hash, stage.perm_idx, "lookup"), spv);
++        const auto spv_name = Serialization::ShaderBinaryName(info.pgm_hash, stage.perm_idx, "lookup");
++        db.Load(Storage::BlobType::ShaderBinary, spv_name, spv);
+         if (spv.empty()) {
+             return;
+         }
++        const bool whole = binary.bytes
++                               ? CacheCheck::SumOf(spv.data(), spv.size() * sizeof(u32)) == binary
++                               : CacheCheck::SpirvComplete(spv);
++        if (!whole) {
++            stage.damaged = true; // its slot stays reserved for this session
++            drop(Storage::BlobType::ShaderBinary, spv_name, ".spv");
++            db.Remove(Storage::BlobType::ShaderMeta, meta_name);
++            return;
++        }
+         stage.module = CompileSPV(spv, device);
+     });
++    if (!damaged_files.empty()) {
++        // A key of a shader that was left out would wait for it at every start: the game stores a new one.
++        std::unordered_set<u64> gone;
++        for (size_t i = 0; i < stages.size(); ++i) {
++            if (stages[i].damaged) {
++                gone.insert(stage_hashes[i]);
++            }
++        }
++        for (size_t i = 0; i < stored.size(); ++i) {
++            const auto& entry = stored[i];
++            if (entry.parsed && (entry.compute ? gone.contains(entry.ckey.value)
++                                               : std::ranges::any_of(entry.gkey.stage_hashes, [&](u64 hash) {
++                                                     return hash && gone.contains(hash);
++                                                 }))) {
++                db.Remove(Storage::BlobType::PipelineKey, names[i]);
++            }
++        }
++        std::printf("Pipeline cache: %zu damaged files left out (%s%s), %u could not be removed: they are built "
++                    "again when the game needs them\n",
++                    damaged_files.size(), damaged_files.front().c_str(), damaged_files.size() > 1 ? ", ..." : "",
++                    not_removed);
++    }
+     const double t_shaders = elapsed_ms();
+     // Everything is read: an archived cache turns writable now (the game saves what it compiles).
+     db.FinishPreload();
+@@ -661,7 +822,7 @@ bool Gcn::FetchShaderData::Deserialize(Serialization::Archive& ar) {
+     fetch.Read(instance_offset_sgpr);
+     fetch.Read(attributes);
+ 
+-    return true;
++    return !ar.Failed();
+ }
+ 
+ void PersistentSrtInfo::Serialize(Serialization::Archive& ar) const {
+@@ -678,6 +839,20 @@ bool PersistentSrtInfo::Deserialize(Serialization::Archive& ar) {
+ 
+     srt.Read(this, sizeof(*this));
+ 
++    if (ar.Failed() || walker_func_size > ar.Left()) {
++        walker_func = nullptr;
++        walker_func_size = 0;
++        ar.Fail();
++        return false;
++    }
++    if (walker_func_size && ar.CurrPtr()[walker_func_size - 1] != 0xC3) {
++        // GenerateSrtProgram ends every function with a return. Half a function would be run as it is.
++        walker_func = nullptr;
++        walker_func_size = 0;
++        ar.Fail();
++        return false;
++    }
++    walker_func = nullptr; // the stored value is an address of the session that wrote the file
+     if (walker_func_size) {
+         walker_func = RegisterWalkerCode(ar.CurrPtr(), walker_func_size);
+         ar.Advance(walker_func_size);
+@@ -719,6 +894,10 @@ bool StageSpecialization::Deserialize(Serialization::Archive& ar) {
+ 
+     std::string bits{};
+     spec.Read(bits);
++    if (bits.find_first_not_of("01") != std::string::npos) { // the constructor throws on anything else
++        ar.Fail();
++        return false;
++    }
+     bitset = std::bitset<MaxStageResources>(bits);
+     if (Show23Gfx::g_show20_lod_feedback) {
+         spec.Read(lod_counter_mask);
+@@ -739,7 +918,7 @@ bool StageSpecialization::Deserialize(Serialization::Archive& ar) {
+     spec.Read(fmasks);
+     spec.Read(samplers);
+ 
+-    return true;
++    return !ar.Failed();
+ }
+ 
+ } // namespace Shader
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.h b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.h
+index 31ea4e3..db667c7 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.h
+@@ -4,6 +4,7 @@
+ #pragma once
+ 
+ #include "shader_recompiler/frontend/fetch_shader.h"
++#include "video_core/cache_check.h"
+ #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
+ #include "video_core/renderer_vulkan/vk_shader_util.h"
+ 
+@@ -18,4 +19,13 @@ void RegisterShaderMeta(const Shader::Info& info,
+                         const Shader::StageSpecialization& spec, size_t perm_hash, size_t perm_idx);
+ void RegisterShaderBinary(std::vector<u32>&& spv, u64 pgm_hash, size_t perm_idx);
+ 
++/// bbport: usable, of another cache version (left alone, as ever), or damaged (to be removed).
++enum class MetaState { Usable, Other, Damaged };
++/// Reads stored metadata of the permutation its file is named after. Registers its native code, but only checked code.
++MetaState LoadShaderMeta(std::vector<u8>&& blob, u64 perm_hash, Shader::Info& info,
++                         std::optional<Shader::Gcn::FetchShaderData>& fetch_shader_data,
++                         Shader::StageSpecialization& spec, size_t& perm_idx, CacheCheck::Sum& binary);
++/// The same for a stored pipeline key; name is its file's, without the extension.
++MetaState CheckPipelineKey(std::vector<u8> data, const std::string& name);
++
+ } // namespace Vulkan
+diff --git a/tests/fake/common/assert.h b/tests/fake/common/assert.h
+new file mode 100644
+index 0000000..222903d
+--- /dev/null
++++ b/tests/fake/common/assert.h
+@@ -0,0 +1,12 @@
++// For tests of single headers: the engine's assertions end the game, here they end the test.
++#pragma once
++#include <cstdio>
++#include <cstdlib>
++#define ASSERT_MSG(condition, ...)                                                                 \
++    do {                                                                                           \
++        if (!(condition)) {                                                                        \
++            std::fprintf(stderr, "The engine would have ended the game: %s\n", #condition);        \
++            std::exit(23);                                                                         \
++        }                                                                                          \
++    } while (false)
++#define ASSERT(condition) ASSERT_MSG(condition, "")
+diff --git a/tests/test_cache_check.cpp b/tests/test_cache_check.cpp
+new file mode 100644
+index 0000000..ec6be39
+--- /dev/null
++++ b/tests/test_cache_check.cpp
+@@ -0,0 +1,80 @@
++// Which shader cache files count as whole (video_core/cache_check.h).
++#undef NDEBUG
++#include <cassert>
++#include <concepts>
++#include <cstdio>
++#include <cstring>
++#include <vector>
++#include "common/serdes.h"
++#include "video_core/cache_check.h"
++
++using namespace CacheCheck;
++
++int main() {
++    std::vector<u8> content(300);
++    for (size_t i = 0; i < content.size(); ++i) {
++        content[i] = u8(i * 7 + 1);
++    }
++    const Sum binary = SumOf("shader", 6);
++    auto sealed = content;
++    AddSeal(sealed, binary);
++    assert(sealed.size() == content.size() + sizeof(Seal));
++    // An engine without the check reads the front and never sees the seal.
++    assert(!std::memcmp(sealed.data(), content.data(), content.size()));
++
++    Seal seal;
++    auto blob = sealed;
++    assert(TakeSeal(blob, seal) == Found::Sealed && blob == content && seal.binary == binary);
++
++    // Files from engines without a seal stay valid and unchanged.
++    blob = content;
++    assert(TakeSeal(blob, seal) == Found::Unsealed && blob == content && seal.binary.bytes == 0);
++    blob.clear();
++    assert(TakeSeal(blob, seal) == Found::Unsealed);
++
++    // One wrong byte: never "sealed". In the seal's own magic it looks unsealed; then the bytes left behind the last
++    // value (a key) or the mark at the front (metadata) give it away.
++    for (size_t i = 0; i < sealed.size(); ++i) {
++        blob = sealed;
++        blob[i] ^= 0x10;
++        const auto found = TakeSeal(blob, seal);
++        assert(found != Found::Sealed && (found != Found::Newer || i / sizeof(u32) == (sealed.size() - 44) / sizeof(u32)));
++        if (found == Found::Unsealed) {
++            assert(blob.size() > content.size());
++        }
++    }
++    // Cut off, or zeros instead of the rest.
++    for (size_t length = 0; length < sealed.size(); ++length) {
++        blob.assign(sealed.begin(), sealed.begin() + length);
++        assert(TakeSeal(blob, seal) != Found::Sealed);
++        blob = sealed;
++        std::memset(blob.data() + length, 0, blob.size() - length);
++        const bool changed = blob != sealed;
++        assert(TakeSeal(blob, seal) != Found::Sealed || !changed);
++    }
++
++    // A later engine's seal: neither used nor removed.
++    blob = sealed;
++    blob[blob.size() - sizeof(Seal) + offsetof(Seal, version)] = 2;
++    assert(TakeSeal(blob, seal) == Found::Newer && blob.size() == sealed.size());
++
++    // SPIR-V: header, then instructions of 2, 4 and 5 words, and the end of the function.
++    const std::vector<u32> spirv{0x07230203, 0x10600, 0, 9, 0, (2u << 16) | 17, 1, (4u << 16) | 71, 3, 4, 5,
++                                 (5u << 16) | 54, 6, 7, 0, 8, (1u << 16) | 56};
++    assert(SpirvComplete(spirv));
++    for (size_t length = 0; length < spirv.size(); ++length) {
++        assert(!SpirvComplete({spirv.data(), length})); // also between two instructions
++        auto zeroed = spirv;
++        std::fill(zeroed.begin() + length, zeroed.end(), 0);
++        assert(!SpirvComplete(zeroed));
++    }
++
++    // The driver's cache: at every point of a save the pair on the drive matches.
++    const Sum before = SumOf("old", 3), after = SumOf("newer", 5);
++    const DriverSums sums{.current = after, .previous = before};
++    assert(sums.Known() && sums.Matches(before) && sums.Matches(after) && !sums.Matches(SumOf("broken", 6)));
++    const DriverSums first{.current = after, .previous = {}};
++    assert(first.Matches(after) && !first.Matches(Sum{}));
++    std::puts("cache check: all checks passed");
++    return 0;
++}
+diff --git a/tests/test_cache_load.cpp b/tests/test_cache_load.cpp
+new file mode 100644
+index 0000000..91391f7
+--- /dev/null
++++ b/tests/test_cache_load.cpp
+@@ -0,0 +1,81 @@
++// Sends the metadata and pipeline keys of a real shader cache through the engine's own reader. Changes nothing in it.
++//     cache-load-test <cache folder>      (by hand: a cache holds parts of the game's shaders and is never in the repository)
++// 1. Not one good file may count as damaged, or an update would cost players their cache.
++// 2. The same files cut off, or with zeros to their end, from many places on: none may count as usable.
++#undef NDEBUG
++#include <cstdio>
++#include <filesystem>
++#include <fstream>
++#include <iterator>
++#include <memory>
++#include <optional>
++#include "video_core/renderer_vulkan/vk_pipeline_serialization.h"
++
++namespace {
++Vulkan::MetaState Read(std::vector<u8> blob, const std::filesystem::path& path) {
++    if (path.extension() == ".key") {
++        return Vulkan::CheckPipelineKey(std::move(blob), path.stem().string());
++    }
++    const u64 name = std::stoull(path.stem().string(), nullptr, 16);
++    auto program = std::make_unique<Vulkan::Program>();
++    Shader::StageSpecialization spec;
++    spec.info = &program->info;
++    std::optional<Shader::Gcn::FetchShaderData> fetch;
++    size_t index{};
++    CacheCheck::Sum binary;
++    return Vulkan::LoadShaderMeta(std::move(blob), name, program->info, fetch, spec, index, binary);
++}
++} // namespace
++
++int main(int argc, char** argv) {
++    if (argc != 2) {
++        std::puts("usage: cache-load-test <cache folder>");
++        return 2;
++    }
++    bool good = true;
++    for (const char* extension : {".meta", ".key"}) {
++        size_t files = 0, usable = 0, other = 0, damaged = 0, tried = 0, slipped = 0;
++        for (const auto& entry : std::filesystem::directory_iterator{argv[1]}) {
++            if (entry.path().extension() != extension) {
++                continue;
++            }
++            std::ifstream file{entry.path(), std::ios::binary};
++            const std::vector<u8> blob{std::istreambuf_iterator<char>{file}, {}};
++            ++files;
++            const auto state = Read(blob, entry.path());
++            usable += state == Vulkan::MetaState::Usable;
++            other += state == Vulkan::MetaState::Other;
++            if (state == Vulkan::MetaState::Damaged) {
++                ++damaged;
++                std::printf("a good file counts as damaged: %s\n", entry.path().filename().string().c_str());
++            }
++            if (files % 12) {
++                continue;
++            }
++            const size_t step = std::max<size_t>(1, blob.size() / 160);
++            for (size_t at = 0; at < blob.size(); at += at + 400 > blob.size() ? 1 : step) {
++                for (const bool zeros : {false, true}) {
++                    std::vector<u8> bad{blob.begin(), blob.begin() + at};
++                    if (zeros) {
++                        bad.resize(blob.size());
++                    }
++                    // The last value is followed by four bytes of padding in files without native code.
++                    if (bad == blob || (zeros && at + 4 >= blob.size() && blob.back() != 0xC3)) {
++                        continue;
++                    }
++                    ++tried;
++                    if (Read(bad, entry.path()) == Vulkan::MetaState::Usable) {
++                        if (++slipped <= 10) {
++                            std::printf("slipped through: %s, %s from byte %zu of %zu\n", entry.path().filename().string().c_str(),
++                                        zeros ? "zeros" : "cut off", at, blob.size());
++                        }
++                    }
++                }
++            }
++        }
++        std::printf("%zu %s files: %zu usable, %zu of another version, %zu DAMAGED; %zu damaged copies tried, %zu SLIPPED THROUGH\n",
++                    files, extension, usable, other, damaged, tried, slipped);
++        good &= files && !damaged && !slipped;
++    }
++    return !good;
++}
+diff --git a/tests/test_serdes.cpp b/tests/test_serdes.cpp
+new file mode 100644
+index 0000000..3c20c96
+--- /dev/null
++++ b/tests/test_serdes.cpp
+@@ -0,0 +1,67 @@
++// A damaged shader cache file must be reported to its reader. It used to end the game, at every start.
++// Uses only what the engine had before, so the same test shows the old behaviour (exit code 23).
++#undef NDEBUG
++#include <cassert>
++#include <concepts>
++#include <cstdio>
++#include <cstring>
++#include <string>
++#include <vector>
++#include "common/serdes.h"
++
++namespace {
++struct Values {
++    u32 number{};
++    std::string bits;
++    std::vector<u64> list;
++    u32 last{};
++};
++
++std::vector<u8> Written() {
++    Serialization::Archive ar;
++    Serialization::Writer out{ar};
++    out.Write(u32{7});
++    out.Write(std::string{"0101"});
++    out.Write(std::vector<u64>{1, 2, 3});
++    out.Write(u32{9});
++    return ar.TakeOff();
++}
++
++bool IsWhole(std::vector<u8> blob, Values& in) {
++    Serialization::Archive ar{std::move(blob)};
++    Serialization::Reader reader{ar};
++    reader.Read(in.number);
++    reader.Read(in.bits);
++    reader.Read(in.list);
++    reader.Read(in.last);
++#ifdef BB_OLD_SERDES
++    return true; // it had no way to say no
++#else
++    return !ar.Failed() && ar.IsEoS();
++#endif
++}
++} // namespace
++
++int main() {
++    const auto good = Written();
++    Values values;
++    assert(IsWhole(good, values));
++    assert(values.number == 7 && values.bits == "0101" && values.list.size() == 3 && values.last == 9);
++
++    // Cut off anywhere.
++    for (size_t length = 0; length < good.size(); ++length) {
++        Values cut;
++        assert(!IsWhole({good.begin(), good.begin() + length}, cut));
++    }
++    // Length fields with nonsense: no huge allocation, no exception, no endless loop.
++    for (const size_t at : {size_t{4}, size_t{4 + 8 + 4}}) {
++        for (const u64 length : {u64{1} << 20, u64{1} << 31, u64{1} << 40, ~u64{0}}) {
++            auto bad = good;
++            std::memcpy(bad.data() + at, &length, sizeof(length));
++            Values wrong;
++            assert(!IsWhole(bad, wrong));
++        }
++    }
++    std::puts("serdes: all checks passed");
++    return 0;
++}
+-- 
+2.50.1.windows.1
+

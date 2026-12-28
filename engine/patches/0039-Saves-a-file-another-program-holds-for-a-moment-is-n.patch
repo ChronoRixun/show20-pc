@@ -1,0 +1,440 @@
+From 7ad0ff871093755ca1afe2c05280310ae29b6363 Mon Sep 17 00:00:00 2001
+From: ChronoRixun <174843372+ChronoRixun@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 13:33:54 -0600
+Subject: [PATCH] Saves: a file another program holds for a moment is not taken
+ for missing
+
+A virus scanner, a backup or a cloud folder can hold a file right after it was written. The runtime tells a file that is only out of sight from one that is really missing, and renames over files without leaving a half state.
+---
+ gpu/CMakeLists.txt           |  15 ++++
+ src/host_path.h              |  96 ++++++++++++++++++++++
+ src/runtime_file.c           |   9 ++-
+ src/runtime_savedata.c       |  53 ++++++++++--
+ tests/test_save_unreadable.c | 151 +++++++++++++++++++++++++++++++++++
+ 5 files changed, 316 insertions(+), 8 deletions(-)
+ create mode 100644 src/host_path.h
+ create mode 100644 tests/test_save_unreadable.c
+
+diff --git a/gpu/CMakeLists.txt b/gpu/CMakeLists.txt
+index eb077c8..ff0e96a 100644
+--- a/gpu/CMakeLists.txt
++++ b/gpu/CMakeLists.txt
+@@ -301,6 +301,21 @@ endif()
+ add_executable(motion-history-test EXCLUDE_FROM_ALL ../tests/test_motion_history.cpp)
+ target_compile_options(motion-history-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+ target_include_directories(motion-history-test PRIVATE ..)
++# Locks files in a folder of its own, a new one for every run.
++add_executable(save-unreadable-test EXCLUDE_FROM_ALL ../tests/test_save_unreadable.c)
++set_target_properties(save-unreadable-test PROPERTIES C_STANDARD 11 C_EXTENSIONS OFF)
++target_compile_options(save-unreadable-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
++target_include_directories(save-unreadable-test PRIVATE ../src)
++target_link_libraries(save-unreadable-test PRIVATE ZLIB::ZLIB -pthread)
++if (WIN32)
++    target_sources(save-unreadable-test PRIVATE ../src/compat_win.c)
++    target_link_libraries(save-unreadable-test PRIVATE bcrypt)
++endif()
++enable_testing()
++add_test(NAME save-unreadable-test-folder COMMAND ${CMAKE_COMMAND} -E rm -rf ${CMAKE_CURRENT_BINARY_DIR}/save-unreadable-test-data)
++add_test(NAME save-unreadable-test COMMAND save-unreadable-test ${CMAKE_CURRENT_BINARY_DIR}/save-unreadable-test-data)
++set_tests_properties(save-unreadable-test-folder PROPERTIES FIXTURES_SETUP save-unreadable-test-data)
++set_tests_properties(save-unreadable-test PROPERTIES FIXTURES_REQUIRED save-unreadable-test-data)
+ add_executable(motion-shader-test EXCLUDE_FROM_ALL ../tests/test_motion_shaders.cpp ../tests/test_gpu_runtime_stubs.cpp)
+ target_include_directories(motion-shader-test PRIVATE shim shadps4 third_party/gcn/include)
+ target_link_libraries(motion-shader-test PRIVATE bbgpu)
+diff --git a/src/host_path.h b/src/host_path.h
+new file mode 100644
+index 0000000..8cde48f
+--- /dev/null
++++ b/src/host_path.h
+@@ -0,0 +1,96 @@
++/* Is a host file or folder really missing, or can it only not be seen?
++ * The C library does not tell: Windows' stat() calls a folder without access "no such file" (tried 2026-12-25),
++ * and so does everything behind a link whose drive is gone. A save taken for missing is created again, over the
++ * good one: its files can still be writable. */
++#ifndef BB_HOST_PATH_H
++#define BB_HOST_PATH_H
++#include <errno.h>
++#include <stdio.h>
++#include <string.h>
++#ifdef _WIN32
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#include <windows.h>
++#else
++#include <sys/stat.h>
++#include <unistd.h>
++#endif
++
++/* A virus scanner, a backup or a cloud folder holds a file for a moment, most likely right after it was written.
++ * That passes: up to HOST_TRIES times with a pause, about a second in all. */
++#define HOST_TRIES 21
++static inline void host_pause(void) {
++#ifdef _WIN32
++    Sleep(50);
++#else
++    usleep(50000);
++#endif
++}
++/* Renames a file over another one, or a folder to a free name. 0, or -1 with everything left as it was. */
++static inline int host_rename(const char *from, const char *to) {
++#ifdef _WIN32
++    DWORD attributes = GetFileAttributesA(from), flags = MOVEFILE_WRITE_THROUGH;
++    if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY)) flags |= MOVEFILE_REPLACE_EXISTING;
++    for (int tries = 1; !MoveFileExA(from, to, flags); ++tries) {
++        DWORD error = GetLastError();
++        if (tries >= HOST_TRIES || (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION && error != ERROR_LOCK_VIOLATION))
++            return -1;
++        host_pause();
++    }
++    return 0;
++#else
++    return rename(from, to);
++#endif
++}
++
++/* 1: there. 0: certainly not there. -1: nobody can tell. */
++static inline int host_look(const char *path, int *link) {
++    *link = 0;
++#ifdef _WIN32
++    DWORD attributes = GetFileAttributesA(path);
++    if (attributes == INVALID_FILE_ATTRIBUTES) {
++        DWORD error = GetLastError();
++        return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND || error == ERROR_INVALID_NAME ? 0 : -1;
++    }
++    if (!(attributes & FILE_ATTRIBUTE_REPARSE_POINT)) return 1;
++    /* The link itself answered. Does what it points to? */
++    *link = 1;
++    HANDLE target = CreateFileA(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
++                                FILE_FLAG_BACKUP_SEMANTICS, NULL);
++    if (target == INVALID_HANDLE_VALUE) return -1;
++    CloseHandle(target);
++    return 1;
++#else
++    struct stat info;
++    if (!stat(path, &info)) return 1;
++    int error = errno;
++    if (!lstat(path, &info)) { *link = 1; return -1; }
++    return error == ENOENT || error == ENOTDIR ? 0 : -1;
++#endif
++}
++static inline int host_presence(const char *path) {
++    int link, look = host_look(path, &link);
++    if (look) return look;
++    /* Missing is only certain if the nearest folder above it can be reached. */
++    char parent[1400];
++    if ((size_t)snprintf(parent, sizeof(parent), "%s", path) >= sizeof(parent)) return -1;
++    for (;;) {
++        char *slash = strrchr(parent, '/'), *back = strrchr(parent, '\\');
++        if (back && (!slash || back > slash)) slash = back;
++        if (!slash) {
++#ifdef _WIN32
++            if (parent[0] && parent[1] == ':') return -1; /* not even the drive answered */
++#endif
++            return 0; /* relative to the current folder */
++        }
++        *slash = 0;
++        if (!*parent) return 0;
++#ifdef _WIN32
++        if (parent[1] == ':' && !parent[2]) return GetFileAttributesA(strcat(parent, "/")) == INVALID_FILE_ATTRIBUTES ? -1 : 0;
++#endif
++        look = host_look(parent, &link);
++        if (look) return look > 0 ? 0 : -1;
++    }
++}
++#endif
+diff --git a/src/runtime_file.c b/src/runtime_file.c
+index b069772..769902c 100644
+--- a/src/runtime_file.c
++++ b/src/runtime_file.c
+@@ -5,6 +5,7 @@
+  * Paths containing ".." components are rejected rather than normalized. */
+ #define _GNU_SOURCE
+ #include "runtime.h"
++#include "host_path.h"
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -434,7 +435,7 @@ static int64_t do_open(const char *guest,int flags,int mode) {
+         if (flags&3) return -EISDIR;
+         if (!(dir=list_open_directory(guest,path))) return -EACCES;
+     } else if (flags&0x20000) {
+-        e=errno==ENOENT ? ENOENT : ENOTDIR;
++        e=errno==ENOENT ? host_presence(path)<0 ? EACCES : ENOENT : ENOTDIR;
+         if (e==ENOENT) { ++missing; printf("Runtime: open(%s) -> not found\n",guest); }
+         return -e;
+     } else {
+@@ -628,7 +629,11 @@ static int64_t do_stat(const char *guest,GuestStat *out) {
+     int e=translate_read(guest,path,sizeof(path),NULL);
+     if (e) return -e;
+     if (!out) return -EFAULT;
+-    if (host_stat(path,&s)) return -errno;
++    if (host_stat(path,&s)) {
++        /* Windows calls a file without access "not found"; the game would take it for a new one. */
++        int error=errno;
++        return error==ENOENT && host_presence(path)<0 ? -EACCES : -error;
++    }
+     convert_stat(&s,out); return 0;
+ }
+ static int64_t do_getdents(int fd,char *buffer,uint64_t size,int64_t *basep) {
+diff --git a/src/runtime_savedata.c b/src/runtime_savedata.c
+index f855bbb..1ebcc74 100644
+--- a/src/runtime_savedata.c
++++ b/src/runtime_savedata.c
+@@ -6,6 +6,7 @@
+  * Metadata lives beside the directory so the guest's own files are untouched. */
+ #define _GNU_SOURCE
+ #include "runtime.h"
++#include "host_path.h"
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -120,10 +121,36 @@ static int valid_name(const char *name, size_t max) {
+     for (size_t i=0;i<n;++i) if (name[i]=='/' || name[i]=='\\' || (name[i]=='.' && (i==0 || name[i-1]=='.'))) return 0;
+     return 1;
+ }
++/* Beside and renamed into place: a full disk or a power cut leaves the old title, not an empty one. */
+ static void write_param(const char *meta, const Param *p) {
++    char path[700], temp[720];
++    snprintf(path,sizeof(path),"%s/param.bin",meta);
++    snprintf(temp,sizeof(temp),"%s.tmp",path);
++    Param copy=*p; copy.mtime=time(NULL);
++    FILE *f=fopen(temp,"wb");
++    int failed=!f;
++    if (f) {
++        if (fwrite(&copy,sizeof(copy),1,f)!=1 || fflush(f) || fsync(fileno(f))) failed=1;
++        if (fclose(f)) failed=1;
++        if (!failed && host_rename(temp,path)) failed=1;
++        if (failed) remove(temp);
++    }
++    if (failed) printf("Runtime: the title of a save could NOT be written, the old one stays\n");
++}
++/* Fills p for a change of one field. 1: the title file is there but can't be read, not even after a moment; what
++ * would be written over it is unknown. */
++static int param_unreadable(const char *meta, Param *p) {
+     char path[700]; snprintf(path,sizeof(path),"%s/param.bin",meta);
+-    FILE *f=fopen(path,"wb");
+-    if (f) { Param copy=*p; copy.mtime=time(NULL); fwrite(&copy,sizeof(copy),1,f); fclose(f); }
++    for (int tries=1;;++tries) {
++        memset(p,0,sizeof(*p));
++        FILE *f=fopen(path,"rb");
++        if (f) {
++            size_t n=fread(p,sizeof(*p),1,f); int failed=n!=1 && ferror(f); fclose(f);
++            if (!failed) return 0;
++        } else if (!host_presence(path)) return 0;
++        if (tries>=HOST_TRIES) return 1;
++        host_pause();
++    }
+ }
+ static int read_param(const char *meta, Param *p) {
+     char path[700]; snprintf(path,sizeof(path),"%s/param.bin",meta);
+@@ -158,7 +185,13 @@ static int32_t mount(int32_t user, const char *title, const DirName *dir, uint32
+     snprintf(host,sizeof(host),"%s/%s",base,dir->data);
+     snprintf(meta,sizeof(meta),"%s/%s.sce_sys",base,dir->data);
+     struct stat st;
+-    int exists=!stat(host,&st) && S_ISDIR(st.st_mode);
++    /* A save that can't be looked at is not a new one: nothing is created or written over it. */
++    int presence=host_presence(host);
++    if (presence<0 || (presence && (stat(host,&st) || !S_ISDIR(st.st_mode)))) {
++        printf("Runtime: save data '%s' is there but can NOT be read: the game gets an error, nothing is written\n",dir->data);
++        return ERR_INTERNAL;
++    }
++    int exists=presence;
+     if ((mode & MODE_CREATE) && exists) return ERR_EXISTS;
+     if (!(mode & (MODE_CREATE|MODE_CREATE2)) && !exists) return ERR_NOT_FOUND;
+     pthread_mutex_lock(&lock);
+@@ -216,7 +249,13 @@ static ABI int32_t save_set_param(const MountPoint *point, uint32_t type, const
+     pthread_mutex_lock(&lock);
+     int slot=slot_of(point);
+     if (slot<0) { pthread_mutex_unlock(&lock); return ERR_NOT_MOUNTED; }
+-    Param p; read_param(slots[slot].meta,&p);
++    Param p={0};
++    if (type && param_unreadable(slots[slot].meta,&p)) {
++        /* One new field on top of zeros would cost the save its title. The save itself is not affected. */
++        printf("Runtime: the title of a save can NOT be read and is left as it is\n");
++        pthread_mutex_unlock(&lock);
++        return 0;
++    }
+     switch (type) {
+     case 0: if (size<sizeof(Param)) goto bad; memcpy(&p,buffer,sizeof(p)); break;     /* ALL */
+     case 1: snprintf(p.title,sizeof(p.title),"%.*s",(int)size,(const char *)buffer); break;
+@@ -278,7 +317,8 @@ int runtime_savedata_pick(int32_t user, const char *title, const char (*names)[3
+         snprintf(host,sizeof(host),"%s/%s",base,name);
+         snprintf(meta,sizeof(meta),"%s/%s.sce_sys",base,name);
+         struct stat st;
+-        if (stat(host,&st) || !S_ISDIR(st.st_mode)) continue;
++        int presence=host_presence(host); /* one that can't be read takes part */
++        if (!presence || (presence>0 && !stat(host,&st) && !S_ISDIR(st.st_mode))) continue;
+         read_param(meta,&p);
+         int better = which==0 ? best<0 : which==1 ? 1 : which==2 ? best<0 || p.mtime>best_param.mtime
+                    : which==3 ? best<0 || p.mtime<best_param.mtime : focus && !strncmp(focus,name,32);
+@@ -346,7 +386,8 @@ static ABI int32_t memory_setup(int32_t user, uint64_t size, const Param *param)
+     pthread_mutex_lock(&lock);
+     snprintf(memory_path,sizeof(memory_path),"%s/memory.dat",dir);
+     FILE *f=fopen(memory_path,"r+b");
+-    if (!f) f=fopen(memory_path,"w+b");
++    if (!f && host_presence(memory_path)) printf("Runtime: save data memory is there but can NOT be opened, it is left as it is\n");
++    else if (!f) f=fopen(memory_path,"w+b"); /* empties the file: only for a new one */
+     int32_t r=ERR_INTERNAL;
+     if (f) {
+         fseek(f,0,SEEK_END);
+diff --git a/tests/test_save_unreadable.c b/tests/test_save_unreadable.c
+new file mode 100644
+index 0000000..0b56c7b
+--- /dev/null
++++ b/tests/test_save_unreadable.c
+@@ -0,0 +1,151 @@
++/* A save that is there but can't be read must never be taken for a new one, and its title must survive.
++ *     save-unreadable-test <empty folder>
++ * Uses the system's own locks (icacls, a junction): Windows' stat() says "not found" for them. */
++#define _GNU_SOURCE
++#include "../src/runtime_savedata.c"
++
++static int bad;
++#define CHECK(condition) do { if (!(condition)) { \
++    fprintf(stderr, "Unreadable save regression, line %d: %s\n", __LINE__, #condition); ++bad; \
++} } while (0)
++
++static const char *user_dir;
++const char *runtime_file_user_dir(void) { return user_dir; }
++int runtime_file_mount(const char *guest, const char *host) { (void)guest; (void)host; return 0; }
++void runtime_file_unmount(const char *guest) { (void)guest; }
++uintptr_t runtime_lookup(const RuntimeExport *table, size_t count, const char *name) {
++    for (size_t i = 0; i < count; ++i)
++        if (!strcmp(table[i].name, name)) return (uintptr_t)table[i].function;
++    return 0;
++}
++
++static char saves[600];
++static void at(char *out, size_t size, const char *name) { snprintf(out, size, "%s/%s", saves, name); }
++static int run(const char *format, const char *a, const char *b) {
++    char command[2400], x[900], y[900];
++    snprintf(x, sizeof(x), "%s", a); snprintf(y, sizeof(y), "%s", b);
++#ifdef _WIN32
++    for (char *p = x; *p; ++p) if (*p == '/') *p = '\\';
++    for (char *p = y; *p; ++p) if (*p == '/') *p = '\\';
++#endif
++    snprintf(command, sizeof(command), format, x, y);
++    return system(command);
++}
++/* The folder can't be listed and the save can't be looked at; its files can still be written. */
++static void lock_save(const char *name, int on) {
++    char path[900]; at(path, sizeof(path), name);
++#ifdef _WIN32
++    if (on) CHECK(!run("icacls \"%s\" /deny *S-1-1-0:(RD) >nul & icacls \"%s\" /deny *S-1-1-0:(RA) >nul", saves, path));
++    else CHECK(!run("icacls \"%s\" /remove:d *S-1-1-0 >nul & icacls \"%s\" /remove:d *S-1-1-0 >nul", saves, path));
++#else
++    (void)path; CHECK(!chmod(saves, on ? 0 : 0755));
++#endif
++}
++static int title_is(const char *name, const char *title) {
++    char meta[940]; at(meta, sizeof(meta), name); strcat(meta, ".sce_sys");
++    Param p; return !read_param(meta, &p) && !strcmp(p.title, title);
++}
++static int32_t mount_save(const char *name, uint32_t mode, MountResult *result) {
++    DirName dir = {{0}}; snprintf(dir.data, sizeof(dir.data), "%s", name);
++    Mount2 request = {.user = 1, .dir = &dir, .mode = mode};
++    return save_mount2(&request, result);
++}
++
++#ifdef _WIN32
++static void *release_soon(void *held) { Sleep(300); CloseHandle(held); return NULL; }
++#endif
++int main(int argc, char **argv) {
++    if (argc != 2) return 2;
++    user_dir = argv[1];
++    snprintf(saves, sizeof(saves), "%s/savedata/1/CUSA35521", user_dir);
++    CHECK(!make_dirs(user_dir));
++    runtime_savedata_configure("CUSA35521");
++    CHECK(!save_initialize(NULL));
++    MountResult mounted;
++    char path[940];
++
++    /* A new save: created, named, closed. */
++    CHECK(mount_save("SETT01", MODE_CREATE2, &mounted) == 0 && mounted.status == 1);
++    CHECK(save_set_param(&mounted.point, 1, "Good", 5) == 0 && save_set_param(&mounted.point, 2, "Sub", 4) == 0);
++    CHECK(!save_umount(&mounted.point) && title_is("SETT01", "Good"));
++    CHECK(mount_save("SETT01", MODE_CREATE2, &mounted) == 0 && mounted.status == 0 && !save_umount(&mounted.point));
++    CHECK(mount_save("MISSING", MODE_RDONLY, &mounted) == ERR_NOT_FOUND);
++
++    /* Locked: an error for every way to open it. It was "created" before, with an empty title over the good one. */
++    lock_save("SETT01", 1);
++    at(path, sizeof(path), "SETT01");
++    struct stat st;
++    CHECK(stat(path, &st)); /* else the lock did not work and the rest proves nothing */
++    const uint32_t modes[] = {MODE_CREATE2, MODE_CREATE, MODE_RDONLY, 2};
++    for (size_t i = 0; i < sizeof(modes) / sizeof(*modes); ++i) {
++        int32_t error = mount_save("SETT01", modes[i], &mounted);
++        CHECK(error == ERR_INTERNAL);
++        if (!error) save_umount(&mounted.point);
++    }
++    const char names[][32] = {"SETT01", "MISSING"};
++    char picked[32] = "";
++    CHECK(runtime_savedata_pick(1, "CUSA35521", names, 2, 0, NULL, picked, NULL) == 1);
++    CHECK(!strcmp(picked, "SETT01")); /* the dialog still finds it */
++    lock_save("SETT01", 0);
++    CHECK(title_is("SETT01", "Good"));
++    CHECK(mount_save("SETT01", MODE_CREATE2, &mounted) == 0 && mounted.status == 0);
++
++#ifdef _WIN32
++    /* Another program holds the title file: nothing is written over what can't be read. */
++    at(path, sizeof(path), "SETT01.sce_sys/param.bin");
++    HANDLE held = CreateFileA(path, GENERIC_READ, FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
++    CHECK(held != INVALID_HANDLE_VALUE);
++    save_set_param(&mounted.point, 2, "New", 4);
++    CloseHandle(held);
++    CHECK(title_is("SETT01", "Good"));
++    /* The new title can't be put in place: the old one stays, and nothing is left beside it. */
++    held = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
++    CHECK(held != INVALID_HANDLE_VALUE);
++    save_set_param(&mounted.point, 1, "Other", 6);
++    CloseHandle(held);
++    CHECK(title_is("SETT01", "Good"));
++    at(path, sizeof(path), "SETT01.sce_sys/param.bin.tmp");
++    CHECK(GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES);
++#endif
++#ifdef _WIN32
++    /* A virus scanner or a cloud folder holds the title for a moment only: it is written all the same. */
++    at(path, sizeof(path), "SETT01.sce_sys/param.bin");
++    const DWORD shares[] = {FILE_SHARE_READ | FILE_SHARE_WRITE, 0};
++    for (int i = 0; i < 2; ++i) {
++        pthread_t releaser = 0;
++        held = CreateFileA(path, GENERIC_READ, shares[i], NULL, OPEN_EXISTING, 0, NULL);
++        CHECK(held != INVALID_HANDLE_VALUE && !pthread_create(&releaser, NULL, release_soon, held));
++        save_set_param(&mounted.point, 1, i ? "Second" : "First", 7);
++        CHECK(!pthread_join(releaser, NULL) && title_is("SETT01", i ? "Second" : "First"));
++    }
++    CHECK(host_presence("C:/what?/name") == 0);
++#endif
++    CHECK(save_set_param(&mounted.point, 1, "Other", 6) == 0 && title_is("SETT01", "Other"));
++    CHECK(!save_umount(&mounted.point));
++
++    /* Save memory that can't be opened keeps its content. */
++    CHECK(!memory_setup(1, 4096, NULL) && !memory_set(1, "abcd", 4, 0));
++#ifdef _WIN32
++    held = CreateFileA(memory_path, GENERIC_READ, FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
++    CHECK(held != INVALID_HANDLE_VALUE);
++    CHECK(memory_setup(1, 4096, NULL) == ERR_INTERNAL);
++    CloseHandle(held);
++    char content[4] = {0};
++    CHECK(!memory_setup(1, 4096, NULL) && !memory_get(1, content, 4, 0) && !memcmp(content, "abcd", 4));
++
++    /* The player moved the saves behind a junction, and what it points to is gone. */
++    char elsewhere[900], link[900];
++    snprintf(elsewhere, sizeof(elsewhere), "%s/elsewhere", user_dir);
++    snprintf(link, sizeof(link), "%s/linked", user_dir);
++    CHECK(!mkdir(elsewhere, 0755) && !run("mklink /J \"%s\" \"%s\" >nul", link, elsewhere));
++    snprintf(path, sizeof(path), "%s/CUSA35521/SETT01", link);
++    CHECK(host_presence(link) == 1 && host_presence(path) == 0);
++    CHECK(RemoveDirectoryA(elsewhere));
++    CHECK(host_presence(link) == -1 && host_presence(path) == -1);
++    CHECK(host_presence("Q:/no such drive/folder") == (GetFileAttributesA("Q:/") == INVALID_FILE_ATTRIBUTES ? -1 : 0));
++#endif
++    snprintf(path, sizeof(path), "%s/really/not/there", user_dir);
++    CHECK(host_presence(path) == 0 && host_presence(user_dir) == 1);
++    fprintf(stderr, bad ? "%d checks failed\n" : "unreadable saves: all checks passed\n", bad);
++    return bad != 0;
++}
+-- 
+2.50.1.windows.1
+

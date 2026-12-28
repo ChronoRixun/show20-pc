@@ -1,0 +1,85 @@
+From 81f456a2d7a2d74de2d0b2d897400a96d9f18ba7 Mon Sep 17 00:00:00 2001
+From: ChronoRixun <174843372+ChronoRixun@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 15:15:00 -0600
+Subject: [PATCH] A shader's write is pending until its own packet has run, not
+ until the ones before it have
+
+The write was noted with the position before its packet was handed over, so it counted as done as soon as the recording thread had caught up with the packets before. The next packet could then copy a small table (up to 16 KiB) from guest memory that this one was about to write. Only possible while the range wasn't marked as written by the GPU yet and the recording thread had caught up. Found by reading; the compute queue waited before every packet, which hid it there. Not built.
+---
+ .../renderer_vulkan/vk_rasterizer.cpp          | 18 +++++++++++++++---
+ .../video_core/renderer_vulkan/vk_rasterizer.h |  5 ++++-
+ 2 files changed, 19 insertions(+), 4 deletions(-)
+
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 0bca3d7..c5af186 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -737,12 +737,16 @@ bool Rasterizer::IsGpuSideThreadId(u32 tid) const {
+     return tid == liverpool->GetGpuCommandProcessorThreadId();
+ }
+ 
+-void Rasterizer::NotePendingGpuWrite(VAddr address, u64 size) {
++void Rasterizer::NotePendingGpuWrite(VAddr address, u64 size, bool committed) {
+     if (!draw_pipe || !size) {
+         return;
+     }
+     // Draws write the same buffers over and over: an entry for the range only moves on.
+-    const u64 position = draw_pipe->Head();
++    // A write of the packet still being built is done when that packet has run, and where it
++    // ends is only known after Commit() (PostDraw sets it then). Head() is its start: taken
++    // instead, the write counted as done as soon as the packets before it had run.
++    const u64 position = committed ? draw_pipe->Head() : NotCommitted;
++    uncommitted_writes |= !committed;
+     const VAddr end = address + size;
+     for (auto& write : pending_writes) {
+         if (address <= write.end && write.begin <= end) {
+@@ -831,7 +835,7 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
+         }
+         const u64 size = memory->ClampRangeSize(address, vsharp.GetSize());
+         if (desc.is_written) {
+-            NotePendingGpuWrite(address, size);
++            NotePendingGpuWrite(address, size, false);
+             continue;
+         }
+         // The stream path of BufferCache::ObtainBuffer, taken here: small, read-only, not
+@@ -985,6 +989,14 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
+     }
+     dirty.Clear();
+     draw_pipe->Commit(static_cast<u32>(out - start));
++    if (uncommitted_writes) {
++        for (auto& write : pending_writes) {
++            if (write.position == NotCommitted) {
++                write.position = draw_pipe->Head();
++            }
++        }
++        uncommitted_writes = false;
++    }
+     PrintPipeStats();
+ }
+ 
+diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+index 5898a96..8c12761 100644
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -128,7 +128,8 @@ public:
+     void RetireSubmission();
+     /// Stage A: guest memory the recording thread will write for work handed to it (storage
+     /// buffers, DMA, WriteData, fences); constants overlapping it are bound there, not copied here.
+-    void NotePendingGpuWrite(VAddr address, u64 size);
++    /// `committed`: the packet that writes has been handed over already.
++    void NotePendingGpuWrite(VAddr address, u64 size, bool committed = true);
+     /// bbport: small buffers (up to 64 bytes) a compute shader writes are read by the game's CPU
+     /// code (the auto-exposure multiplier of Uncharted, among others). The dispatch notes them and
+     /// the next end-of-pipe event copies them to guest memory (BB_READBACK_SMALL_BUFFERS=0: off).
+@@ -589,6 +590,8 @@ private:
+         u64 position;
+     };
+     std::vector<PendingWrite> pending_writes;
++    static constexpr u64 NotCommitted = ~u64{0}; ///< PendingWrite::position, never reached
++    bool uncommitted_writes = false;
+     VAddr pending_min = ~VAddr{0}, pending_max = 0; ///< bounds of pending_writes
+     u32 pending_checks = 0;
+     u64 proxy_samples = 0; ///< texture bindings that read a scene proxy (statistics)
+-- 
+2.50.1.windows.1
+

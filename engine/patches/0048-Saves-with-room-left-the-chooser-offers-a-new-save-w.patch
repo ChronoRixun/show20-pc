@@ -1,0 +1,70 @@
+From 98e12d7aea1f7f6109326b0f4d58affc44e43be4 Mon Sep 17 00:00:00 2001
+From: ChronoRixun <174843372+ChronoRixun@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 14:59:40 -0600
+Subject: [PATCH] Saves: with room left the chooser offers a new save; when all
+ places are taken the player chooses which one goes
+
+---
+ src/runtime_services.c  | 10 ++++------
+ tests/test_saved_load.c |  5 +++++
+ 2 files changed, 9 insertions(+), 6 deletions(-)
+
+diff --git a/src/runtime_services.c b/src/runtime_services.c
+index 34f2f65..208dc75 100644
+--- a/src/runtime_services.c
++++ b/src/runtime_services.c
+@@ -330,14 +330,14 @@ static void save_list(const unsigned char *param) {
+     memcpy(&count,items+24,4); memcpy(&new_item,items+32,8); memcpy(&focus_pos,items+40,4);
+     memcpy(&focus,items+48,8);
+     int offer_new=type==1 && new_item;
+-    if (focus_pos==0 && offer_new) {
++    if (offer_new) { /* never an existing one while there is room, wherever the game puts its cursor */
+         save_dialog.pick=0;
+     } else {
+         uint32_t found;
+         RuntimeSaveDataEntry *entries=runtime_savedata_list(user,title,names,count,&found);
+         int selected=save_list_focus(entries,found,focus_pos,focus);
+-        /* Saving without a new save on offer: all places are taken. The player chooses which one goes, not we. */
+-        if (found>1 && (type==2 || (type==1 && !offer_new))) {
++        /* Also when saving: all places are taken then, and the player chooses which one goes, not we. */
++        if (found>1) {
+             if (open_load_list(entries,found,selected<0 ? 0 : (uint32_t)selected,type==1)) {
+                 printf("Runtime: SaveDataDialog list (%s, %u slots, focus %u): awaiting selection\n",
+                        type==1 ? "save, no free slot" : "load",found,focus_pos);
+@@ -346,8 +346,6 @@ static void save_list(const unsigned char *param) {
+             puts("Runtime: SaveDataDialog chooser unavailable; cancelled");
+         } else if (selected>=0) {
+             save_list_choose(&entries[selected]);
+-        } else if (offer_new) {
+-            save_dialog.pick=0;
+         }
+         free(entries);
+     }
+@@ -389,7 +387,7 @@ static ABI int32_t save_status(void) {
+         if (selected>=0 && (uint32_t)selected<save_dialog.count) {
+             save_list_choose(&save_dialog.entries[selected]);
+             printf("Runtime: SaveDataDialog confirmed row %d: %.32s\n",selected+1,save_dialog.dir);
+-        }
++        } else puts("Runtime: SaveDataDialog list cancelled, nothing is loaded or saved");
+         close_load_list();
+     }
+     return dialogs[2].status=3;
+diff --git a/tests/test_saved_load.c b/tests/test_saved_load.c
+index 7cb9bd8..5eab0de 100644
+--- a/tests/test_saved_load.c
++++ b/tests/test_saved_load.c
+@@ -242,6 +242,11 @@ int main(int argc, char **argv) {
+     items.new_item = &items;
+     start(&items, 1);
+     expect_result(0, "", "untouched"); /* with a place left: a new save, no list */
++    items.focus_pos = 6; /* also with the cursor on an existing one */
++    items.focus = slots[2];
++    start(&items, 1);
++    expect_result(0, "", "untouched");
++    items.focus_pos = 0;
+     items.new_item = NULL;
+     items.names = slots + 2;
+     items.count = 1;
+-- 
+2.50.1.windows.1
+

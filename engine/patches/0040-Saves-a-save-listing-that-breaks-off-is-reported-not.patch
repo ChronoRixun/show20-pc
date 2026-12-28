@@ -1,0 +1,742 @@
+From dbe7ffda97d5f6675a87ffefa4c249dd7bafa2c5 Mon Sep 17 00:00:00 2001
+From: ChronoRixun <174843372+ChronoRixun@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 13:33:55 -0600
+Subject: [PATCH] Saves: a save listing that breaks off is reported, not taken
+ as complete
+
+---
+ gpu/CMakeLists.txt        |  20 +++++
+ src/dir_list.h            |  89 +++++++++++++++++++
+ src/runtime_file.c        | 107 ++++++++++++-----------
+ src/runtime_savedata.c    |  98 ++++++++++++++++-----
+ tests/dir_list_fault.h    |  32 +++++++
+ tests/test_dir_listing.c  |  79 +++++++++++++++++
+ tests/test_save_listing.c | 179 ++++++++++++++++++++++++++++++++++++++
+ 7 files changed, 531 insertions(+), 73 deletions(-)
+ create mode 100644 src/dir_list.h
+ create mode 100644 tests/dir_list_fault.h
+ create mode 100644 tests/test_dir_listing.c
+ create mode 100644 tests/test_save_listing.c
+
+diff --git a/gpu/CMakeLists.txt b/gpu/CMakeLists.txt
+index ff0e96a..d659717 100644
+--- a/gpu/CMakeLists.txt
++++ b/gpu/CMakeLists.txt
+@@ -322,6 +322,26 @@ target_link_libraries(motion-shader-test PRIVATE bbgpu)
+ add_executable(show20-skinning-test EXCLUDE_FROM_ALL ../tests/test_show20_skinning.cpp ../tests/test_gpu_runtime_stubs.cpp)
+ target_include_directories(show20-skinning-test PRIVATE shim shadps4 third_party/gcn/include)
+ target_link_libraries(show20-skinning-test PRIVATE bbgpu)
++# Both include the source under test, with a fault in the directory listing.
++add_executable(save-listing-test EXCLUDE_FROM_ALL ../tests/test_save_listing.c)
++add_executable(dir-listing-test EXCLUDE_FROM_ALL ../tests/test_dir_listing.c)
++target_link_libraries(save-listing-test PRIVATE ZLIB::ZLIB)
++enable_testing()
++foreach(listing_test save-listing-test dir-listing-test)
++    set_target_properties(${listing_test} PROPERTIES C_STANDARD 11 C_EXTENSIONS OFF)
++    target_compile_options(${listing_test} PRIVATE -UNDEBUG -Wall -Wextra -Werror)
++    target_include_directories(${listing_test} PRIVATE ../src ../tests)
++    target_link_libraries(${listing_test} PRIVATE -pthread)
++    if (WIN32)
++        target_sources(${listing_test} PRIVATE ../src/compat_win.c)
++        target_link_libraries(${listing_test} PRIVATE bcrypt)
++    endif()
++    # A new folder for every run: the tests need an empty one.
++    add_test(NAME ${listing_test}-folder COMMAND ${CMAKE_COMMAND} -E rm -rf ${CMAKE_CURRENT_BINARY_DIR}/${listing_test}-data)
++    add_test(NAME ${listing_test} COMMAND ${listing_test} ${CMAKE_CURRENT_BINARY_DIR}/${listing_test}-data)
++    set_tests_properties(${listing_test}-folder PROPERTIES FIXTURES_SETUP ${listing_test}-data)
++    set_tests_properties(${listing_test} PROPERTIES FIXTURES_REQUIRED ${listing_test}-data)
++endforeach()
+ add_executable(ui-composition-test EXCLUDE_FROM_ALL ../tests/test_ui_composition.cpp)
+ target_compile_options(ui-composition-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+ target_include_directories(ui-composition-test PRIVATE ..)
+diff --git a/src/dir_list.h b/src/dir_list.h
+new file mode 100644
+index 0000000..9a52f39
+--- /dev/null
++++ b/src/dir_list.h
+@@ -0,0 +1,89 @@
++/* Lists a host directory and says whether the listing reached its end.
++ * readdir() reports an end and a failure the same way unless errno is watched, and MinGW's opendir()
++ * calls a folder without access "not found". A caller that must not take an unreadable folder for an
++ * empty one (the player's saves) needs the difference. */
++#ifndef BB_DIR_LIST_H
++#define BB_DIR_LIST_H
++#include <errno.h>
++#include <stdio.h>
++#ifdef _WIN32
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#include <windows.h>
++int compat_errno_from_win32(unsigned long error);
++/* Replaced by tests/test_save_listing.c: a listing that breaks off cannot be made on a healthy drive. */
++#ifndef DIR_LIST_FIRST
++#define DIR_LIST_FIRST(pattern, entry) FindFirstFileW(pattern, entry)
++#define DIR_LIST_NEXT(find, entry) FindNextFileW(find, entry)
++#endif
++#else
++#include <dirent.h>
++#include <fcntl.h>
++#include <sys/stat.h>
++#ifndef DIR_LIST_NEXT
++#define DIR_LIST_NEXT(directory) readdir(directory)
++#endif
++#endif
++
++/* type as in a FreeBSD dirent: 4 directory, 8 file, 10 link, 0 unknown (always 0 on Windows).
++ * A result other than 0 ends the listing and is returned: an errno value. */
++typedef int (*DirListEntry)(void *context, const char *name, unsigned char type);
++
++/* 0: every entry was seen, "." and ".." included. ENOENT: there is no such folder. Anything else: the
++ * folder is there but could not be read, or not to its end. */
++static inline int dir_list(const char *path, DirListEntry entry, void *context) {
++#ifdef _WIN32
++    /* The wide functions: the others end the listing with an error at a name that needs more than 259 bytes in
++     * UTF-8, 87 Korean or Japanese characters. One such name must not hide everything else. */
++    char pattern[1400];
++    int length = snprintf(pattern, sizeof(pattern), "%s/*", path);
++    if (length < 0 || (size_t)length >= sizeof(pattern)) return ENAMETOOLONG;
++    WCHAR wide[1400];
++    if (!MultiByteToWideChar(CP_UTF8, 0, pattern, -1, wide, 1400)) return EIO;
++    WIN32_FIND_DATAW found;
++    HANDLE find = DIR_LIST_FIRST(wide, &found);
++    if (find == INVALID_HANDLE_VALUE) {
++        DWORD error = GetLastError();
++        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return ENOENT;
++        /* A network drive that is gone is not an empty folder. */
++        int code = compat_errno_from_win32(error);
++        return code && code != ENOENT ? code : EIO;
++    }
++    int result = 0;
++    do {
++        char name[MAX_PATH * 3 + 1];
++        if (!WideCharToMultiByte(CP_UTF8, 0, found.cFileName, -1, name, sizeof(name), NULL, NULL)) { result = EIO; break; }
++        result = entry(context, name, 0);
++    } while (!result && DIR_LIST_NEXT(find, &found));
++    if (!result) { /* DIR_LIST_NEXT said no */
++        DWORD error = GetLastError();
++        if (error != ERROR_NO_MORE_FILES) {
++            result = compat_errno_from_win32(error);
++            if (!result || result == ENOENT) result = EIO;
++        }
++    }
++    FindClose(find);
++    return result;
++#else
++    DIR *directory = opendir(path);
++    if (!directory) return errno ? errno : EIO;
++    int result = 0;
++    for (;;) {
++        errno = 0;
++        struct dirent *found = DIR_LIST_NEXT(directory);
++        if (!found) { result = errno; if (result == ENOENT) result = EIO; break; }
++        unsigned char type = found->d_type;
++        if (type == DT_LNK || type == DT_UNKNOWN) {
++            struct stat info;
++            if (!fstatat(dirfd(directory), found->d_name, &info, 0))
++                type = S_ISDIR(info.st_mode) ? DT_DIR : S_ISREG(info.st_mode) ? DT_REG : type;
++        }
++        type = type == DT_DIR ? 4 : type == DT_REG ? 8 : type == DT_LNK ? 10 : 0;
++        if ((result = entry(context, found->d_name, type))) break;
++    }
++    closedir(directory);
++    return result;
++#endif
++}
++#endif
+diff --git a/src/runtime_file.c b/src/runtime_file.c
+index 769902c..06e5c74 100644
+--- a/src/runtime_file.c
++++ b/src/runtime_file.c
+@@ -5,6 +5,8 @@
+  * Paths containing ".." components are rejected rather than normalized. */
+ #define _GNU_SOURCE
+ #include "runtime.h"
++#include "dir_list.h"
++#include <stdatomic.h>
+ #include "host_path.h"
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -304,59 +306,50 @@ static int host_flags(int flags) {
+ }
+ static void free_listing(Listing *l) { if (l) { free(l->names); free(l->offsets); free(l->types); free(l); } }
+ /* inherited_tx4: the second layer contributes only .TX4 names (the art overlay). */
+-static Listing *list_directory(const char *path,const char *inherited,int inherited_tx4) {
+-    DIR *d=opendir(path);
+-    if (!d) return NULL;
+-    Listing *l=calloc(1,sizeof(*l));
+-    size_t capacity=0,bytes=0,cap_names=0;
+-    struct dirent *e;
+-    size_t preferred_count=0;
+-    while (l) {
+-        e=readdir(d);
+-        if (!e) {
+-            closedir(d);
+-            if (!inherited) return l;
+-            path=inherited;
+-            inherited=NULL;
+-            preferred_count=l->count;
+-            if (!(d=opendir(path))) return l;
+-            continue;
+-        }
+-        if (preferred_count && inherited_tx4) {
+-            size_t length=strlen(e->d_name);
+-            if (length<5 || strcasecmp(e->d_name+length-4,".TX4")) continue;
+-        }
+-        size_t i=0;
+-        while (i<preferred_count && strcasecmp(l->names+l->offsets[i],e->d_name)) ++i;
+-        if (i<preferred_count) continue;
+-        size_t n=strlen(e->d_name)+1;
+-        if (l->count==capacity) {
+-            capacity=capacity ? capacity*2 : 64;
+-            l->offsets=realloc(l->offsets,capacity*sizeof(size_t));
+-            l->types=realloc(l->types,capacity);
+-        }
+-        if (bytes+n>cap_names) { cap_names=(bytes+n)*2; l->names=realloc(l->names,cap_names); }
+-        if (!l->offsets || !l->types || !l->names) { fputs("Out of memory listing directory\n",stderr); exit(1); }
+-        memcpy(l->names+bytes,e->d_name,n);
+-        l->offsets[l->count]=bytes;
++typedef struct { Listing *l; const char *path; size_t capacity,bytes,cap_names,preferred_count; int tx4; } ListContext;
++static int list_entry(void *context,const char *name,unsigned char type) {
++    ListContext *c=context;
++    Listing *l=c->l;
++    if (c->preferred_count && c->tx4) {
++        size_t length=strlen(name);
++        if (length<5 || strcasecmp(name+length-4,".TX4")) return 0;
++    }
++    size_t i=0;
++    while (i<c->preferred_count && strcasecmp(l->names+l->offsets[i],name)) ++i;
++    if (i<c->preferred_count) return 0;
++    size_t n=strlen(name)+1;
++    if (l->count==c->capacity) {
++        c->capacity=c->capacity ? c->capacity*2 : 64;
++        l->offsets=realloc(l->offsets,c->capacity*sizeof(size_t));
++        l->types=realloc(l->types,c->capacity);
++    }
++    if (c->bytes+n>c->cap_names) { c->cap_names=(c->bytes+n)*2; l->names=realloc(l->names,c->cap_names); }
++    if (!l->offsets || !l->types || !l->names) { fputs("Out of memory listing directory\n",stderr); exit(1); }
++    memcpy(l->names+c->bytes,name,n);
++    l->offsets[l->count]=c->bytes;
+ #ifdef _WIN32
+-        /* MinGW's dirent has no d_type. */
+-        char child[1100]; HostStat entry;
+-        snprintf(child,sizeof(child),"%s/%s",path,e->d_name);
+-        l->types[l->count]=host_stat(child,&entry) ? 0 : S_ISDIR(entry.st_mode) ? 4 : S_ISREG(entry.st_mode) ? 8 : 0;
+-#else
+-        unsigned char type=e->d_type;
+-        if (type==DT_LNK || type==DT_UNKNOWN) {
+-            struct stat entry;
+-            if (!fstatat(dirfd(d),e->d_name,&entry,0))
+-                type=S_ISDIR(entry.st_mode) ? DT_DIR : S_ISREG(entry.st_mode) ? DT_REG : type;
+-        }
+-        l->types[l->count]=type==DT_DIR ? 4 : type==DT_REG ? 8 : type==DT_LNK ? 10 : 0;
++    char child[1300]; HostStat entry;
++    snprintf(child,sizeof(child),"%s/%s",c->path,name);
++    type=host_stat(child,&entry) ? 0 : S_ISDIR(entry.st_mode) ? 4 : S_ISREG(entry.st_mode) ? 8 : 0;
+ #endif
+-        ++l->count; bytes+=n;
++    l->types[l->count++]=type;
++    c->bytes+=n;
++    return 0;
++}
++/* NULL if a folder can't be read to its end: a shortened list would look complete to the game. */
++static Listing *list_directory(const char *path,const char *inherited,int inherited_tx4) {
++    ListContext c={.l=calloc(1,sizeof(Listing)),.path=path};
++    if (!c.l) return NULL;
++    int error=dir_list(path,list_entry,&c);
++    if (!error && inherited) {
++        c.path=inherited; c.preferred_count=c.l->count; c.tx4=inherited_tx4;
++        error=dir_list(inherited,list_entry,&c);
++        if (error==ENOENT) error=0; /* the lower layer does not have this folder */
+     }
+-    closedir(d);
+-    return l;
++    if (!error) return c.l;
++    free(c.l->names); free(c.l->offsets); free(c.l->types); free(c.l);
++    errno=error;
++    return NULL;
+ }
+ static void convert_stat(const HostStat *s,GuestStat *g) {
+     memset(g,0,sizeof(*g));
+@@ -433,7 +426,11 @@ static int64_t do_open(const char *guest,int flags,int mode) {
+     int host=-1;
+     if (!host_stat(path,&s) && S_ISDIR(s.st_mode)) {
+         if (flags&3) return -EISDIR;
+-        if (!(dir=list_open_directory(guest,path))) return -EACCES;
++        if (!(dir=list_open_directory(guest,path))) {
++            static atomic_uint lines;
++            if (atomic_fetch_add(&lines,1)<100) printf("Runtime: the folder %s could NOT be listed (%s)\n",guest,strerror(errno));
++            return -EACCES;
++        }
+     } else if (flags&0x20000) {
+         e=errno==ENOENT ? host_presence(path)<0 ? EACCES : ENOENT : ENOTDIR;
+         if (e==ENOENT) { ++missing; printf("Runtime: open(%s) -> not found\n",guest); }
+@@ -671,7 +668,13 @@ static int64_t path_op(const char *guest,int op,int mode) {
+     int e=translate(guest,path,sizeof(path));
+     if (e) return -e;
+     int r= op==0 ? mkdir(path,mode ? mode : 0755) : op==1 ? rmdir(path) : unlink(path);
+-    return r ? -errno : 0;
++    int error=r ? errno : 0;
++    if (op && !strncmp(guest,"/savedata",9)) {
++        static atomic_uint lines;
++        if (atomic_fetch_add(&lines,1)<100)
++            printf("Runtime: the game deletes %s in a save: %s\n",guest,error ? strerror(error) : "done");
++    }
++    return -error;
+ }
+ static int64_t do_rename(const char *from,const char *to) {
+     if (game_path(from) || game_path(to)) return -EROFS;
+diff --git a/src/runtime_savedata.c b/src/runtime_savedata.c
+index 1ebcc74..9bba3ac 100644
+--- a/src/runtime_savedata.c
++++ b/src/runtime_savedata.c
+@@ -6,6 +6,7 @@
+  * Metadata lives beside the directory so the guest's own files are untouched. */
+ #define _GNU_SOURCE
+ #include "runtime.h"
++#include "dir_list.h"
+ #include "host_path.h"
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -156,19 +157,21 @@ static int read_param(const char *meta, Param *p) {
+     char path[700]; snprintf(path,sizeof(path),"%s/param.bin",meta);
+     memset(p,0,sizeof(*p));
+     FILE *f=fopen(path,"rb");
+-    if (!f) return -1;
+-    size_t n=fread(p,sizeof(*p),1,f); fclose(f);
+-    struct stat st;
++    size_t n=0;
++    if (f) { n=fread(p,sizeof(*p),1,f); fclose(f); }
++    struct stat st; /* also for one that can't be opened: without a date the save would sort as the oldest */
+     if (!stat(path,&st)) p->mtime=st.st_mtime;
+     return n==1 ? 0 : -1;
+ }
+ #ifdef _WIN32
+-static void remove_tree(const char *path) { compat_remove_tree(path); }
++static int remove_tree(const char *path) { return compat_remove_tree(path); }
+ #else
+ static int remove_entry(const char *path, const struct stat *st, int flag, struct FTW *ftw) {
+     (void)st; (void)flag; (void)ftw; return remove(path);
+ }
+-static void remove_tree(const char *path) { nftw(path,remove_entry,16,FTW_DEPTH|FTW_PHYS); }
++static int remove_tree(const char *path) {
++    return nftw(path,remove_entry,16,FTW_DEPTH|FTW_PHYS) && errno!=ENOENT ? -1 : 0;
++}
+ #endif
+ 
+ static ABI int32_t save_initialize(const void *param) { (void)param; initialized=1; return 0; }
+@@ -295,9 +298,22 @@ static ABI int32_t save_delete(const Delete *d) {
+     snprintf(meta,sizeof(meta),"%s/%s.sce_sys",base,d->dir->data);
+     struct stat st;
+     if (stat(host,&st)) return ERR_NOT_FOUND;
+-    remove_tree(host);
+-    remove_tree(meta);
+-    printf("Runtime: save data '%s' deleted\n",d->dir->data);
++    printf("Runtime: the game deletes save data '%s'\n",d->dir->data);
++    /* Renamed first: that fails as a whole if a file in it is in use, instead of leaving half a save. The search
++     * passes over names with a dot at the front; what could not be removed goes with a later deletion. */
++    char gone[700];
++    for (int n=0;n<100;++n) {
++        snprintf(gone,sizeof(gone),"%s/.deleted%d-%s",base,n,d->dir->data);
++        remove_tree(gone);
++        if (!host_presence(gone)) break;
++    }
++    int failed=host_rename(host,gone)!=0;
++    if (!failed) { remove_tree(gone); remove_tree(meta); }
++    if (!failed) printf("Runtime: save data '%s' deleted%s\n",d->dir->data,
++                        host_presence(gone) ? "; some of its files are in use and go later" : "");
++    /* The game is still told that it worked, as before: how it takes a failure here has not been tried. */
++    else printf("Runtime: save data '%s' could NOT be deleted, a file is in use or protected: it is left as it was\n",
++                d->dir->data);
+     return 0;
+ }
+ /* An existing slot of a save list (slots that do not exist are not listed, as on the console):
+@@ -344,24 +360,64 @@ static int compare(const void *a, const void *b) {
+           : strcmp(x->name,y->name);
+     return sort_order ? -c : c;
+ }
++typedef struct { const SearchCond *cond; const char *base; Entry *entries; size_t count, capacity; } Search;
++static int search_entry(void *context, const char *name, unsigned char type) {
++    (void)type;
++    Search *s=context;
++    size_t n=strlen(name);
++    if (name[0]=='.' || n>=32 || (n>8 && !strcmp(name+n-8,".sce_sys"))) return 0;
++    if (s->cond->dir && s->cond->dir->data[0] && !like(name,s->cond->dir->data)) return 0;
++    if (s->count==s->capacity) {
++        size_t capacity=s->capacity ? s->capacity*2 : 16;
++        Entry *grown=realloc(s->entries,capacity*sizeof(*grown));
++        if (!grown) return ENOMEM;
++        s->entries=grown; s->capacity=capacity;
++    }
++    Entry *entry=&s->entries[s->count++];
++    snprintf(entry->name,sizeof(entry->name),"%s",name);
++    char meta[680]; snprintf(meta,sizeof(meta),"%s/%s.sce_sys",s->base,name);
++    /* A save whose title can't be read stays in the list, without the title. */
++    read_param(meta,&entry->param);
++    return 0;
++}
++/* One line when the answer changes, so a player's log shows whether the saves were found. */
++static void note_search(const char *serial, const char *pattern, int error, size_t count) {
++    static char last_pattern[40];
++    static size_t last_count;
++    static int last_error=-1;
++    static unsigned lines, error_lines; /* counted apart: many searches must not silence a later error */
++    if (error==last_error && count==last_count && !strcmp(pattern,last_pattern)) return;
++    last_error=error; last_count=count;
++    snprintf(last_pattern,sizeof(last_pattern),"%s",pattern);
++    if (error) {
++        if (error_lines++<100)
++            printf("Runtime: the save folder of %s could NOT be read (%s): the game gets an error, not an empty list\n",
++                   serial,strerror(error));
++    } else if (lines++<100)
++        printf("Runtime: save search of %s for '%s': %zu found\n",serial,pattern,count);
++}
+ static ABI int32_t save_search(const SearchCond *cond, SearchResult *result) {
+     if (!initialized) return ERR_NOT_INITIALIZED;
+     if (!cond || !result) return ERR_PARAMETER;
+     char base[600];
+-    root(cond->user,cond->title ? cond->title->data : NULL,base,sizeof(base));
+-    Entry *entries=NULL; size_t count=0, capacity=0;
+-    DIR *d=opendir(base);
+-    for (struct dirent *e; d && (e=readdir(d));) {
+-        size_t n=strlen(e->d_name);
+-        if (e->d_name[0]=='.' || n>=32 || (n>8 && !strcmp(e->d_name+n-8,".sce_sys"))) continue;
+-        if (cond->dir && cond->dir->data[0] && !like(e->d_name,cond->dir->data)) continue;
+-        if (count==capacity) { capacity=capacity ? capacity*2 : 16; entries=realloc(entries,capacity*sizeof(*entries)); }
+-        snprintf(entries[count].name,32,"%s",e->d_name);
+-        char meta[680]; snprintf(meta,sizeof(meta),"%s/%s.sce_sys",base,e->d_name);
+-        read_param(meta,&entries[count].param);
+-        ++count;
++    const char *serial=cond->title && cond->title->data[0] ? cond->title->data : NULL;
++    root(cond->user,serial,base,sizeof(base));
++    Search found={.cond=cond,.base=base};
++    int error=dir_list(base,search_entry,&found);
++    /* No save folder yet is a new player. One behind a link whose drive is gone is not, nor is a user folder that
++     * vanished: the engine made it at the start. */
++    if (error==ENOENT) error=host_presence(base) || host_presence(runtime_file_user_dir())!=1 ? EIO : 0;
++    char pattern[33]="%";
++    if (cond->dir && cond->dir->data[0]) snprintf(pattern,sizeof(pattern),"%.32s",cond->dir->data);
++    pthread_mutex_lock(&lock);
++    note_search(serial ? serial : title_id,pattern,error,found.count);
++    pthread_mutex_unlock(&lock);
++    if (error) {
++        free(found.entries);
++        result->hits=result->set_count=0;
++        return ERR_INTERNAL;
+     }
+-    if (d) closedir(d);
++    Entry *entries=found.entries; size_t count=found.count;
+     sort_key=cond->key; sort_order=cond->order;
+     if (count) qsort(entries,count,sizeof(*entries),compare);
+     result->hits=(uint32_t)count;
+diff --git a/tests/dir_list_fault.h b/tests/dir_list_fault.h
+new file mode 100644
+index 0000000..299a0e6
+--- /dev/null
++++ b/tests/dir_list_fault.h
+@@ -0,0 +1,32 @@
++/* Makes a directory listing fail where a healthy drive does not: include before the source under test. */
++#ifndef BB_DIR_LIST_FAULT_H
++#define BB_DIR_LIST_FAULT_H
++/* 0: no fault. 1: the folder can't be opened (Windows: access denied). 2 and more: breaks off after that many entries, less one. */
++static int fault_after;
++static int fault_seen;
++#ifdef _WIN32
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#include <windows.h>
++static HANDLE fault_first(const WCHAR *pattern, WIN32_FIND_DATAW *entry) {
++    fault_seen = 1;
++    if (fault_after == 1) { SetLastError(ERROR_ACCESS_DENIED); return INVALID_HANDLE_VALUE; }
++    return FindFirstFileW(pattern, entry);
++}
++static BOOL fault_next(HANDLE find, WIN32_FIND_DATAW *entry) {
++    if (fault_after > 1 && ++fault_seen >= fault_after) { SetLastError(ERROR_CRC); return FALSE; }
++    return FindNextFileW(find, entry);
++}
++#define DIR_LIST_FIRST(pattern, entry) fault_first(pattern, entry)
++#define DIR_LIST_NEXT(find, entry) fault_next(find, entry)
++#else
++#include <dirent.h>
++#include <errno.h>
++static struct dirent *fault_next(DIR *directory) {
++    if (fault_after == 1 || (fault_after > 1 && ++fault_seen >= fault_after)) { fault_seen = 0; errno = EIO; return NULL; }
++    return readdir(directory);
++}
++#define DIR_LIST_NEXT(directory) fault_next(directory)
++#endif
++#endif
+diff --git a/tests/test_dir_listing.c b/tests/test_dir_listing.c
+new file mode 100644
+index 0000000..ae10e81
+--- /dev/null
++++ b/tests/test_dir_listing.c
+@@ -0,0 +1,79 @@
++/* The game's own folder listings (getdents) must not end early without an error.
++ *     dir-listing-test <empty folder> */
++#define _GNU_SOURCE
++#include "dir_list_fault.h"
++#include "../src/runtime_file.c"
++
++#define CHECK(condition) do { if (!(condition)) { \
++    fprintf(stderr, "Folder listing regression, line %d: %s\n", __LINE__, #condition); exit(1); \
++} } while (0)
++
++int32_t *runtime_errno(void) { static int32_t error; return &error; }
++int runtime_show20_enabled(void) { return 0; }
++int32_t runtime_guest_errno(int error) { return error; }
++uintptr_t runtime_lookup(const RuntimeExport *table, size_t count, const char *name) {
++    for (size_t i = 0; i < count; ++i)
++        if (!strcmp(table[i].name, name)) return (uintptr_t)table[i].function;
++    return 0;
++}
++
++static int64_t open_folder(const char *guest) { return do_open(guest, 0x20000, 0); }
++/* Entries of a folder, without "." and ".."; folders and files counted apart. */
++static int count(const char *guest, int *folders) {
++    char buffer[4096];
++    int files_found = 0;
++    *folders = 0;
++    int64_t fd = open_folder(guest), n;
++    CHECK(fd >= 0);
++    while ((n = do_getdents((int)fd, buffer, sizeof(buffer), NULL)) > 0)
++        for (int64_t at = 0; at < n;) {
++            uint16_t length;
++            memcpy(&length, buffer + at + 4, 2);
++            CHECK(length);
++            const char *name = buffer + at + 8;
++            if (strcmp(name, ".") && strcmp(name, "..")) {
++                if (buffer[at + 6] == 4) ++*folders;
++                else { CHECK(buffer[at + 6] == 8); ++files_found; }
++            }
++            at += length;
++        }
++    CHECK(!n);
++    runtime_file_close((int)fd);
++    return files_found;
++}
++
++int main(int argc, char **argv) {
++    CHECK(argc == 2);
++    char app0[900], user[900], path[1000];
++    snprintf(app0, sizeof(app0), "%s/app0", argv[1]);
++    snprintf(user, sizeof(user), "%s/user", argv[1]);
++    CHECK(!mkdir(argv[1], 0755) || errno == EEXIST);
++    CHECK(!mkdir(app0, 0755));
++    runtime_file_configure(app0, user);
++    snprintf(path, sizeof(path), "%s/data/list", user);
++    CHECK(!mkdir(path, 0755));
++    int folders;
++    CHECK(count("/data/list", &folders) == 0 && folders == 0);
++    for (int i = 0; i < 40; ++i) {
++        snprintf(path, sizeof(path), "%s/data/list/%s%02d", user, i < 3 ? "folder" : "file", i);
++        if (i < 3) CHECK(!mkdir(path, 0755));
++        else { FILE *f = fopen(path, "wb"); CHECK(f && !fclose(f)); }
++    }
++    CHECK(count("/data/list", &folders) == 37 && folders == 3);
++    CHECK(open_folder("/data/missing") == -ENOENT);
++#ifdef _WIN32
++    for (fault_after = 1; fault_after < 42; ++fault_after) CHECK(open_folder("/data/list") == -EACCES);
++#else
++    /* The folder itself opens on these systems; it must not be handed out as a listing. */
++    for (fault_after = 1; fault_after < 42; ++fault_after) {
++        char buffer[512];
++        int64_t fd = open_folder("/data/list");
++        CHECK(fd < 0 || do_getdents((int)fd, buffer, sizeof(buffer), NULL) < 0);
++        if (fd >= 0) runtime_file_close((int)fd);
++    }
++#endif
++    fault_after = 0;
++    CHECK(count("/data/list", &folders) == 37 && folders == 3);
++    fprintf(stderr, "folder listing: all checks passed\n");
++    return 0;
++}
+diff --git a/tests/test_save_listing.c b/tests/test_save_listing.c
+new file mode 100644
+index 0000000..e419bb1
+--- /dev/null
++++ b/tests/test_save_listing.c
+@@ -0,0 +1,179 @@
++/* The save search must not call an unreadable folder empty, and a deletion must be reported as it went.
++ *     save-listing-test <empty folder> */
++#define _GNU_SOURCE
++#include "dir_list_fault.h"
++#include "../src/runtime_savedata.c"
++
++#define CHECK(condition) do { if (!(condition)) { \
++    fprintf(stderr, "Save listing regression, line %d: %s\n", __LINE__, #condition); exit(1); \
++} } while (0)
++
++static const char *user_dir;
++const char *runtime_file_user_dir(void) { return user_dir; }
++int runtime_file_mount(const char *guest, const char *host) { (void)guest; (void)host; return 0; }
++void runtime_file_unmount(const char *guest) { (void)guest; }
++uintptr_t runtime_lookup(const RuntimeExport *table, size_t count, const char *name) {
++    for (size_t i = 0; i < count; ++i)
++        if (!strcmp(table[i].name, name)) return (uintptr_t)table[i].function;
++    return 0;
++}
++
++static char out_path[900];
++static void capture(void) { fflush(stdout); CHECK(freopen(out_path, "w+b", stdout)); }
++static int captured(const char *text) { /* the engine's own lines since capture() */
++    static char data[65536];
++    fflush(stdout);
++    FILE *f = fopen(out_path, "rb");
++    CHECK(f);
++    size_t n = fread(data, 1, sizeof(data) - 1, f);
++    fclose(f);
++    data[n] = 0;
++    return strstr(data, text) != NULL;
++}
++static void path_of(char *out, size_t size, const char *name) {
++    snprintf(out, size, "%s/savedata/1/CUSA35521%s%s", user_dir, *name ? "/" : "", name);
++}
++static void make_save(const char *name, const char *title) {
++    char path[900], meta[940];
++    path_of(path, sizeof(path), name);
++    CHECK(!make_dirs(path));
++    snprintf(meta, sizeof(meta), "%s/SAVE_000.dat", path);
++    FILE *f = fopen(meta, "wb");
++    CHECK(f && fputs("save", f) >= 0 && !fclose(f));
++    if (!title) return; /* a save without readable details */
++    snprintf(meta, sizeof(meta), "%s.sce_sys", path);
++    CHECK(!make_dirs(meta));
++    Param param = {0};
++    snprintf(param.title, sizeof(param.title), "%s", title);
++    write_param(meta, &param);
++}
++static DirName names[8];
++static Param params[8];
++static SearchResult result;
++static int32_t search(const char *pattern) {
++    DirName dir = {{0}};
++    snprintf(dir.data, sizeof(dir.data), "%s", pattern);
++    SearchCond cond = {.user = 1, .dir = &dir};
++    memset(names, 0, sizeof(names));
++    memset(params, 0, sizeof(params));
++    result = (SearchResult){.hits = 99, .names = names, .names_capacity = 8, .set_count = 99, .params = params};
++    return save_search(&cond, &result);
++}
++
++#ifdef _WIN32
++static void *release_soon(void *held) { Sleep(300); CloseHandle(held); return NULL; }
++#endif
++int main(int argc, char **argv) {
++    CHECK(argc == 2);
++    user_dir = argv[1];
++    snprintf(out_path, sizeof(out_path), "%s/output.txt", user_dir);
++    CHECK(!make_dirs(user_dir));
++    runtime_savedata_configure("CUSA35521");
++    CHECK(save_search(NULL, NULL) == ERR_NOT_INITIALIZED);
++    CHECK(save_initialize(NULL) == 0);
++
++    /* A new player has no save folder: no saves, and no error. */
++    capture();
++    CHECK(search("%") == 0 && result.hits == 0 && result.set_count == 0);
++    CHECK(captured("0 found") && !captured("could NOT"));
++
++    /* A save whose details can't be read does not hide the others. */
++    make_save("SETT01", "Settings");
++    make_save("CAREER1", NULL);
++    make_save("CAREER2", "Second");
++    make_save("CAREER3", "Third");
++    capture();
++    CHECK(search("%") == 0 && result.hits == 4 && result.set_count == 4);
++    CHECK(!strcmp(names[0].data, "CAREER1") && !params[0].title[0]);
++    CHECK(!strcmp(names[1].data, "CAREER2") && !strcmp(params[1].title, "Second"));
++    CHECK(!strcmp(names[3].data, "SETT01"));
++    CHECK(captured("4 found"));
++    CHECK(search("CAREER%") == 0 && result.hits == 3);
++
++    /* The folder is there but can't be read: an error, never "no saves". */
++    capture();
++    fault_after = 1;
++    CHECK(search("%") == ERR_INTERNAL && result.hits == 0 && result.set_count == 0);
++    CHECK(captured("could NOT be read"));
++
++    /* The listing breaks off after some entries: an error, never a shortened list. */
++    for (int after = 2; after < 9; ++after) {
++        fault_after = after;
++        CHECK(search("%") == ERR_INTERNAL && result.hits == 0);
++    }
++    /* Readable again: everything is back, nothing was changed on the drive. */
++    fault_after = 0;
++    CHECK(search("%") == 0 && result.hits == 4);
++
++    /* One line per change of the answer, not per search. */
++    capture();
++    for (int i = 0; i < 50; ++i) CHECK(search("%") == 0);
++    CHECK(!captured("found"));
++
++    /* A deletion that works, and one that Windows refuses. */
++    capture();
++    DirName gone = {"CAREER2"};
++    Delete request = {.user = 1, .dir = &gone};
++    CHECK(save_delete(&request) == 0);
++    CHECK(captured("the game deletes save data 'CAREER2'") && captured("'CAREER2' deleted") && !captured("could NOT"));
++    CHECK(search("CAREER%") == 0 && result.hits == 2);
++    CHECK(save_delete(&request) == ERR_NOT_FOUND);
++#ifdef _WIN32
++    char path[940];
++    path_of(path, sizeof(path), "CAREER3/SAVE_000.dat");
++    HANDLE held = CreateFileA(path, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
++    CHECK(held != INVALID_HANDLE_VALUE);
++    capture();
++    snprintf(gone.data, sizeof(gone.data), "CAREER3");
++    CHECK(save_delete(&request) == 0);
++    CHECK(captured("'CAREER3' could NOT be deleted") && !captured("'CAREER3' deleted"));
++    CloseHandle(held);
++    CHECK(GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES); /* whole, not half */
++    CHECK(search("CAREER3") == 0 && result.hits == 1 && !strcmp(params[0].title, "Third")); /* still named */
++
++    /* Held for a moment only, and something of an earlier deletion is still in use: deleted all the same. */
++    char old[940];
++    path_of(old, sizeof(old), ".deleted0-CAREER3");
++    CHECK(!mkdir(old, 0755));
++    path_of(old, sizeof(old), ".deleted0-CAREER3/SAVE_000.dat");
++    HANDLE leftover = CreateFileA(old, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL);
++    CHECK(leftover != INVALID_HANDLE_VALUE);
++    pthread_t releaser = 0;
++    held = CreateFileA(path, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
++    CHECK(held != INVALID_HANDLE_VALUE && !pthread_create(&releaser, NULL, release_soon, held));
++    capture();
++    CHECK(save_delete(&request) == 0 && !pthread_join(releaser, NULL));
++    CHECK(captured("'CAREER3' deleted") && !captured("could NOT"));
++    CHECK(search("CAREER3") == 0 && result.hits == 0);
++    CloseHandle(leftover);
++
++    /* A name of 100 Korean characters, 300 bytes: passed over, and it hides nothing. */
++    WCHAR wide[1200], at_end[] = L"/";
++    char base[900]; path_of(base, sizeof(base), "");
++    CHECK(MultiByteToWideChar(CP_UTF8, 0, base, -1, wide, 900));
++    wcscat(wide, at_end);
++    size_t n = wcslen(wide);
++    for (int i = 0; i < 100; ++i) wide[n + i] = 0xAC00;
++    wide[n + 100] = 0;
++    CHECK(CreateDirectoryW(wide, NULL));
++    CHECK(search("%") == 0 && result.hits == 2);
++    CHECK(RemoveDirectoryW(wide));
++
++    /* The player moved the saves behind a junction, and what it points to is gone: no new player. */
++    char command[2400], title[900], elsewhere[900];
++    path_of(title, sizeof(title), "");
++    snprintf(elsewhere, sizeof(elsewhere), "%s/elsewhere", user_dir);
++    CHECK(MoveFileA(title, elsewhere));
++    for (char *p = title; *p; ++p) if (*p == '/') *p = '\\';
++    for (char *p = elsewhere; *p; ++p) if (*p == '/') *p = '\\';
++    snprintf(command, sizeof(command), "mklink /J \"%s\" \"%s\" >nul", title, elsewhere);
++    CHECK(!system(command) && search("%") == 0 && result.hits == 2);
++    char away[940]; snprintf(away, sizeof(away), "%s-away", elsewhere);
++    CHECK(MoveFileA(elsewhere, away));
++    capture();
++    CHECK(search("%") == ERR_INTERNAL && captured("could NOT be read"));
++    CHECK(MoveFileA(away, elsewhere) && search("%") == 0 && result.hits == 2);
++#endif
++    fprintf(stderr, "save listing: all checks passed\n");
++    return 0;
++}
+-- 
+2.50.1.windows.1
+
