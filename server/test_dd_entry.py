@@ -63,6 +63,18 @@ class DDEntryTests(unittest.TestCase):
         self.assertEqual(self.reply(self.open_profile("second"), "arena_team.check_arena_state")
                          .find("container/hash").get("has_team"), "0")
 
+    def test_onramp_step_counts_the_tutorial_tasks_sent(self):
+        # With onramp_step 0 the game takes the tutorial's way again later (Shows 21-26: Open Packs after a game
+        # froze or threw the player out). The right value is the number of tutorial tasks this server reports.
+        p = self.open_profile()
+        self.reply(p, "arena_team.create")
+        tasks = self.reply(p, "arena_tutorial.get_user_progress").findall("dd_tutorial_tasks/task")
+        self.assertGreater(len(tasks), 0)
+        self.assertTrue(all(task.get("complete") == "1" for task in tasks))
+        team = self.reply(p, "arena_team.view").find("arena_team")
+        self.assertEqual(team.get("onramp_step"), str(len(tasks)))
+        self.assertEqual(team.get("onramp_done"), "1")
+
     def test_uniform_stadium_and_logo_persist(self):
         p = self.open_profile()
         self.reply(p, "arena_team.create")

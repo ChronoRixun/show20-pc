@@ -422,7 +422,7 @@ def arena_state(has_team):
 def team_response(team, has_dh=False, *, roster=None, wins=0, losses=0):
     if team is None:
         return response()
-    attrs = dict(team, onramp_step=0, onramp_done=1, onramp_show_opening=0, draft_state=0,
+    attrs = dict(team, onramp_step=1, onramp_done=1, onramp_show_opening=0, draft_state=0,
                  has_dh=int(has_dh), wins=wins, losses=losses, rating=0, is_logo_approved="true")
     # The Show 20 team view reads the per-part uniform strings.
     for side in ("home", "away"):
